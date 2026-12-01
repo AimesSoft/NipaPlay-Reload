@@ -52,7 +52,6 @@ extension UiMetadataPut on UiDataService {
   Future<JsonMap> putMetadata(JsonMap input, Invocation invocation) =>
       media.mutate(() async {
         final store = media.store, db = store.database;
-        final workId = input['workId'] as String;
         final key = stableMediaId(
             'media.metadata.put', [invocation.origin, input['requestId']]);
         final fingerprint = stableMediaId('input', input);
@@ -61,9 +60,11 @@ extension UiMetadataPut on UiDataService {
           return {
             ...saved,
             'replayed': true,
-            'uiFacts': await metadataSummary(workId)
+            'uiFacts': await metadataSummary(
+                saved['workId'] as String? ?? input['workId'] as String)
           };
         }
+        final workId = await media.localWorkId(input['workId'] as String);
 
         final workRows = await db.query('media_entities',
             where: "id=? AND kind='work'", whereArgs: [workId]);

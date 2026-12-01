@@ -83,4 +83,50 @@ void main() {
     expect(
         sourceCatalogId('work', source, 'show', serverId: 'other'), isNot(id));
   });
+
+  test('a browsed file work leaves the library once the file is bound',
+      () async {
+    sqfliteFfiInit();
+    final root = await Directory.systemTemp.createTemp('source-catalog-');
+    final jobs = await SqliteJobStore.open(root, factory: databaseFactoryFfi);
+    final store = IdentityStore(jobs.database, 'device');
+    addTearDown(() async {
+      await store.closeEvents();
+      await jobs.database.close();
+      await root.delete(recursive: true);
+    });
+    const source = 'smb:home';
+    final file = await store.ensureRemoteFile(
+        'smb://home/share/a.mkv', source, {'itemId': '/share/a.mkv'});
+    await store.observeSourceCatalog(sourceCatalogRecords(source, {
+      'id': '/share/a.mkv',
+      'kind': 'File',
+      'name': 'a.mkv',
+      'fileId': file,
+    }));
+    Future<List<String>> works() async =>
+        [for (final w in await store.library()) w['workId'] as String];
+    final placeholder = (await works()).single;
+    expect(placeholder, startsWith('source-work:'));
+
+    // Bound to an episode of the library: the placeholder steps aside.
+    await jobs.database.insert('media_entities', {
+      'id': 'episode-local',
+      'kind': 'episode',
+      'revision': 0,
+      'attributes': '{"title":"E1"}'
+    });
+    await jobs.database.insert('media_file_episodes', {
+      'file_id': file,
+      'episode_id': 'episode-local',
+      'relation': 'exact',
+      'ordinal': 0
+    });
+    expect(await works(), isNot(contains(placeholder)));
+
+    // Unbound again: it shows again.
+    await jobs.database.delete('media_file_episodes',
+        where: 'episode_id=?', whereArgs: ['episode-local']);
+    expect(await works(), contains(placeholder));
+  });
 }

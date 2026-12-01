@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nipa_harness/nipa_harness.dart';
+import 'package:nipaplay/next/player/next_playback.dart' show SubtitleTarget;
 import 'package:nipaplay/next/subtitles/library.dart';
 import 'package:nipaplay/next/subtitles/capability.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -198,4 +199,46 @@ void main() {
     expect(await File(track['playbackPath'] as String).readAsString(),
         contains('00:00:01,000 --> 00:00:03,000\nHello'));
   });
+
+  test('a file on an SMB source takes an imported subtitle and plays it',
+      () async {
+    const locator = 'smb://home/share/remote.mkv';
+    final id = await f.service.store
+        .ensureRemoteFile(locator, 'smb:home', {'itemId': '/share/remote.mkv'});
+    final source = File('${f.root.path}/remote.srt');
+    await source.writeAsString('1\n00:00:00,000 --> 00:00:02,000\n远程\n');
+    final result = await library.importSubtitle({
+      'fileId': id,
+      'filePath': source.path,
+      'language': 'zh-Hans',
+      'source': {'label': 'test'}
+    }, Invocation(origin: 'mcp'));
+    expect(result['saved'], true);
+    final player = _Player(locator);
+    expect(await library.loadForPlayback(player, locator), true);
+    expect(player.applied, [(result['track'] as Map)['title']]);
+  });
+}
+
+final class _Player implements SubtitleTarget {
+  _Player(this.path);
+  @override
+  final String path;
+  final applied = <String>[];
+  @override
+  Future<void> offer(String playbackPath, String title) async {}
+  @override
+  Future<void> applyEmbedded(int index) async {}
+  @override
+  Future<void> applyExternal(String playbackPath, String title) async =>
+      applied.add(title);
+  @override
+  Future<void> clear() async {}
+  @override
+  Future<void> reapply(
+      String fileId, List<JsonMap> tracks, JsonMap? selected) async {}
+  @override
+  set loader(Object? _) {}
+  @override
+  set selection(Object? _) {}
 }

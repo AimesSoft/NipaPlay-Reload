@@ -357,7 +357,7 @@ extension UiMetadataFacts on UiDataService {
               FailureCode.invalidInput, 'entries must not be empty.');
         }
         for (final entry in entries) {
-          final id = entry['entityId'] as String,
+          final id = await media.localWorkId(entry['entityId'] as String),
               kind = entry['kind'] as String;
           final entity = await media.store.entity(id);
           if (entity['kind'] != (kind == 'still' ? 'episode' : 'work')) {

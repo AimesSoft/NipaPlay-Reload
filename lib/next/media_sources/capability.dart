@@ -300,11 +300,12 @@ final _specs = [
       id: 'media.sources.browse',
       title: 'Browse remote content',
       description:
-          'Browse an SMB/WebDAV root or parent folder and register discovered files and source-native catalogue facts. Recursion uses media.sources.sync. Metadata contains file facts; matching is explicit. Existing assignments and edits are preserved.',
+          'Browse an SMB/WebDAV root or parent folder and register discovered files and source-native catalogue facts. parentId (or its alias path) is the absolute folder path within the source, such as "/Anime/"; omitted means "/". Recursion uses media.sources.sync. Metadata contains file facts; matching is explicit. Existing assignments and edits are preserved.',
       effect: Effect.write,
       input: ObjectSchema({
         'sourceId': _text,
         'parentId': _text,
+        'path': _text,
       }, required: [
         'sourceId'
       ]),
@@ -409,7 +410,7 @@ final class _SourceAction extends Action<_Json, _Json> {
         case 'media.sources.browse':
           result = await service.browse(
             json['sourceId'] as String,
-            json['parentId'] as String?,
+            (json['parentId'] ?? json['path']) as String?,
           );
         case 'media.sources.query':
           result = await service.query(json['sourceId'] as String,

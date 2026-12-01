@@ -497,6 +497,11 @@ final class DownloadExecutor implements JobExecutor {
       {String? reason}) async {
     if (!task.paused) await backend.pause(task.handle);
     task = await backend.read(task.handle);
+    // qBittorrent applies a stop a moment after it answers.
+    for (var i = 0; !task.paused && i < 30; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      task = await backend.read(task.handle);
+    }
     if (!task.paused) {
       throw const Failure(
           FailureCode.conflict, 'Download backend did not stop the torrent.');

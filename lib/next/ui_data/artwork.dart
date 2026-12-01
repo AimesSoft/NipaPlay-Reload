@@ -325,8 +325,8 @@ final class ArtworkCache {
     }
     final bytes = await File(file).readAsBytes();
     await validateRaster(bytes);
-    final target =
-        File(p.join(root.path, 'artwork', '${sha256.convert(bytes)}.png'));
+    final target = File(p.join(root.path, 'artwork',
+        '${sha256.convert(bytes)}${artworkExtension(bytes)}'));
     await target.parent.create(recursive: true);
     if (!await target.exists()) {
       final staging = File('${target.path}.pending');
@@ -342,6 +342,22 @@ final class ArtworkCache {
 
   Future<int> _tint(String path) async =>
       rasterTint(await File(path).readAsBytes());
+
+  /// The extension for an image's format, read from its first bytes
+  /// (JPEG, WebP, GIF); anything else keeps `.png`.
+  static String artworkExtension(List<int> bytes) {
+    bool startsWith(List<int> signature, [int offset = 0]) =>
+        bytes.length >= offset + signature.length &&
+        Iterable<int>.generate(signature.length)
+            .every((i) => bytes[offset + i] == signature[i]);
+    if (startsWith(const [0xFF, 0xD8, 0xFF])) return '.jpg';
+    if (startsWith(const [0x52, 0x49, 0x46, 0x46]) &&
+        startsWith(const [0x57, 0x45, 0x42, 0x50], 8)) {
+      return '.webp';
+    }
+    if (startsWith(const [0x47, 0x49, 0x46, 0x38])) return '.gif';
+    return '.png';
+  }
 
   void close() => _client.close();
 }

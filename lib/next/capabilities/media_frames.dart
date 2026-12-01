@@ -7,6 +7,8 @@ import 'package:image/image.dart' as img;
 import 'package:nipa_harness/nipa_harness.dart';
 import 'package:path/path.dart' as p;
 
+import 'package:nipaplay/utils/media_source_utils.dart';
+
 import 'classic_action.dart';
 
 /// One decoded picture: RGBA8, tightly packed (`width * height * 4` bytes),
@@ -167,7 +169,8 @@ final class MediaFramesCapability implements Capability {
         'so that you or the user can look at them. Examples: a few pictures of one episode, the same stretch of two '
         'episodes side by side, the picture at a time the user mentions. '
         'The media is given as path (absolute local path, file:// URL, or the http(s) address returned by '
-        'media.library.readable / media.mesh_files.readable) or as animeId + episodeId of a recorded episode. '
+        'media.library.readable / media.mesh_files.readable, or an smb:// / webdav:// library locator) '
+        'or as animeId + episodeId of a recorded episode. '
         'The times are atMs, a list of milliseconds from the start of the media, or range {startMs,endMs,everyMs}, '
         'which takes startMs, startMs+everyMs, … up to and including endMs; everyMs is at least 100. '
         'Give exactly one of atMs and range; at most 60 pictures per call, more is refused without taking any. '
@@ -331,9 +334,14 @@ final class _MediaFrames {
     _tail = turn.future;
     try {
       await previous;
-      return await _take(source, times, width,
+      final result = await _take(source, times, width,
           width == null ? (maxEdge ?? mediaFramesDefaultMaxEdge) : null, format,
           deadline, timeout, invocation);
+      final asked = input['path'] as String?;
+      // Report a remote locator as given, not the local proxy address.
+      return asked != null && _isRemote(asked)
+          ? {...result, 'source': asked}
+          : result;
     } finally {
       turn.complete();
     }
@@ -362,7 +370,21 @@ final class _MediaFrames {
     return _checkLocal(path);
   }
 
+  static bool _isRemote(String path) =>
+      MediaSourceUtils.isNewSmbPath(path) ||
+      MediaSourceUtils.isNewWebDavPath(path);
+
   Future<String> _checkLocal(String raw) async {
+    if (_isRemote(raw)) {
+      final url = MediaSourceUtils.isNewSmbPath(raw)
+          ? await MediaSourceUtils.resolveSmbPathToUrlInitialized(raw)
+          : await MediaSourceUtils.resolveWebDavPathToUrlInitialized(raw);
+      if (url == null) {
+        throw const Failure(FailureCode.notFound,
+            'No SMB or WebDAV connection on this device has this file.');
+      }
+      return url;
+    }
     var path = raw;
     final uri = Uri.tryParse(path);
     if (uri != null && uri.scheme == 'file') {
@@ -381,7 +403,7 @@ final class _MediaFrames {
         uri.scheme.length > 1 &&
         !p.isAbsolute(path)) {
       throw const Failure(FailureCode.invalidInput,
-          'Use an absolute local path, a file:// URL, or an http(s) address.');
+          'Use an absolute local path, a file:// URL, an http(s) address or an smb:// / webdav:// locator.');
     }
     if (!p.isAbsolute(path)) {
       throw const Failure(FailureCode.invalidInput, 'Use an absolute file path.');

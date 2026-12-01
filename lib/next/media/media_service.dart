@@ -34,6 +34,18 @@ final class MediaService {
   String? Function()? currentPath;
   Future<List<String?>> Function(List<ExternalRef>)? searchWorkIds;
 
+  /// Resolves a merged library ID (`mesh-work:…`) to this device's work;
+  /// installed by the Mesh library.
+  Future<String> Function(String workId)? mergedWorkId;
+
+  /// [workId] itself, or this device's work when it is a merged library ID.
+  Future<String> localWorkId(String workId) async {
+    final resolve = mergedWorkId;
+    return resolve != null && workId.startsWith('mesh-work:')
+        ? await resolve(workId)
+        : workId;
+  }
+
   Future<List<JsonMap>> searchResults(List<MetadataRecord> records) async {
     final ids = await acceptedWorkIds([for (final r in records) r.ref]);
     return [for (var i = 0; i < records.length; i++) {

@@ -492,6 +492,13 @@ final class LibraryProjection {
           .rawQuery('SELECT DISTINCT episode_id FROM media_file_episodes'))
         row['episode_id'] as String,
     };
+    // Source-browse episodes of files that belong to no other episode.
+    final sourceOnlyEpisodes = <String>{
+      for (final row in await db.rawQuery(
+          "SELECT DISTINCT episode_id FROM media_file_episodes f WHERE relation='source_catalog' "
+          "AND NOT EXISTS (SELECT 1 FROM media_file_episodes g WHERE g.file_id=f.file_id AND g.relation<>'source_catalog')"))
+        row['episode_id'] as String,
+    };
     final minBindingCreated = <String, String>{
       for (final row in await db.rawQuery(
           'SELECT entity_id, MIN(created_at) AS added FROM media_bindings GROUP BY entity_id'))
@@ -574,6 +581,12 @@ final class LibraryProjection {
           !subtree.any((entityId) =>
               acceptedEntities.contains(entityId) ||
               fileBoundEntities.contains(entityId))) {
+        continue;
+      }
+      // A work a source browse made for its files steps aside once each of
+      // them is bound to another episode, and shows again if one is unbound.
+      if (id.startsWith('source-work:') &&
+          !subtree.any(sourceOnlyEpisodes.contains)) {
         continue;
       }
       final episodes = await ui.localEpisodes(id, files: files, reads: reads);
@@ -1036,7 +1049,17 @@ final class LibraryProjection {
           }
       ];
       // The first member's artwork is copied: the others fill its gaps.
+      // Artwork set by hand on any member takes its field first.
       value['artwork'] = {...value['artwork'] as JsonMap};
+      for (final field in ['poster', 'backdrop', 'logo']) {
+        final edited = [
+          for (final w in members)
+            if (((w['metadata'] as Map)['fields'] as Map?)?['artwork.$field'] !=
+                null)
+              ((w['value'] as JsonMap)['artwork'] as JsonMap)[field]
+        ].nonNulls.firstOrNull;
+        if (edited != null) (value['artwork'] as JsonMap)[field] = edited;
+      }
       for (final w in members.skip(1)) {
         final other = w['value'] as JsonMap;
         if (value['title'] == '未命名作品') value['title'] = other['title'];

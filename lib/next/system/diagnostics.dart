@@ -87,7 +87,7 @@ final class SystemDiagnostics implements Capability {
       await for (final entry in dir.list(followLinks: false)) {
         if (await FileSystemEntity.type(entry.path, followLinks: false) ==
                 FileSystemEntityType.file &&
-            p.extension(entry.path) == '.log') {
+            p.extension(entry.path) == '.txt') {
           candidates.add(File(entry.path));
         }
       }

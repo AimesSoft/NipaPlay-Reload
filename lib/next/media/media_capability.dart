@@ -837,7 +837,8 @@ final class _MediaAction extends Action<_JsonValue, _JsonValue> {
           'total': works.length
         };
       case 'media.library.work':
-        final id = (await store.entity(json['workId'] as String))['id'];
+        final id = (await store.entity(
+            await service.localWorkId(json['workId'] as String)))['id'];
         final works = (await store.library())
             .where((work) => work['workId'] == id)
             .toList();
