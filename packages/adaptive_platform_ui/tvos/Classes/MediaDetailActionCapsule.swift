@@ -60,8 +60,9 @@ final class MediaCapsuleModel: ObservableObject {
     }
 }
 
-/// Shared HStack + system glass. Buttons retain independent hit targets and the
-/// system owns the material, specular highlights and interaction animation.
+/// One system glass surface for related buttons, as Erika's `ControlGroup`
+/// draws one capsule around its native buttons: the glass belongs to the
+/// group, so the buttons stay plain and keep independent hit targets.
 @available(macOS 26.0, iOS 26.0, tvOS 26.0, *)
 struct MediaDetailActionCapsule: View {
     @ObservedObject var model: MediaCapsuleModel
@@ -75,7 +76,6 @@ struct MediaDetailActionCapsule: View {
             ForEach(model.actions) { action in
                 control(action)
                     .frame(width: Self.itemWidth, height: Self.height)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
                     .disabled(!action.enabled)
                     .accessibilityLabel(Text(verbatim: action.label))
                     .accessibilityIdentifier("media-detail-action-\(action.id)")
@@ -85,7 +85,7 @@ struct MediaDetailActionCapsule: View {
         .font(.system(size: 18, weight: .regular))
         .padding(.horizontal, Self.inset)
         .frame(height: Self.height)
-        .modifier(MediaCapsuleGlass())
+        .glassEffect(.regular.interactive(), in: Capsule())
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text("作品操作"))
         .preferredColorScheme(.dark)
@@ -125,22 +125,6 @@ struct MediaDetailActionCapsule: View {
             .foregroundStyle(.primary)
             .frame(width: Self.itemWidth, height: Self.height)
             .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: action.selected)
-    }
-}
-
-/// macOS receives the system glass from `SwiftUIMediaActionGroupView`, which
-/// hosts this content inside a real `NSGlassEffectView` (interactive on
-/// macOS 27) so the capsule gets the native material, specular highlights and
-/// press animation instead of SwiftUI's flat macOS rendering. iOS/tvOS keep the
-/// shared SwiftUI glass.
-@available(macOS 26.0, iOS 26.0, tvOS 26.0, *)
-private struct MediaCapsuleGlass: ViewModifier {
-    @ViewBuilder func body(content: Content) -> some View {
-        #if os(macOS)
-        content
-        #else
-        content.glassEffect(.regular.interactive(), in: Capsule())
-        #endif
     }
 }
 
