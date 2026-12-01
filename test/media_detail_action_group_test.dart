@@ -1,4 +1,5 @@
 import 'package:adaptive_platform_ui/adaptive_platform_ui.dart' as native;
+import 'package:flutter/gestures.dart' show kSecondaryButton;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show PlatformViewHitTestBehavior;
 import 'package:flutter/services.dart';
@@ -193,5 +194,68 @@ void main() {
     expect(callbacks, [1, 0]);
     await tester.pumpWidget(const SizedBox());
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('macOS 胶囊不响应右键与跨按钮拖动', (tester) async {
+    native.PlatformInfo.setPlatformOverride(native.PlatformOverride.macos);
+    messenger.setMockMethodCallHandler(capabilities, (_) async => true);
+    await AppleNativeMediaControl.initialize();
+
+    final requests = <String>[];
+    final callbacks = <int>[];
+    final channels = <MethodChannel>[];
+    messenger.setMockMethodCallHandler(SystemChannels.platform_views,
+        (call) async {
+      if (call.method == 'create') {
+        final args = call.arguments as Map;
+        final channel =
+            MethodChannel('nipaplay/native_media_control_${args['id']}');
+        channels.add(channel);
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          requests.add(call.method);
+          return null;
+        });
+      }
+      return null;
+    });
+    addTearDown(() {
+      for (final channel in channels) {
+        messenger.setMockMethodCallHandler(channel, null);
+      }
+    });
+
+    await tester.pumpWidget(group([
+      () => callbacks.add(0),
+      () => callbacks.add(1),
+      null,
+      () => callbacks.add(3),
+    ]));
+    await tester.pumpAndSettle();
+
+    final rect = tester.getRect(find.byType(AppleNativeMediaActionGroup));
+    // 四个 44pt 槽位：取第 1、第 2 个槽位中心。
+    final first = Offset(rect.left + 22, rect.center.dy);
+    final second = Offset(rect.left + 66, rect.center.dy);
+
+    // 右键点击第一个按钮：不应激活任何动作。
+    await tester.tapAt(first, buttons: kSecondaryButton);
+    await tester.pumpAndSettle();
+    expect(requests, isNot(contains('activate')));
+    expect(callbacks, isEmpty);
+
+    // 在第一个按钮按下、拖到第二个按钮再松开：不应激活任何动作。
+    final gesture = await tester.startGesture(first);
+    await gesture.moveTo(second);
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(requests, isNot(contains('activate')));
+    expect(callbacks, isEmpty);
+
+    // 正常左键点击仍由原生视图处理，Flutter 不代发 activate。
+    await tester.tapAt(first);
+    await tester.pumpAndSettle();
+    expect(requests, isNot(contains('activate')));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
   });
 }
