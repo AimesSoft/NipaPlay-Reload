@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:nipa_harness/nipa_harness.dart';
 import 'package:nipaplay/services/debug_log_service.dart';
+import 'package:nipaplay/services/file_log_files.dart';
 import 'package:nipaplay/services/file_log_service.dart';
 import 'package:nipaplay/security/secret_redactor.dart';
 import 'package:nipaplay/utils/linux_storage_migration.dart';
@@ -71,8 +72,13 @@ final class SystemDiagnostics implements Capability {
     return _update!;
   }
 
-  Future<JsonMap> fileLogs(JsonMap input) async {
-    final path = await FileLogService().getLogDirectoryPath();
+  Future<JsonMap> fileLogs(JsonMap input) async =>
+      readFileLogs(await FileLogService().getLogDirectoryPath(), input);
+
+  /// Lists the log files in [path] and reads one page of the newest one, or
+  /// of `fileId`. Log files are those the file log writer creates
+  /// ([fileLogExtension]) and legacy `.log` files.
+  static Future<JsonMap> readFileLogs(String? path, JsonMap input) async {
     if (path == null) {
       return {
         'files': [],
@@ -87,12 +93,25 @@ final class SystemDiagnostics implements Capability {
       await for (final entry in dir.list(followLinks: false)) {
         if (await FileSystemEntity.type(entry.path, followLinks: false) ==
                 FileSystemEntityType.file &&
-            p.extension(entry.path) == '.log') {
+            isFileLogPath(entry.path)) {
           candidates.add(File(entry.path));
         }
       }
     }
-    candidates.sort((a, b) => b.path.compareTo(a.path));
+    // Newest first: by the epoch the writer names a file after
+    // (`<epochMillis>.txt`), else (a legacy name) by its modification time.
+    final written = <String, int>{
+      for (final f in candidates)
+        f.path: switch (p.basenameWithoutExtension(f.path)) {
+          final name when RegExp(r'^\d{1,16}$').hasMatch(name) =>
+            int.parse(name),
+          _ => (await f.lastModified()).millisecondsSinceEpoch
+        }
+    };
+    candidates.sort((a, b) {
+      final byTime = written[b.path]!.compareTo(written[a.path]!);
+      return byTime != 0 ? byTime : b.path.compareTo(a.path);
+    });
     final id = input['fileId'] as String?;
     final file = id == null
         ? candidates.firstOrNull

@@ -5,6 +5,9 @@ import 'dart:typed_data';
 
 import 'package:image/image.dart' as img;
 import 'package:nipa_harness/nipa_harness.dart';
+import 'package:nipaplay/services/smb_service.dart';
+import 'package:nipaplay/services/webdav_service.dart';
+import 'package:nipaplay/utils/media_source_utils.dart';
 import 'package:path/path.dart' as p;
 
 import 'classic_action.dart';
@@ -140,6 +143,33 @@ const mediaFramesMaxTimeoutMs = 300000;
 const mediaFramesFrameTimeout = Duration(seconds: 12);
 const mediaFramesOpenTimeout = Duration(seconds: 20);
 
+/// The address a decoder opens for a library's remote locator
+/// (`smb://<connection>/<share>/<path>`, `webdav://<connection>/<path>`):
+/// NipaPlay's loopback proxy (or the WebDAV address). Null when the
+/// connection is not known on this device.
+typedef RemoteMediaUrl = Future<String?> Function(String locator);
+
+/// [RemoteMediaUrl] as the media library has it: the connection is looked
+/// up first, so that an unknown one starts no proxy.
+Future<String?> resolveRemoteMediaUrl(String locator) async {
+  if (MediaSourceUtils.isNewSmbPath(locator)) {
+    final parsed = MediaSourceUtils.parseSmbPath(locator);
+    if (parsed == null) return null;
+    await SMBService.instance.initialize();
+    if (SMBService.instance.getConnectionByIdOrName(parsed.connectionName) ==
+        null) {
+      return null;
+    }
+    return MediaSourceUtils.resolveSmbPathToUrlInitialized(locator);
+  }
+  if (MediaSourceUtils.isNewWebDavPath(locator)) {
+    await WebDAVService.instance.initialize();
+    if (WebDAVService.instance.resolveMediaPath(locator) == null) return null;
+    return MediaSourceUtils.resolveWebDavPathToUrlInitialized(locator);
+  }
+  return null;
+}
+
 final class MediaFramesCapability implements Capability {
   MediaFramesCapability({
     required FrameEngine engine,
@@ -148,11 +178,18 @@ final class MediaFramesCapability implements Capability {
     DateTime Function()? now,
     Duration frameTimeout = mediaFramesFrameTimeout,
     Duration openTimeout = mediaFramesOpenTimeout,
+    RemoteMediaUrl remoteUrl = resolveRemoteMediaUrl,
   }) : actions = [
           ClassicAction(
               spec,
-              (input, invocation) => _MediaFrames(engine, outputRoot,
-                      episodePath, now ?? DateTime.now, frameTimeout, openTimeout)
+              (input, invocation) => _MediaFrames(
+                      engine,
+                      outputRoot,
+                      episodePath,
+                      now ?? DateTime.now,
+                      frameTimeout,
+                      openTimeout,
+                      remoteUrl)
                   .run(input, invocation))
         ];
 
@@ -166,8 +203,11 @@ final class MediaFramesCapability implements Capability {
         'Decode single pictures from a video at the times asked for and write each to a local JPEG or PNG file, '
         'so that you or the user can look at them. Examples: a few pictures of one episode, the same stretch of two '
         'episodes side by side, the picture at a time the user mentions. '
-        'The media is given as path (absolute local path, file:// URL, or the http(s) address returned by '
-        'media.library.readable / media.mesh_files.readable) or as animeId + episodeId of a recorded episode. '
+        'The media is given as path (absolute local path, file:// URL, the http(s) address returned by '
+        'media.library.readable / media.mesh_files.readable, or a library file on an SMB or WebDAV source as its '
+        'smb://<connection>/<share>/<path> or webdav://<connection>/<path> locator, read through NipaPlay\'s local proxy) '
+        'or as animeId + episodeId of a recorded episode (local or on such a source). '
+        'source in the result is the path as given (a remote locator, never the proxy address). '
         'The times are atMs, a list of milliseconds from the start of the media, or range {startMs,endMs,everyMs}, '
         'which takes startMs, startMs+everyMs, … up to and including endMs; everyMs is at least 100. '
         'Give exactly one of atMs and range; at most 60 pictures per call, more is refused without taking any. '
@@ -299,8 +339,9 @@ List<int> mediaFrameTimes(JsonMap input) {
 
 final class _MediaFrames {
   _MediaFrames(this.engine, this.outputRoot, this.episodePath, this.now,
-      this.frameTimeout, this.openTimeout);
+      this.frameTimeout, this.openTimeout, this.remoteUrl);
   final FrameEngine engine;
+  final RemoteMediaUrl remoteUrl;
   final Future<Directory> Function() outputRoot;
   final Future<String?> Function(int, int)? episodePath;
   final DateTime Function() now;
@@ -324,14 +365,14 @@ final class _MediaFrames {
         milliseconds:
             (input['timeoutMs'] as num?)?.toInt() ?? mediaFramesDefaultTimeoutMs);
     final deadline = DateTime.now().add(timeout);
-    final source = await _resolveSource(input);
+    final (:open, :shown) = await _resolveSource(input);
 
     final previous = _tail;
     final turn = Completer<void>();
     _tail = turn.future;
     try {
       await previous;
-      return await _take(source, times, width,
+      return await _take(open, shown, times, width,
           width == null ? (maxEdge ?? mediaFramesDefaultMaxEdge) : null, format,
           deadline, timeout, invocation);
     } finally {
@@ -339,7 +380,9 @@ final class _MediaFrames {
     }
   }
 
-  Future<String> _resolveSource(JsonMap input) async {
+  /// What the decoder opens, and what the result says it was ([shown]: the
+  /// path as given for a remote locator, so no proxy address leaves).
+  Future<({String open, String shown})> _resolveSource(JsonMap input) async {
     final path = input['path'] as String?;
     final animeId = (input['animeId'] as num?)?.toInt();
     final episodeId = (input['episodeId'] as num?)?.toInt();
@@ -357,9 +400,32 @@ final class _MediaFrames {
         throw const Failure(FailureCode.notFound,
             'No recorded file for this episode; open it once or pass path.');
       }
-      return _checkLocal(found);
+      return _checkSource(found);
     }
-    return _checkLocal(path);
+    return _checkSource(path);
+  }
+
+  Future<({String open, String shown})> _checkSource(String raw) async {
+    // A library file on an SMB or WebDAV source: its stable locator, read
+    // through the local proxy (episodePath gives these for such episodes).
+    if (MediaSourceUtils.isNewSmbPath(raw) ||
+        MediaSourceUtils.isNewWebDavPath(raw)) {
+      String? url;
+      try {
+        url = await remoteUrl(raw);
+      } catch (error) {
+        throw Failure(FailureCode.unavailable,
+            'The remote source could not be prepared (${MediaSourceUtils.safeRemotePathError(error)}).',
+            retryable: true);
+      }
+      if (url == null || url.isEmpty) {
+        throw const Failure(FailureCode.notFound,
+            'No SMB or WebDAV connection on this device has this file.');
+      }
+      return (open: url, shown: raw);
+    }
+    final local = await _checkLocal(raw);
+    return (open: local, shown: local);
   }
 
   Future<String> _checkLocal(String raw) async {
@@ -381,7 +447,7 @@ final class _MediaFrames {
         uri.scheme.length > 1 &&
         !p.isAbsolute(path)) {
       throw const Failure(FailureCode.invalidInput,
-          'Use an absolute local path, a file:// URL, or an http(s) address.');
+          'Use an absolute local path, a file:// URL, an http(s) address, or an smb:// or webdav:// library locator.');
     }
     if (!p.isAbsolute(path)) {
       throw const Failure(FailureCode.invalidInput, 'Use an absolute file path.');
@@ -395,6 +461,7 @@ final class _MediaFrames {
 
   Future<JsonMap> _take(
       String source,
+      String shown,
       List<int> times,
       int? width,
       int? maxEdge,
@@ -404,6 +471,9 @@ final class _MediaFrames {
       Invocation invocation) async {
     final started = DateTime.now();
     Duration remaining() => deadline.difference(DateTime.now());
+    // A remote locator's proxy (or WebDAV) address never leaves in what
+    // the engines say.
+    String said(String text) => mediaFramesScrub(text, source, shown);
     final FrameSource session;
     try {
       final budget = remaining();
@@ -412,14 +482,17 @@ final class _MediaFrames {
           maxEdge: maxEdge,
           format: format,
           timeout: budget < openTimeout ? budget : openTimeout);
-    } on Failure {
-      rethrow;
+    } on Failure catch (failure) {
+      if (source == shown) rethrow;
+      throw Failure(failure.code, said(failure.message),
+          retryable: failure.retryable);
     } on TimeoutException {
       throw const Failure(FailureCode.unavailable,
           'The media did not open in time.',
           retryable: true);
     } catch (error) {
-      throw Failure(FailureCode.unavailable, 'The media could not be opened: $error');
+      throw Failure(
+          FailureCode.unavailable, said('The media could not be opened: $error'));
     }
     final directory = await _newDirectory(invocation);
     final results = List<JsonMap?>.filled(times.length, null);
@@ -457,9 +530,9 @@ final class _MediaFrames {
           results[index] = _error(at, 'timeout',
               'No picture within ${(budget < frameTimeout ? budget : frameTimeout).inMilliseconds} ms.');
         } on FrameFailure catch (failure) {
-          results[index] = _error(at, failure.code, failure.message);
+          results[index] = _error(at, failure.code, said(failure.message));
         } catch (error) {
-          results[index] = _error(at, 'decode_failed', '$error');
+          results[index] = _error(at, 'decode_failed', said('$error'));
         }
       }
     } finally {
@@ -469,7 +542,7 @@ final class _MediaFrames {
     }
     final frames = [for (final result in results) result!];
     return {
-      'source': source,
+      'source': shown,
       'durationMs': session.durationMs,
       'videoWidth': session.videoWidth,
       'videoHeight': session.videoHeight,
@@ -477,7 +550,7 @@ final class _MediaFrames {
       if (session is FallbackFrameSource)
         'engineFallback': [
           for (final skipped in session.skipped)
-            {'engine': skipped.engine, 'error': skipped.error}
+            {'engine': skipped.engine, 'error': said(skipped.error)}
         ],
       'requested': times.length,
       'taken': frames.where((frame) => frame['error'] == null).length,
@@ -542,6 +615,15 @@ final class _MediaFrames {
       'mimeType': format == 'png' ? 'image/png' : 'image/jpeg',
     };
   }
+}
+
+/// [text] with [opened] (the address a decoder was given for the remote
+/// locator [shown]) said as [shown], and any user info of a URL left out.
+/// Unchanged when the media was given as it was opened.
+String mediaFramesScrub(String text, String opened, String shown) {
+  if (opened == shown) return text;
+  return text.replaceAll(opened, shown).replaceAllMapped(
+      RegExp(r'([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]*@'), (m) => m[1]!);
 }
 
 Uint8List encodeFrame(RawFrame frame, String format) {

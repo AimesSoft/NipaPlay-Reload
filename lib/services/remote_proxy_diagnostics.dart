@@ -92,8 +92,11 @@ class RemoteProxyDiagnostics {
           final response = await handler(request);
           log('response id=$id status=${response.statusCode} '
               'headersMs=${watch.elapsedMilliseconds}');
+          // A body stream typed Stream<Uint8List> (the native SMB reader's)
+          // rejects a StreamTransformer<List<int>, ...> at run time; cast
+          // first so every body reaches the transformer as List<int>.
           return response.change(
-              body: response.read().transform(
+              body: response.read().cast<List<int>>().transform(
             StreamTransformer<List<int>, List<int>>.fromHandlers(
               handleError: (error, stack, sink) {
                 log('body-error id=$id ${errorSummary(error)}');

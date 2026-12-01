@@ -19,6 +19,7 @@ import 'detection.dart';
 import 'webvtt.dart';
 import 'mutations.dart';
 import 'storage_lock.dart';
+import 'locations.dart';
 
 /// Uses the same persisted facts and filename matcher, without Classic/player.
 final class SubtitleLibrary implements SubtitleOperations {
@@ -171,7 +172,11 @@ final class SubtitleLibrary implements SubtitleOperations {
   Future<JsonMap> _importSubtitle(JsonMap input, Invocation invocation) =>
       _serial(() async {
         final id = await canonicalFileId(db, input['fileId'] as String);
-        await media.readFile({'entityId': id}, includeDuration: false);
+        // A file on an SMB or WebDAV source has no local path; its remote
+        // locator is enough (nothing is read from it).
+        if ((await subtitleTargetOf(media.store, id)).local) {
+          await media.readFile({'entityId': id}, includeDuration: false);
+        }
         final sourcePath = input['filePath'] as String;
         final source = input['source'] as JsonMap;
         final url = source['url'] as String?;

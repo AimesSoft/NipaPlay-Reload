@@ -15,6 +15,7 @@ import 'metadata_snapshot.dart';
 import 'presentation.dart';
 import 'presentation_store.dart';
 import 'file_identity_merge.dart';
+import 'source_catalog_cleanup.dart';
 
 part 'source_catalog_store.dart';
 
@@ -1818,6 +1819,10 @@ final class IdentityStore {
                     await tx.insert('media_file_episodes', link,
                         conflictAlgorithm: ConflictAlgorithm.ignore);
                   }
+                  // The browse placeholder (source-work → release → episode)
+                  // is superseded by this explicit episode: drop its link and
+                  // tombstone what nothing else holds.
+                  await retireSupersededSourceCatalogLinks(tx, fileId);
                   final probe = entry['probe'] as JsonMap;
                   final oldProbe = attrs['probe'] as JsonMap;
                   if (!isLocationOnlyMediaProbe(oldProbe) &&
@@ -2343,6 +2348,7 @@ final class IdentityStore {
           'end_ms': null
         },
         conflictAlgorithm: ConflictAlgorithm.ignore);
+    await retireSupersededSourceCatalogLinks(tx, fileId);
     final added = !previous.any((row) => row['id'] == binding);
     final revision = (attrs['bindingRevision'] as int) + (added ? 1 : 0);
     await tx.update(

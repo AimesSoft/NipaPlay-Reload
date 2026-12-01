@@ -2,6 +2,7 @@ import 'package:nipa_harness/nipa_harness.dart';
 import 'package:nipaplay/app/app_page_ids.dart';
 import 'package:path/path.dart' as p;
 
+import '../media/local_works.dart';
 import '../media/media_service.dart';
 import 'ui_targets.dart';
 
@@ -234,7 +235,7 @@ final class UiOpenAction extends Action<UiOpenValue, UiOpenValue> {
           p.isAbsolute(local) ? await service.authorizedPath(local) : path,
           invocation);
     }
-    final id = (target['entityId'] ?? target['workId']) as String;
+    var id = (target['entityId'] ?? target['workId']) as String;
     final merged = await resolveEntity?.call(id);
     if (merged != null) {
       if (merged['sourcePlayback'] case final Map result) {
@@ -256,6 +257,19 @@ final class UiOpenAction extends Action<UiOpenValue, UiOpenValue> {
           (merged['episodeId'] as String?)?.startsWith('mesh-episode:') == true;
       return _play(target, path, invocation,
           startPositionMs: meshEpisode ? null : merged['resumeMs'] as int?);
+    }
+    if (isMergedLibraryId(id)) {
+      // A merged work the catalogue has not opened (not published yet, or
+      // an earlier ID of it): its work on this device opens instead.
+      try {
+        id = (await service.localWorks(id)).primary;
+      } on Failure catch (e) {
+        if (e.code == FailureCode.invalidInput) {
+          return _unavailable(target, '这部作品不在本机，请在保存它的设备上打开。');
+        }
+        // Not a merged work the catalogue knows: read as an entity below.
+        if (e.code != FailureCode.notFound) rethrow;
+      }
     }
     final entity = await service.store.entity(id);
     if (target.containsKey('workId') && entity['kind'] != 'work') {

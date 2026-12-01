@@ -4,6 +4,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import '../capabilities/classic_action.dart';
 import 'identity_store.dart';
 import 'media_service.dart';
+import 'source_catalog_cleanup.dart';
 
 const _text = StringSchema(minLength: 1);
 const _entry = ObjectSchema({
@@ -346,6 +347,8 @@ Future<JsonMap> _put(IdentityStore store, JsonMap input, Invocation invocation,
             'relation': 'local_catalog',
             'ordinal': ordinal++
           });
+          // The file now has a real episode: its browse placeholder goes.
+          await retireSupersededSourceCatalogLinks(tx, fileId);
         }
       }
       result

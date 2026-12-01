@@ -4,6 +4,7 @@ import 'service.dart';
 import 'metadata_facts.dart';
 import 'metadata_put.dart';
 import 'detail_layout.dart';
+import 'local_targets.dart';
 import '../capabilities/classic_action.dart';
 
 const _text = StringSchema(minLength: 1);
@@ -67,21 +68,33 @@ final class UiDataCapability implements Capability {
           , ClassicAction(_putSpec, service.putMetadata)
           , ClassicAction(const ActionSpec(
               id: 'media.artwork.clear', title: '清除图片覆盖',
-              description: 'Atomically clear explicit artwork overrides and reveal the source artwork. Keeps cached/local copies and edit provenance. Does not delete disk files.',
+              description: 'Atomically clear explicit artwork overrides and reveal the source artwork. Keeps cached/local copies and edit provenance. Does not delete disk files. A merged library ID (mesh-work:… / mesh-episode:…, as the library lists it) clears every member of it on this device (localEntityIds); one only on other devices is cleared there through mesh.invoke.',
               effect: Effect.write, input: ObjectSchema({'entries': ArraySchema(ObjectSchema({
                 'entityId': _ref, 'kind': StringSchema(values: ['backdrop','poster','logo','still'])
               }, required: ['entityId','kind']))}, required: ['entries']),
               output: ObjectSchema({}, additionalProperties: true)), (input, invocation) async {
                 final entries = (input['entries'] as List).cast<JsonMap>();
+                final targets = <List<String>>[];
                 for(final e in entries) {
-                  final entity = await service.media.store.entity(e['entityId'] as String);
-                  if(entity['kind'] != (e['kind'] == 'still' ? 'episode' : 'work')) {
-                    throw const Failure(FailureCode.invalidInput, 'Artwork kind does not match entity kind.');
+                  final ids = await service.localEntities(e['entityId'] as String,
+                      episode: e['kind'] == 'still');
+                  for (final id in ids) {
+                    final entity = await service.media.store.entity(id);
+                    if(entity['kind'] != (e['kind'] == 'still' ? 'episode' : 'work')) {
+                      throw const Failure(FailureCode.invalidInput, 'Artwork kind does not match entity kind.');
+                    }
                   }
+                  targets.add(ids);
                 }
-                await service.media.store.overrideFields([for(final e in entries)
-                  {'entityId':e['entityId'], 'field':'artwork.${e['kind']}', 'value':null, 'mode':'clear'}], invocation);
-                return {'atomic':true, 'entries':[for(final e in entries) {...e,'cleared':true,'copyRetained':true}]};
+                await service.media.store.overrideFields([
+                  for (final (i, e) in entries.indexed)
+                    for (final id in targets[i])
+                      {'entityId':id, 'field':'artwork.${e['kind']}', 'value':null, 'mode':'clear'}], invocation);
+                return {'atomic':true, 'entries':[for (final (i, e) in entries.indexed) {
+                  ...e,
+                  if (targets[i].length != 1 || targets[i].single != e['entityId'])
+                    'localEntityIds': targets[i],
+                  'cleared':true,'copyRetained':true}]};
               }),
           ClassicAction(_layoutSpec, (input, _) =>
               service.detailLayout(workId: input['workId'] as String?)),
@@ -125,7 +138,7 @@ const _setLayoutSpec = ActionSpec(
     id: 'ui.detail.layout.set',
     title: '修改作品详情页的展示规则',
     description:
-        'Replace the rule of a scope: "global" (every work of this device) or a workId of this device (a merged library ID resolves to its local work; a work only on another device is set there). The rule replaces the scope\'s previous rule whole; parts it leaves out fall back (work → global → default). reset:true removes the scope\'s rule. sources reorder which provider a field is taken from (the first that has the field wins, whatever its language; within one provider a Chinese text still wins); persistent edits (media.metadata.override / put) still show before any source. ratings filters and orders the ratings shown; sections orders and hides the page\'s sections; limits caps entries. The library and the open page rebuild at once. Stored in media_presentation (global) and media_overrides field presentation (per work, audited in media_metadata_edits).',
+        'Replace the rule of a scope: "global" (every work of this device) or a workId of this device (a merged library ID resolves to its works on this device, and the rule is set on every one of them; a work only on another device is set there). The rule replaces the scope\'s previous rule whole; parts it leaves out fall back (work → global → default). reset:true removes the scope\'s rule. sources reorder which provider a field is taken from (the first that has the field wins, whatever its language; within one provider a Chinese text still wins); persistent edits (media.metadata.override / put) still show before any source. ratings filters and orders the ratings shown; sections orders and hides the page\'s sections; limits caps entries. The library and the open page rebuild at once. Stored in media_presentation (global) and media_overrides field presentation (per work, audited in media_metadata_edits).',
     effect: Effect.write,
     input: ObjectSchema({
       'scope': _ref,
@@ -155,7 +168,8 @@ const _putSpec = ActionSpec(
         'Storage: the same persistent edits as media.metadata.override and media.artwork.set (media_overrides, audited in media_metadata_edits with actor, origin, invocationId) plus a fieldSources edit holding each text field\'s source; no separate tables. '
         'Priority: persistent edits show before any provider snapshot (TMDB, Bangumi, dandanplay, imported) and survive media.metadata.refresh; a field you wrote is replaced only by a later edit or by clear. Artwork edits show before artworkUrls fetched from TMDB and before imageUrl. '
         'A value equal to the persistent edit already stored (and with the same source) is unchanged; writing a value equal to a snapshot still stores it as your edit. runtime sets the episode runtime shown by the library. '
-        'Returns per item written/unchanged, created release and episode ids, and uiFacts (the missing summary of media.metadata.ui_facts after the commit). Missing work: not_found. Backdrop, logo and episode stills otherwise come only from a TMDB identity.',
+        'Returns per item written/unchanged, created release and episode ids, and uiFacts (the missing summary of media.metadata.ui_facts after the commit). Missing work: not_found. '
+        'workId may be a merged library ID (mesh-work:…, as the library lists it): everything is written on its work on this device; with several such works the identified one takes the whole put (workId in the result) and the others receive the same work.* fields (members[]), merged naming them all; episodes[] then address the primary work\'s episodes. A merged work only on other devices fails with invalid_input: put it there through mesh.invoke with that device\'s own workId (media.management.targets). Backdrop, logo and episode stills otherwise come only from a TMDB identity.',
     effect: Effect.write,
     input: ObjectSchema({
       'requestId': _text,
@@ -207,7 +221,7 @@ final class _MetadataAction extends Action<_Json, _Json> {
       id: write ? 'media.artwork.set' : 'media.metadata.ui_facts',
       title: write ? '设置作品与剧集图片' : '读取界面元数据完整情况',
       description: write
-          ? 'Set independent persistent artwork overrides in one atomic batch. backdrop/poster/logo require entityId of a work; still requires an episode. Each entry supplies exactly one HTTP(S) url without userinfo or absolute local file, plus source:{label,url?}. Images are decoded and cached by X26 before commit; local files are copied. Source, actor and invocation are retained in metadata edits/activity. Overrides survive metadata refresh and need no provider identity or credentials. Text title/overview use media.metadata.override.'
+          ? 'Set independent persistent artwork overrides in one atomic batch. backdrop/poster/logo require entityId of a work; still requires an episode. A merged library ID (mesh-work:… / mesh-episode:…, as the library lists it) is written on every member of it on this device (one entry each, requestedEntityId naming the merged ID); one only on other devices fails with invalid_input and is set there through mesh.invoke with that device\'s own ID (media.management.targets). Each entry supplies exactly one HTTP(S) url without userinfo or absolute local file, plus source:{label,url?}. Images are decoded and cached by X26 before commit; local files are copied. Source, actor and invocation are retained in metadata edits/activity. Overrides survive metadata refresh and need no provider identity or credentials. Text title/overview use media.metadata.override.'
           : 'Read sourceCoverage and review alongside all missing groups: identity_only means no saved snapshot; catalogue_only/search_only are summaries; snapshot_unverified lacks acquisition evidence; detail_partial has unreceived sections; detail_fetched confirms requested sections, not every field or freshness. Never infer full source metadata from identities or missing.fields alone. Also read the same NextUiData work/episodes as the viewer: availability, actual values/local image paths, source provenance, synopsis/title language, ratings, per-episode titles/stills/danmaku and subtitles (languages, embedded/external origin, availability, provenance and selection), and coverage counts. Includes heroImage fallback and tint. Missing fields remain explicit. Language uses observed Japanese kana when present, otherwise declared language or unknown; declaredLanguage is retained. Episodes of a film (a TMDB movie identity) are not counted in missing.episodes.withoutNumber. Does not change domain metadata; reading may populate the disposable image cache.',
       effect: write ? Effect.write : Effect.read,
       input: write

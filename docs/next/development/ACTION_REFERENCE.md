@@ -149,7 +149,7 @@
 | `media.entities.put_batch` | write | 建立或修改本地目录 | 通用/组合 | 允许 | [源码](../../../lib/next/media/catalog_capability.dart) |
 | `media.entities.remove_batch` | write | 解除本地目录关联 | 通用/组合 | 允许 | [源码](../../../lib/next/media/catalog_capability.dart) |
 | `media.entities.restore` | write | 撤回目录移除 | 通用/组合 | 允许 | [源码](../../../lib/next/media/catalog_capability.dart) |
-| `media.files.list` | read | Return the complete recursive video file list for root, or every indexed file location for workId | 通用/组合 | 允许 | [源码](../../../lib/next/media/media_capability.dart) |
+| `media.files.list` | read | Return the complete recursive video file list for root, every indexed file location for workId, or (with neither) a paged list of every indexed file | 通用/组合 | 允许 | [源码](../../../lib/next/media/media_capability.dart) |
 | `media.files.reveal` | write | 在文件管理器中定位文件 | Core | 允许 | [源码](../../../lib/next/system/desktop.dart) |
 | `media.frames` | read | Take pictures from a video file at given times | Runtime/部分共享 | 允许 | [源码](../../../lib/next/capabilities/media_frames.dart) |
 | `media.hash.match` | read | Match multiple native files against Dandanplay using the MD5 of their first 16 MiB | 通用/组合 | 允许 | [源码](../../../lib/next/media/media_capability.dart) |

@@ -248,7 +248,7 @@ final _specs = [
       id: 'media.sources.login',
       title: 'Initiate media source login',
       description:
-          'Authenticate an SMB/WebDAV source. With explicit userAuthorization, supply a user-provided password. Without a password, auto opens the login window. Secrets stay out of task inputs and receipts. User-completed outcomes return to the asking conversation. Login expires after ten minutes.',
+          'Authenticate an SMB/WebDAV source. Automated path (no human needed): method "password" (or just a password) with the password the user gave you and userAuthorization recording their instruction; the call waits up to 30 seconds for the credentials to be verified and returns connected (true or false; null while the login is still running), state, error when it failed, and jobId (if state is not terminal yet, connected is null: follow jobId with task.wait). Interactive path: method "window" opens the NipaPlay login window, where a person at this device must type the password; it returns at once with jobId only, and the outcome returns to the asking conversation. method "auto" (the default) is "password" when a password is given and "window" otherwise, so without a password it needs a human. Secrets stay out of task inputs and receipts. Login expires after ten minutes.',
       effect: Effect.write,
       input: ObjectSchema({
         'sourceId': _text,
@@ -262,7 +262,9 @@ final _specs = [
         'sourceId': _text,
         'method': _text,
         'jobId': _text,
-        'connected': BooleanSchema()
+        'state': _text,
+        'connected': BooleanSchema(nullable: true),
+        'error': ObjectSchema({}, additionalProperties: true)
       }, required: [
         'sourceId',
         'method'
@@ -300,11 +302,12 @@ final _specs = [
       id: 'media.sources.browse',
       title: 'Browse remote content',
       description:
-          'Browse an SMB/WebDAV root or parent folder and register discovered files and source-native catalogue facts. Recursion uses media.sources.sync. Metadata contains file facts; matching is explicit. Existing assignments and edits are preserved.',
+          'Browse an SMB/WebDAV root or parent folder and register discovered files and source-native catalogue facts. parentId (or its alias path; give at most one) is an absolute path within the source such as "/Anime/" or an entry id returned by an earlier browse; omitted means the source root "/". ".." segments are refused. Recursion uses media.sources.sync. Metadata contains file facts; matching is explicit. Existing assignments and edits are preserved.',
       effect: Effect.write,
       input: ObjectSchema({
         'sourceId': _text,
         'parentId': _text,
+        'path': _text,
       }, required: [
         'sourceId'
       ]),
@@ -407,9 +410,13 @@ final class _SourceAction extends Action<_Json, _Json> {
           result = await service.select(json['sourceId'] as String,
               (json['libraries'] as List).cast<String>());
         case 'media.sources.browse':
+          if (json['parentId'] != null && json['path'] != null) {
+            throw const Failure(FailureCode.invalidInput,
+                'Give parentId or path, not both; path is an alias of parentId.');
+          }
           result = await service.browse(
             json['sourceId'] as String,
-            json['parentId'] as String?,
+            (json['parentId'] ?? json['path']) as String?,
           );
         case 'media.sources.query':
           result = await service.query(json['sourceId'] as String,

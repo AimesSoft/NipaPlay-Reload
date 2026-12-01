@@ -5,6 +5,7 @@ import 'package:nipa_harness/nipa_harness.dart';
 
 import 'download_backend.dart';
 import 'download_paths.dart';
+import 'settle.dart';
 
 final class DownloadExecutor implements JobExecutor {
   DownloadExecutor(
@@ -13,7 +14,8 @@ final class DownloadExecutor implements JobExecutor {
       required this.isEnabled,
       this.pollInterval = const Duration(seconds: 5),
       this.importRetryDelay = const Duration(minutes: 1),
-      this.stallAfter = const Duration(minutes: 5)});
+      this.stallAfter = const Duration(minutes: 5),
+      this.settle = const SettlePolicy()});
   final DownloadBackends backends;
   final DownloadLibrary library;
   final Future<bool> Function() isEnabled;
@@ -22,6 +24,9 @@ final class DownloadExecutor implements JobExecutor {
   /// How long a download goes without a new byte before that is a fact
   /// worth telling whoever started it.
   final Duration stallAfter;
+
+  /// How long a cancelled torrent may take to report itself stopped.
+  final SettlePolicy settle;
   late TaskEngine engine;
   final Map<String, Completer<void>> _workers = {};
   @override
@@ -496,7 +501,10 @@ final class DownloadExecutor implements JobExecutor {
       DownloadSnapshot task, List<JsonMap> files,
       {String? reason}) async {
     if (!task.paused) await backend.pause(task.handle);
-    task = await backend.read(task.handle);
+    // qBittorrent applies stop/pause asynchronously: re-read for a while.
+    final handle = task.handle;
+    task = await settle.until(
+        () => backend.read(handle), (DownloadSnapshot t) => t.paused);
     if (!task.paused) {
       throw const Failure(
           FailureCode.conflict, 'Download backend did not stop the torrent.');

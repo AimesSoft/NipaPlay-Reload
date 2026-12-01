@@ -817,8 +817,9 @@ final class MediaSourcesService {
     final target = invocation == null || password != null
         ? null
         : await returnTarget?.call(invocation);
+    Job job;
     try {
-      final job = await engine.submit(
+      job = await engine.submit(
         type: 'media.sources.login',
         jobId: jobId,
         title: SecretRedactor.text('Log in to ${row['name']}'),
@@ -833,15 +834,45 @@ final class MediaSourcesService {
           if (target != null) 'returnTo': target
         },
       );
-      return {
-        'sourceId': row['sourceId'],
-        'method': method,
-        'jobId': job.jobId,
-      };
     } catch (_) {
       _passwords.remove(jobId);
       rethrow;
     }
+    final result = <String, Object?>{
+      'sourceId': row['sourceId'],
+      'method': method,
+      'jobId': job.jobId,
+    };
+    // A window login waits for a person; a password login needs nobody, so
+    // its caller gets the verified outcome instead of only a job to follow.
+    if (method != 'password') return result;
+    job = await _awaitLogin(job);
+    return {
+      ...result,
+      'state': job.state.wireName,
+      // Not known yet while the login still runs: follow jobId instead.
+      'connected':
+          job.state.isTerminal ? job.state == JobState.succeeded : null,
+      if (job.error case final error?) 'error': error.toJson(),
+    };
+  }
+
+  /// How long a password login answers with its verified outcome before it
+  /// returns the still-running job to follow with task.wait.
+  Duration passwordLoginWait = const Duration(seconds: 30);
+
+  Future<Job> _awaitLogin(Job job) async {
+    final waited = Stopwatch()..start();
+    while (!job.state.isTerminal) {
+      final left = passwordLoginWait - waited.elapsed;
+      if (left <= Duration.zero) break;
+      job = await engine.wait(job.jobId,
+          afterRevision: job.revision,
+          timeout: left < const Duration(seconds: 60)
+              ? left
+              : const Duration(seconds: 60));
+    }
+    return job;
   }
 
   Future<void> completeLogin(JobContext context) async {

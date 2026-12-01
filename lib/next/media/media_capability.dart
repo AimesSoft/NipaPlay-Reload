@@ -288,6 +288,16 @@ final class MediaCapability implements Capability {
   final List<Action> actions;
 }
 
+/// How a merged library ID resolved to this device's works (`LocalWorks`).
+const _mergedWorkSchema = ObjectSchema({
+  'workId': StringSchema(),
+  'primary': StringSchema(),
+  'memberIds': ArraySchema(StringSchema())
+}, required: [
+  'workId',
+  'primary',
+  'memberIds'
+]);
 ActionSpec _spec(String id, String description, Effect effect,
         ObjectSchema input, ObjectSchema output) =>
     ActionSpec(
@@ -353,10 +363,12 @@ final _specs = [
           required: ['works', 'total'])),
   _spec(
       'media.library.work',
-      'Read one Next work with its release and episode structure. M1 animeId retains its Dandanplay meaning.',
+      'Read one Next work with its release and episode structure. M1 animeId retains its Dandanplay meaning. A merged library ID (mesh-work:…, as the library lists it) reads its work on this device, the identified one first when there are several, with merged {workId, primary, memberIds} naming all of them; a merged work only on other devices fails with invalid_input (read it there through mesh.invoke with that device\'s workId from media.management.targets).',
       Effect.read,
       const ObjectSchema({'workId': _text}, required: ['workId']),
-      const ObjectSchema({'work': _libraryWorkSchema}, required: ['work'])),
+      const ObjectSchema(
+          {'work': _libraryWorkSchema, 'merged': _mergedWorkSchema},
+          required: ['work'])),
   _spec(
       'media.library.import_history',
       'Explicitly import Classic paths and visible Dandanplay matches into Next, preserving source observations and conflicts. This is opt-in: startup, history changes, scans and identity writes never import Classic matches automatically. Retained IDs of cleared matches remain evidence; progress is never overwritten.',
@@ -373,15 +385,16 @@ final _specs = [
       const ObjectSchema({'job': _jobRefSchema}, required: ['job'])),
   _spec(
       'media.files.list',
-      'Return the complete recursive video file list for root, or every indexed file location for workId. Includes size, durationMs, technical (container, bitrate in bit/s, video/audio streams; null for files not yet probed), 16 MiB headMd5 and current bindings. Scan refreshes stored probe facts. Read-only: no indexing or identity judgment.',
+      'Return the complete recursive video file list for root, or every indexed file location for workId (a merged library ID such as mesh-work:… lists the files of its works on this device; merged names them), or, with neither root nor workId, every indexed file entity of this device\'s catalogue that has a location: one item per file, path being its first location (this device\'s own available local one first) and locations all of them [{path, source, ownerDeviceId, local, available}], ordered by fileId and paged by limit (default 200, max 1000) and offset; total counts every matching file and nextOffset is the next page\'s offset (null on the last page). sourceId keeps files with a location of that source (local, remote or a media source ID) and localOnly:true those with a local location on this device; both also narrow locations. limit/offset/sourceId/localOnly are only accepted without root and workId. Includes size, durationMs, technical (container, bitrate in bit/s, video/audio streams; null for files not yet probed), 16 MiB headMd5 and current bindings. Scan refreshes stored probe facts. Read-only: no indexing or identity judgment.',
       Effect.read,
       const ObjectSchema({
         'root': _text,
-        'workId': _text
-      }, oneOfRequired: [
-        ['root'],
-        ['workId']
-      ]),
+        'workId': _text,
+        'limit': IntegerSchema(minimum: 1, maximum: 1000),
+        'offset': IntegerSchema(minimum: 0),
+        'sourceId': _text,
+        'localOnly': BooleanSchema(),
+      }),
       const ObjectSchema({
         'files': ArraySchema(ObjectSchema({
           'fileId': StringSchema(nullable: true),
@@ -392,7 +405,20 @@ final _specs = [
           'headMd5': StringSchema(nullable: true),
           'modifiedAt': StringSchema(nullable: true),
           'bindings': ArraySchema(ObjectSchema({}, additionalProperties: true)),
-          'episodes': ArraySchema(ObjectSchema({}, additionalProperties: true))
+          'episodes': ArraySchema(ObjectSchema({}, additionalProperties: true)),
+          'locations': ArraySchema(ObjectSchema({
+            'path': StringSchema(),
+            'source': StringSchema(),
+            'ownerDeviceId': StringSchema(),
+            'local': BooleanSchema(),
+            'available': BooleanSchema()
+          }, required: [
+            'path',
+            'source',
+            'ownerDeviceId',
+            'local',
+            'available'
+          ]))
         }, required: [
           'fileId',
           'path',
@@ -403,7 +429,11 @@ final _specs = [
           'bindings',
           'episodes'
         ])),
-        'total': IntegerSchema()
+        'total': IntegerSchema(),
+        'offset': IntegerSchema(),
+        'limit': IntegerSchema(),
+        'nextOffset': IntegerSchema(nullable: true),
+        'merged': _mergedWorkSchema
       }, required: [
         'files',
         'total'
@@ -837,7 +867,8 @@ final class _MediaAction extends Action<_JsonValue, _JsonValue> {
           'total': works.length
         };
       case 'media.library.work':
-        final id = (await store.entity(json['workId'] as String))['id'];
+        final local = await service.localWorks(json['workId'] as String);
+        final id = (await store.entity(local.primary))['id'];
         final works = (await store.library())
             .where((work) => work['workId'] == id)
             .toList();
@@ -845,7 +876,10 @@ final class _MediaAction extends Action<_JsonValue, _JsonValue> {
           throw const Failure(
               FailureCode.notFound, 'Work is absent from the Next library.');
         }
-        result = {'work': _work(works.single)};
+        result = {
+          'work': _work(works.single),
+          if (local.merged) 'merged': local.toJson()
+        };
       case 'media.library.import_history':
         result = {
           'imported': await service.mutate(

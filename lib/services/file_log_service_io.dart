@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:nipaplay/services/debug_log_service.dart';
+import 'package:nipaplay/services/file_log_files.dart';
 import 'package:nipaplay/utils/storage_service.dart';
 import 'package:path/path.dart' as path;
 import 'package:url_launcher/url_launcher.dart';
@@ -144,7 +145,8 @@ class FileLogService {
 
   Future<void> _prepareCurrentLogFile() async {
     if (_logDirectory == null) return;
-    final filename = '${DateTime.now().millisecondsSinceEpoch}.txt';
+    final filename =
+        '${DateTime.now().millisecondsSinceEpoch}$fileLogExtension';
     final logFile = File(path.join(_logDirectory!.path, filename));
     if (!await logFile.exists()) {
       await logFile.create(recursive: true);
@@ -201,7 +203,7 @@ class FileLogService {
 
     for (final entity in entities) {
       if (entity is! File) continue;
-      if (!entity.path.toLowerCase().endsWith('.txt')) continue;
+      if (!entity.path.toLowerCase().endsWith(fileLogExtension)) continue;
       final fileName = path.basenameWithoutExtension(entity.path);
       final parsedTimestamp = int.tryParse(fileName);
       final stat = await entity.stat();

@@ -62,10 +62,20 @@ extension SourceCatalogStore on IdentityStore {
             final links = await tx.query('media_file_episodes', where: 'file_id=?', whereArgs: [fileId]);
             // Explicitly assigned files keep their existing episode and ranges.
             if (links.isEmpty) {
+              // An unbound file has no other home again: its placeholder,
+              // hidden when it was bound, comes back.
+              await reviveSupersededSourceEntity(tx, id);
               await tx.insert('media_file_episodes', {
                 'file_id': fileId, 'episode_id': id, 'relation': 'source_catalog',
                 'ordinal': 0, 'start_ms': null, 'end_ms': null,
               });
+            } else if (links.any((link) => link['relation'] != 'source_catalog')) {
+              // The file has another episode: a placeholder link superseded by
+              // an explicit one is dropped (a Classic match alone, or a user
+              // restore, keeps it), and source entities this browse made or
+              // refreshed that hold no file stay hidden.
+              await retireSupersededSourceCatalogLinks(tx, fileId);
+              await tombstoneOrphanedSourceEntities(tx, [id]);
             }
           }
         }

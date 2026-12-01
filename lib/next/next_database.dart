@@ -7,6 +7,7 @@ import 'danmaku/migration.dart';
 import 'danmaku/files.dart';
 import 'media/media_migration.dart';
 import 'media/external_sources_migration.dart';
+import 'media/source_catalog_cleanup.dart';
 import 'media/primitives_migration.dart';
 import 'media/metadata_edit_migration.dart';
 import 'media/classic_match_migration.dart';
@@ -142,6 +143,19 @@ Future<Database> openNextDatabase(Directory root,
       ));
   try {
     await finishExternalSourcesMigration(root, db);
+    try {
+      // Hides browse placeholders of files bound by earlier builds (no-op
+      // after). Undoable with media.entities.restore and the logged undoId.
+      final undoId = await sweepSupersededSourceCatalog(db);
+      if (undoId != null) {
+        stderr.writeln('[NextDatabase] superseded source placeholders hidden; '
+            'undo with media.entities.restore $undoId');
+      }
+    } catch (error) {
+      // A tidy-up, like compaction: whatever it trips over (its transaction
+      // rolls back) must not keep the database from opening.
+      stderr.writeln('[NextDatabase] source catalogue sweep skipped: $error');
+    }
     final files = DanmakuFiles(db);
     await files.migrate();
     await pruneActivityInvocations(db);

@@ -45,6 +45,7 @@ final class MeshLibrary {
     files = MeshFiles(mesh, fileReadable, ui.media.store.ownerDeviceId);
     mesh.libraryRequest = request;
     ui.media.searchWorkIds = searchWorkIds;
+    ui.media.mergedWorkTargets = mergedWorkTargets;
     mesh.hostConfigurationChanged = _hostConfigurationChanged;
     _libraryChanges = ui.changes.listen((_) => invalidateIndex());
     _catalogueChanges = CatalogueChanges.forPath(ui.db.path).listen((_) {
@@ -671,6 +672,19 @@ final class MeshLibrary {
   Future<JsonMap> managementTargets(List<String> ids) async {
     await prepareIndex();
     return await worker.call('managementTargets', ids) as JsonMap;
+  }
+
+  /// The members of the merged work [id] as [managementTargets] lists
+  /// them; null when the merged library does not know it.
+  Future<List<JsonMap>?> mergedWorkTargets(String id) async {
+    final entry = ((await managementTargets([id]))['entries'] as List)
+        .cast<Map>()
+        .single;
+    if (entry['error'] != null) return null;
+    return [
+      for (final t in (entry['targets'] as List? ?? const []).cast<Map>())
+        t.cast<String, Object?>()
+    ];
   }
 
   Future<String?> localEpisodeId(String id) async => await _localTarget(id);

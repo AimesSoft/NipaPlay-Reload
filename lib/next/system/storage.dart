@@ -15,6 +15,32 @@ import '../capabilities/classic_action.dart';
 import '../danmaku/files.dart';
 import '../harness_hooks.dart';
 
+/// Next artwork files that a known URL can download again.
+///
+/// A download is named `sha256(url)` plus an extension sniffed from its bytes
+/// (older builds guessed it from the URL), so a file is matched by its
+/// basename without extension. Anything else in the directory — local imports
+/// named by content hash, unknown files, pending writes — is not recoverable
+/// and stays retained, as do paths that snapshots or overrides name directly.
+final class RecoverableArtwork {
+  RecoverableArtwork(String directory, this.hashes, Set<String> protected)
+      : _directory = p.normalize(directory),
+        _protected = {for (final path in protected) p.normalize(path)};
+  final String _directory;
+  final Set<String> hashes;
+  final Set<String> _protected;
+
+  bool contains(Object? path) {
+    if (path is! String) return false;
+    final normalized = p.normalize(path);
+    if (_protected.contains(normalized)) return false;
+    if (!p.equals(p.dirname(normalized), _directory)) return false;
+    final name = p.basename(normalized);
+    if (name.endsWith('.pending')) return false;
+    return hashes.contains(p.basenameWithoutExtension(name));
+  }
+}
+
 final class SystemStorage implements Capability {
   SystemStorage(this.root, this.database, this.hooks);
   final Directory root;
@@ -314,7 +340,7 @@ final class SystemStorage implements Capability {
   }
 
   bool Function() playbackActive = () => false;
-  Future<Set<String>> _recoverableArtwork() async {
+  Future<RecoverableArtwork> _recoverableArtwork() async {
     final urls = <String>{}, protected = <String>{};
     void visit(Object? value) {
       if (value is Map) {
@@ -346,10 +372,10 @@ final class SystemStorage implements Capability {
         in await database.query('media_overrides', columns: ['value'])) {
       visit(jsonDecode(row['value'] as String));
     }
-    return {
-      for (final url in urls)
-        '${root.path}/artwork/${sha256.convert(utf8.encode(url))}${Uri.parse(url).path.endsWith('.png') ? '.png' : '.jpg'}'
-    }.difference(protected);
+    final hashes = {
+      for (final url in urls) sha256.convert(utf8.encode(url)).toString()
+    };
+    return RecoverableArtwork(p.join(root.path, 'artwork'), hashes, protected);
   }
 
   Future<JsonMap> prune(String id) {

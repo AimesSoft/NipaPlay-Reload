@@ -28,6 +28,7 @@ import 'detection.dart';
 import 'mutations.dart';
 import 'storage_lock.dart';
 import 'index_scan.dart';
+import 'locations.dart';
 
 export 'detection.dart';
 
@@ -443,10 +444,20 @@ final class SubtitleLibrary implements SubtitleOperations {
   Future<JsonMap> importSubtitle(JsonMap input, Invocation invocation) =>
       withSubtitleStorage(root, () => _importSubtitle(input, invocation));
 
+  /// Where file [id] is on this device for its subtitle choices: its local
+  /// path as the media library reads it, else (a file on an SMB or WebDAV
+  /// source, which has no local path) its remote locator, never read or
+  /// probed. Throws when the file has no location on this device.
+  Future<String> _targetOf(String id) async {
+    final target = await subtitleTargetOf(identities, id);
+    if (!target.local) return target.locator;
+    return (await media.readFile({'entityId': id}, includeDuration: false))
+        .path;
+  }
+
   Future<JsonMap> _importSubtitle(JsonMap input, Invocation invocation) async {
     final id = await canonicalFileId(db, input['fileId'] as String);
-    final target =
-        (await media.readFile({'entityId': id}, includeDuration: false)).path;
+    final target = await _targetOf(id);
     final sourcePath = input['filePath'] as String;
     final source = input['source'] as JsonMap;
     final sourceUrl = source['url'] as String?;
@@ -565,8 +576,7 @@ final class SubtitleLibrary implements SubtitleOperations {
   Future<JsonMap> mutateFacts(String fileId, String operation, JsonMap input,
       Invocation invocation) async {
     final id = await canonicalFileId(db, fileId);
-    final path =
-        (await media.readFile({'entityId': id}, includeDuration: false)).path;
+    final path = await _targetOf(id);
     final result = await _serial(
         id,
         () => mutateSubtitleFacts(this, id, operation, input, invocation,
@@ -655,13 +665,33 @@ final class SubtitleLibrary implements SubtitleOperations {
 
   Future<bool> loadForPlayback(SubtitleTarget player, String path) async {
     if (await remoteLoader?.call(player, path) == true) return true;
-    if (path.contains('://')) return false;
-    final id = await identities.ensureFile(path);
-    await inspect(id, path);
+    final remote = isRemoteLibraryLocator(path);
+    final String id;
+    if (remote) {
+      // A file on an SMB or WebDAV source: its subtitles by the file id it
+      // is registered under; the file is never probed or read for them.
+      // What applies are the library's local copies (imported files).
+      final registered = await identities.registeredFileId(path);
+      if (registered == null) return false;
+      id = registered;
+    } else {
+      if (path.contains('://')) return false;
+      id = await identities.ensureFile(path);
+      await inspect(id, path);
+    }
     if (player.path != path) return true;
     final value = await facts(id);
+    // A remote file's tracks are never re-inspected: a local copy that is
+    // gone is passed over here instead.
+    Future<bool> usable(JsonMap track) async =>
+        track['available'] == true &&
+        (!remote ||
+            track['origin'] == 'embedded' ||
+            await File(track['playbackPath'] as String? ??
+                    track['path'] as String)
+                .exists());
     for (final track in (value['tracks'] as List).cast<JsonMap>()) {
-      if (track['origin'] != 'embedded' && track['available'] == true) {
+      if (track['origin'] != 'embedded' && await usable(track)) {
         await player.offer(
             track['playbackPath'] as String? ?? track['path'] as String,
             track['title'] as String);
@@ -669,11 +699,13 @@ final class SubtitleLibrary implements SubtitleOperations {
       }
     }
     final selection = value['selection'] as Map?;
-    final track = (value['tracks'] as List)
-        .cast<JsonMap>()
-        .where(
-            (t) => t['id'] == selection?['trackId'] && t['available'] == true)
-        .firstOrNull;
+    JsonMap? track;
+    for (final t in (value['tracks'] as List).cast<JsonMap>()) {
+      if (t['id'] == selection?['trackId'] && await usable(t)) {
+        track = t;
+        break;
+      }
+    }
     if (track != null) {
       if (track['origin'] == 'embedded') {
         await player.applyEmbedded(track['index'] as int);

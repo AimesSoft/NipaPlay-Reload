@@ -4,6 +4,7 @@ import 'package:nipa_harness/nipa_harness.dart';
 
 import 'service.dart';
 import 'detail_layout.dart';
+import 'local_targets.dart';
 import '../subtitles/facts.dart';
 import '../media/metadata_coverage.dart';
 
@@ -356,35 +357,47 @@ extension UiMetadataFacts on UiDataService {
           throw const Failure(
               FailureCode.invalidInput, 'entries must not be empty.');
         }
+        // The ID each edit was asked for: a merged library ID writes every
+        // member of it on this device.
+        final requested = <String>[];
         for (final entry in entries) {
-          final id = entry['entityId'] as String,
+          final asked = entry['entityId'] as String,
               kind = entry['kind'] as String;
-          final entity = await media.store.entity(id);
-          if (entity['kind'] != (kind == 'still' ? 'episode' : 'work')) {
-            throw const Failure(FailureCode.invalidInput,
-                'backdrop/poster/logo require a work; still requires an episode.');
-          }
-          if (!seen.add('$id/$kind')) {
-            throw const Failure(
-                FailureCode.invalidInput, 'Duplicate entityId/kind in batch.');
-          }
-          edits.add({
-            'entityId': id,
-            'field': 'artwork.$kind',
-            'mode': 'persistent',
-            'value': {
-              ...await artwork.prepare(
-                  url: entry['url'] as String?, file: entry['file'] as String?),
-              'source': entry['source']
+          final ids = await localEntities(asked, episode: kind == 'still');
+          for (final id in ids) {
+            final entity = await media.store.entity(id);
+            if (entity['kind'] != (kind == 'still' ? 'episode' : 'work')) {
+              throw const Failure(FailureCode.invalidInput,
+                  'backdrop/poster/logo require a work; still requires an episode.');
             }
-          });
+            if (!seen.add('$id/$kind')) {
+              throw const Failure(FailureCode.invalidInput,
+                  'Duplicate entityId/kind in batch.');
+            }
+          }
+          final value = {
+            ...await artwork.prepare(
+                url: entry['url'] as String?, file: entry['file'] as String?),
+            'source': entry['source']
+          };
+          for (final id in ids) {
+            requested.add(asked);
+            edits.add({
+              'entityId': id,
+              'field': 'artwork.$kind',
+              'mode': 'persistent',
+              'value': value
+            });
+          }
         }
         await media.store.overrideFields(edits, invocation);
         return {
           'entries': [
-            for (final e in edits)
+            for (final (i, e) in edits.indexed)
               {
                 'entityId': e['entityId'],
+                if (requested[i] != e['entityId'])
+                  'requestedEntityId': requested[i],
                 'kind': (e['field'] as String).substring(8),
                 'saved': true,
                 'effectiveKind': (e['field'] as String).substring(8),

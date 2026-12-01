@@ -810,9 +810,7 @@ final class LibraryProjection {
           .reduce(math.max)
           .compareTo(a.value.map((w) => w['added'] as int).reduce(math.max)));
     for (final group in sorted) {
-      final members = group.value
-        ..sort((a, b) =>
-            (a['local'] == true ? 0 : 1).compareTo(b['local'] == true ? 0 : 1));
+      final members = primaryFirst(group.value);
       final keys = members
           .expand((w) => (w['keys'] as List).cast<String>())
           .toSet()
@@ -1016,6 +1014,7 @@ final class LibraryProjection {
             'deviceId': member['deviceId'],
             'workId': member['id'],
             'local': member['local'],
+            'identified': (member['keys'] as List).isNotEmpty,
             'online': member['online'],
             'reason': member['online'] == true ? null : 'source_device_offline',
             'episodes': [
@@ -1035,8 +1034,9 @@ final class LibraryProjection {
             ],
           }
       ];
-      // The first member's artwork is copied: the others fill its gaps.
-      value['artwork'] = {...value['artwork'] as JsonMap};
+      // Each picture from the member that chose it, else the primary's,
+      // else the first that has one (mergedArtwork).
+      value['artwork'] = mergedArtwork(members);
       for (final w in members.skip(1)) {
         final other = w['value'] as JsonMap;
         if (value['title'] == '未命名作品') value['title'] = other['title'];
@@ -1048,11 +1048,6 @@ final class LibraryProjection {
           'runtimeMs'
         ]) {
           value[field] ??= other[field];
-        }
-        final art = value['artwork'] as JsonMap,
-            otherArt = other['artwork'] as JsonMap;
-        for (final field in ['poster', 'backdrop', 'logo', 'tint']) {
-          art[field] ??= otherArt[field];
         }
         for (final field in ['genres', 'ratings', 'danmaku']) {
           if ((value[field] as List).isEmpty) value[field] = other[field];
@@ -1443,6 +1438,62 @@ final class LibraryProgress {
 // including when an unbound record would otherwise bridge conflicting groups.
 String _fileToken(Map file) =>
     'file:${file['sample']}:${file['startMs'] ?? 0}:${file['endMs']}';
+
+/// The works of one merged group, the primary first: this device's before
+/// other devices', and among those an identified work (one with an identity
+/// key) before an unidentified one, such as a single file left over from
+/// before the show was matched; otherwise in the order of [works].
+List<JsonMap> primaryFirst(List<JsonMap> works) {
+  int rank(JsonMap w) =>
+      (w['local'] == true ? 0 : 2) +
+      ((w['keys'] as List? ?? const []).isEmpty ? 1 : 0);
+  final ranked = [for (var i = 0; i < works.length; i++) (i, works[i])]
+    ..sort((a, b) {
+      final byRank = rank(a.$2).compareTo(rank(b.$2));
+      return byRank != 0 ? byRank : a.$1.compareTo(b.$1);
+    });
+  return [for (final (_, w) in ranked) w];
+}
+
+/// The merged card's pictures, one kind at a time, from the works of one
+/// group in [primaryFirst] order: a work whose own catalogue holds an
+/// explicit override of that picture (`artwork.<kind>` among its metadata
+/// fields, set by media.artwork.set or media.metadata.put), else an
+/// identified work of this device, else the first work that has one. The
+/// tint goes with the picture it is taken from: the backdrop, else the
+/// poster.
+JsonMap mergedArtwork(List<JsonMap> members) {
+  JsonMap art(JsonMap w) =>
+      ((w['value'] as Map)['artwork'] as Map? ?? const {})
+          .cast<String, Object?>();
+  bool overridden(JsonMap w, String kind) {
+    final fields = (w['metadata'] as Map?)?['fields'];
+    return fields is Map && fields['artwork.$kind'] is Map;
+  }
+
+  bool identifiedHere(JsonMap w) =>
+      w['local'] == true && (w['keys'] as List? ?? const []).isNotEmpty;
+  final result = members.isEmpty ? <String, Object?>{} : {...art(members.first)};
+  JsonMap? tintFrom;
+  for (final kind in ['poster', 'backdrop', 'logo']) {
+    final having = [
+      for (final w in members)
+        if (art(w)[kind] != null) w
+    ];
+    final chosen = having.where((w) => overridden(w, kind)).firstOrNull ??
+        having.where(identifiedHere).firstOrNull ??
+        having.firstOrNull;
+    result[kind] = chosen == null ? null : art(chosen)[kind];
+    if (chosen != null &&
+        kind != 'logo' &&
+        (kind == 'backdrop' || tintFrom == null)) {
+      tintFrom = chosen;
+    }
+  }
+  result['tint'] = (tintFrom == null ? null : art(tintFrom)['tint']) ??
+      members.map((w) => art(w)['tint']).whereType<int>().firstOrNull;
+  return result;
+}
 
 bool _compatibleIdentities(JsonMap a, JsonMap b, {bool episode = false}) {
   Map<String, Set<String>> identities(JsonMap record) {

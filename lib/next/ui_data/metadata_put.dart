@@ -52,18 +52,25 @@ extension UiMetadataPut on UiDataService {
   Future<JsonMap> putMetadata(JsonMap input, Invocation invocation) =>
       media.mutate(() async {
         final store = media.store, db = store.database;
-        final workId = input['workId'] as String;
         final key = stableMediaId(
             'media.metadata.put', [invocation.origin, input['requestId']]);
         final fingerprint = stableMediaId('input', input);
+        // A replay answers with what was saved, before the workId is
+        // resolved again: a merged ID the mesh index no longer knows (or
+        // cannot reach) does not fail a put that already happened.
         final saved = await store.operation(key, fingerprint);
         if (saved != null) {
           return {
             ...saved,
             'replayed': true,
-            'uiFacts': await metadataSummary(workId)
+            'uiFacts': await metadataSummary(
+                (saved['workId'] ?? input['workId']) as String)
           };
         }
+        // A merged library ID: the identified work of this device takes the
+        // put, its other works here the same work.* fields.
+        final local = await media.localWorks(input['workId'] as String);
+        final workId = local.primary;
 
         final workRows = await db.query('media_entities',
             where: "id=? AND kind='work'", whereArgs: [workId]);
@@ -75,6 +82,16 @@ extension UiMetadataPut on UiDataService {
         final workTitle =
             decodeMediaJson(workRows.single['attributes'])['title'];
         final family = await store.metadataFamily(workId);
+        final families = <String, List<String>>{workId: family};
+        for (final member in local.ids.skip(1)) {
+          final rows = await db.query('media_entities',
+              where: "id=? AND kind='work'", whereArgs: [member]);
+          if (rows.isEmpty ||
+              decodeMediaJson(rows.single['attributes'])['removed'] == true) {
+            continue;
+          }
+          families[member] = await store.metadataFamily(member);
+        }
 
         final problems = <JsonMap>[];
         void problem(String path, String error, [FailureCode? code]) =>
@@ -169,6 +186,15 @@ extension UiMetadataPut on UiDataService {
         final work = (input['work'] as Map?)?.cast<String, Object?>() ?? {};
         final workUnits = await units('work', workId, work,
             images: {'poster', 'backdrop', 'logo'});
+        // The same work fields on the merged work's other members here.
+        final memberUnits = <String, List<_Unit>>{
+          for (final member in families.keys)
+            if (member != workId)
+              member: [
+                for (final u in workUnits)
+                  _Unit(u.path, member, u.name, u.rows, sourced: u.sourced)
+              ]
+        };
 
         // Which episodes the items mean, and which do not exist yet.
         final catalogue = await db.rawQuery(
@@ -371,20 +397,21 @@ extension UiMetadataPut on UiDataService {
           return (value: jsonDecode(rows.single['value'] as String), found: true);
         }
 
-        final groups = <String, List<_Unit>>{};
-        for (final unit in [
+        final allUnits = [
           ...workUnits,
-          for (final t in targets) ...t.units
-        ]) {
+          for (final t in targets) ...t.units,
+          for (final list in memberUnits.values) ...list
+        ];
+        final groups = <String, List<_Unit>>{};
+        for (final unit in allUnits) {
           groups.putIfAbsent(unit.entityId, () => []).add(unit);
         }
         final sources = <String, JsonMap>{};
         for (final entry in groups.entries) {
-          final ids = entry.key == workId
-              ? family
-              : newEpisodeRows.any((r) => r['id'] == entry.key)
+          final ids = families[entry.key] ??
+              (newEpisodeRows.any((r) => r['id'] == entry.key)
                   ? <String>[]
-                  : [entry.key];
+                  : [entry.key]);
           final recorded = ids.isEmpty
               ? null
               : (await current(ids, 'fieldSources')).value;
@@ -437,7 +464,13 @@ extension UiMetadataPut on UiDataService {
         final result = <String, Object?>{
           'requestId': input['requestId'],
           'workId': workId,
+          if (local.merged) 'merged': local.toJson(),
           if (workUnits.isNotEmpty) 'work': outcome(workUnits),
+          if (workUnits.isNotEmpty && memberUnits.isNotEmpty)
+            'members': [
+              for (final e in memberUnits.entries)
+                {'workId': e.key, 'work': outcome(e.value)}
+            ],
           'episodes': [
             for (final t in targets)
               {
@@ -463,15 +496,9 @@ extension UiMetadataPut on UiDataService {
             'releases': [for (final r in newReleaseRows) r['id']],
             'episodes': [for (final r in newEpisodeRows) r['id']]
           },
-          'written': [
-            ...workUnits,
-            for (final t in targets) ...t.units
-          ].where((u) => u.changed).length +
+          'written': allUnits.where((u) => u.changed).length +
               targets.where((t) => t.numbering?.changed == true).length,
-          'unchanged': [
-            ...workUnits,
-            for (final t in targets) ...t.units
-          ].where((u) => !u.changed).length +
+          'unchanged': allUnits.where((u) => !u.changed).length +
               targets.where((t) => t.numbering?.changed == false).length,
         };
 

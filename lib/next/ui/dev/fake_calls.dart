@@ -742,6 +742,53 @@ final class FakeCalls {
   static String _fileName(UiEpisode e) =>
       e.number?.toString().padLeft(2, '0') ?? e.title ?? e.episodeId;
 
+  /// `media.files.list` items of the own work [own], on its device.
+  List<JsonMap> _filesOf(String own) {
+    final device = _deviceOf(own);
+    final key = _merged(own).substring(5);
+    final work = world.catalog.work(key);
+    final ref = _matchOf(own);
+    return [
+      for (final e in _episodesOfKey(key))
+        if (e.device?.name == device)
+          {
+            'fileId': _fileOf(own, e),
+            'path': '$_home/Movies/${work.title}/${_fileName(e)}.mkv',
+            'size': 1400000000 + (e.number ?? 0) * 7340032,
+            'durationMs': 1440000,
+            'headMd5': '${e.episodeId.hashCode.abs()}'.padLeft(32, '0'),
+            'modifiedAt': '2026-09-30T12:00:00.000Z',
+            'bindings': [
+              if (ref != null && e.number != null)
+                {
+                  'bindingId': 'fake-file-binding-${e.episodeId}@$own',
+                  'ref': {
+                    'provider': ref['provider'],
+                    'objectType': 'episode',
+                    'externalId':
+                        '${ref['externalId']}${'${e.number}'.padLeft(4, '0')}',
+                    'scope': 'anime/${ref['externalId']}',
+                  },
+                  'relation': 'exact',
+                  'scope': '{"order":"provider"}',
+                  'boundBy': 'user',
+                  'source': 'explicit_binding',
+                }
+            ],
+            'episodes': [
+              {
+                'episodeId':
+                    device == null ? e.episodeId : '${e.episodeId}@$device',
+                'relation': 'primary',
+                'ordinal': 0,
+                'startMs': null,
+                'endMs': null,
+              }
+            ],
+          }
+    ];
+  }
+
   List<UiEpisode> _episodesOfKey(String key) => world.catalog.owns(key)
       ? world.catalog.episodes(key)
       : world._episodesOf(key);
@@ -1714,50 +1761,39 @@ final class FakeCalls {
             ]
           }),
       a('media.files.list', (input) {
-        final own = input['workId'] as String;
-        final device = _deviceOf(own);
-        final key = _merged(own).substring(5);
-        final work = world.catalog.work(key);
-        final ref = _matchOf(own);
-        final files = [
-          for (final e in _episodesOfKey(key))
-            if (e.device?.name == device)
-              {
-                'fileId': _fileOf(own, e),
-                'path': '$_home/Movies/${work.title}/${_fileName(e)}.mkv',
-                'size': 1400000000 + (e.number ?? 0) * 7340032,
-                'durationMs': 1440000,
-                'headMd5': '${e.episodeId.hashCode.abs()}'.padLeft(32, '0'),
-                'modifiedAt': '2026-09-30T12:00:00.000Z',
-                'bindings': [
-                  if (ref != null && e.number != null)
+        final own = input['workId'] as String?;
+        if (own == null) {
+          // Neither root nor workId: every file of this device, one page.
+          final all = [
+            for (final key in world._meta.keys)
+              for (final file in _filesOf('fake:$key'))
+                {
+                  ...file,
+                  'locations': [
                     {
-                      'bindingId': 'fake-file-binding-${e.episodeId}@$own',
-                      'ref': {
-                        'provider': ref['provider'],
-                        'objectType': 'episode',
-                        'externalId':
-                            '${ref['externalId']}${'${e.number}'.padLeft(4, '0')}',
-                        'scope': 'anime/${ref['externalId']}',
-                      },
-                      'relation': 'exact',
-                      'scope': '{"order":"provider"}',
-                      'boundBy': 'user',
-                      'source': 'explicit_binding',
+                      'path': file['path'],
+                      'source': 'local',
+                      'ownerDeviceId': 'this-mac',
+                      'local': true,
+                      'available': true,
                     }
-                ],
-                'episodes': [
-                  {
-                    'episodeId':
-                        device == null ? e.episodeId : '${e.episodeId}@$device',
-                    'relation': 'primary',
-                    'ordinal': 0,
-                    'startMs': null,
-                    'endMs': null,
-                  }
-                ],
-              }
-        ];
+                  ],
+                }
+          ]..sort((a, b) =>
+              (a['fileId'] as String).compareTo(b['fileId'] as String));
+          final offset = (input['offset'] as num?)?.toInt() ?? 0,
+              limit = (input['limit'] as num?)?.toInt() ?? 200;
+          final page = all.skip(offset).take(limit).toList();
+          return {
+            'files': page,
+            'total': all.length,
+            'offset': offset,
+            'limit': limit,
+            'nextOffset':
+                offset + page.length < all.length ? offset + page.length : null,
+          };
+        }
+        final files = _filesOf(own);
         return {'files': files, 'total': files.length};
       }),
       a('media.metadata.get',

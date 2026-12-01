@@ -280,9 +280,14 @@ final class ArtworkCache {
       throw const Failure(FailureCode.invalidInput,
           'Artwork must use an HTTP(S) URL without credentials.');
     }
-    final file = File(p.join(root.path, 'artwork',
-        '${sha256.convert(utf8.encode(url))}${uri.path.endsWith('.png') ? '.png' : '.jpg'}'));
-    if (await file.exists()) return file.path;
+    final hash = sha256.convert(utf8.encode(url)).toString();
+    final directory = p.join(root.path, 'artwork');
+    // Older builds named downloads by the URL suffix, so a file may exist
+    // under any known extension; decoders sniff content, not names.
+    for (final extension in artworkExtensions) {
+      final existing = File(p.join(directory, '$hash$extension'));
+      if (await existing.exists()) return existing.path;
+    }
     final response = await fetchImage(uri);
     if (response.statusCode != 200) {
       throw Failure(FailureCode.unavailable,
@@ -290,6 +295,9 @@ final class ArtworkCache {
     }
     // Verify raster data before publishing a path, including logos.
     await validateRaster(response.bodyBytes);
+    final file = File(p.join(
+        directory,
+        '$hash${sniffArtworkExtension(response.bodyBytes) ?? legacyArtworkUrlExtension(url)}'));
     await file.parent.create(recursive: true);
     final staging = File('${file.path}.pending');
     await staging.writeAsBytes(response.bodyBytes, flush: true);
@@ -325,8 +333,10 @@ final class ArtworkCache {
     }
     final bytes = await File(file).readAsBytes();
     await validateRaster(bytes);
-    final target =
-        File(p.join(root.path, 'artwork', '${sha256.convert(bytes)}.png'));
+    // Name by content so a JPEG is never published as `.png`. Overrides
+    // saved by older builds keep their `.png` path, which still resolves.
+    final target = File(p.join(root.path, 'artwork',
+        '${sha256.convert(bytes)}${sniffArtworkExtension(bytes) ?? '.png'}'));
     await target.parent.create(recursive: true);
     if (!await target.exists()) {
       final staging = File('${target.path}.pending');
@@ -345,6 +355,37 @@ final class ArtworkCache {
 
   void close() => _client.close();
 }
+
+/// Extensions the artwork cache may publish, most common first.
+const artworkExtensions = ['.jpg', '.png', '.webp', '.gif'];
+
+/// The file extension for raster [bytes] judged by their magic number, or
+/// null when the format is not one the cache names specifically.
+String? sniffArtworkExtension(List<int> bytes) {
+  bool at(int offset, List<int> magic) {
+    if (bytes.length < offset + magic.length) return false;
+    for (var i = 0; i < magic.length; i++) {
+      if (bytes[offset + i] != magic[i]) return false;
+    }
+    return true;
+  }
+
+  if (at(0, const [0x89, 0x50, 0x4E, 0x47])) return '.png';
+  if (at(0, const [0xFF, 0xD8, 0xFF])) return '.jpg';
+  // RIFF....WEBP
+  if (at(0, const [0x52, 0x49, 0x46, 0x46]) &&
+      at(8, const [0x57, 0x45, 0x42, 0x50])) {
+    return '.webp';
+  }
+  // GIF8 (GIF87a / GIF89a)
+  if (at(0, const [0x47, 0x49, 0x46, 0x38])) return '.gif';
+  return null;
+}
+
+/// The extension older builds chose for a downloaded URL. Still used as the
+/// fallback when the downloaded bytes are not a sniffed format.
+String legacyArtworkUrlExtension(String url) =>
+    (Uri.tryParse(url)?.path ?? '').endsWith('.png') ? '.png' : '.jpg';
 
 UiArtwork uiArtwork(JsonMap row) => UiArtwork(
     backdrop: row['backdrop'] as String?,

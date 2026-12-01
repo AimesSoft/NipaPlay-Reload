@@ -13,6 +13,7 @@ import 'projection.dart';
 import 'media_probe.dart';
 import 'identity_store.dart';
 import 'file_identity_merge.dart';
+import 'local_works.dart';
 import 'metadata_provider.dart';
 
 final class MediaService {
@@ -33,6 +34,24 @@ final class MediaService {
   final Future<int?> Function(String path) durationProbe;
   String? Function()? currentPath;
   Future<List<String?>> Function(List<ExternalRef>)? searchWorkIds;
+
+  /// The members of a merged library work ID, as its
+  /// `media.management.targets` entry lists them; null when the merged
+  /// library does not know the ID. Installed by the Mesh library; without
+  /// it every ID stands for itself.
+  Future<List<JsonMap>?> Function(String workId)? mergedWorkTargets;
+
+  /// This device's own works behind [workId] (see [LocalWorks]): a merged
+  /// library ID resolves to its local members, any other ID to itself.
+  /// A merged work only on other devices fails with invalid_input naming
+  /// them; an unknown merged ID with not_found.
+  Future<LocalWorks> localWorks(String workId) async {
+    final resolver = mergedWorkTargets;
+    if (resolver == null || !isMergedLibraryId(workId)) {
+      return LocalWorks(workId, [workId]);
+    }
+    return localWorksOf(workId, await resolver(workId));
+  }
 
   Future<List<JsonMap>> searchResults(List<MetadataRecord> records) async {
     final ids = await acceptedWorkIds([for (final r in records) r.ref]);
@@ -437,24 +456,45 @@ final class MediaService {
     );
   }
 
+  /// `media.files.list`: the video files under `root`, the files of a
+  /// work (`workId`; a merged library ID lists its local members' files),
+  /// or, with neither, every indexed file entity with its locations, a page
+  /// at a time ([listAllFiles]).
   Future<JsonMap> listFiles(JsonMap input) async {
+    final root = input['root'] as String?, workId = input['workId'] as String?;
+    if (root != null && workId != null) {
+      throw const Failure(
+          FailureCode.invalidInput, 'Give root, workId, or neither (all files).');
+    }
+    if ((root != null || workId != null) &&
+        const ['limit', 'offset', 'sourceId', 'localOnly']
+            .any(input.containsKey)) {
+      throw const Failure(FailureCode.invalidInput,
+          'limit, offset, sourceId and localOnly apply only without root and workId.');
+    }
+    if (root == null && workId == null) return listAllFiles(input);
     final result = <JsonMap>[];
-    if (input['root'] case final String root) {
+    if (root != null) {
       for (final path in await directoryFiles(root)) {
         final info = await readFile({'path': path});
         result.add(await _fileDescription(info.fileId, path, info.probe));
       }
     } else {
-      final work = await store.entity(input['workId'] as String);
-      final workId = work['id'] as String;
-      if (work['kind'] != 'work') {
-        throw const Failure(
-            FailureCode.invalidInput, 'workId must reference a work.');
+      final local = await localWorks(workId!);
+      final ids = <String>[];
+      for (final member in local.ids) {
+        final work = await store.entity(member);
+        if (work['kind'] != 'work') {
+          throw const Failure(
+              FailureCode.invalidInput, 'workId must reference a work.');
+        }
+        ids.add(work['id'] as String);
       }
       final rows = await store.database.rawQuery(
           'SELECT DISTINCT f.id FROM media_entities f JOIN media_file_episodes fe ON fe.file_id=f.id '
-          'JOIN media_entities e ON e.id=fe.episode_id JOIN media_entities r ON r.id=e.parent_id WHERE r.parent_id=? ORDER BY f.id',
-          [workId]);
+          'JOIN media_entities e ON e.id=fe.episode_id JOIN media_entities r ON r.id=e.parent_id '
+          'WHERE r.parent_id IN (${List.filled(ids.length, '?').join(',')}) ORDER BY f.id',
+          ids);
       for (final row in rows) {
         final id = row['id'] as String;
         final file = await store.entity(id);
@@ -464,8 +504,99 @@ final class MediaService {
               (file['attributes'] as JsonMap)['probe'] as JsonMap));
         }
       }
+      if (local.merged) {
+        return {'files': result, 'total': result.length, 'merged': local.toJson()};
+      }
     }
     return {'files': result, 'total': result.length};
+  }
+
+  /// Every file entity of this device's catalogue that has a location (a
+  /// merged-away file ID is not listed again), ordered by file ID, one item
+  /// per file: the first location (this device's own available local one
+  /// first) as `path`, and every location in `locations`. `sourceId` keeps
+  /// the files with a location of that source (`local`, `remote`, or a
+  /// media source ID, whatever server it is scoped to); `localOnly` those
+  /// with a local location on this device; both narrow `locations` alike.
+  /// `limit` (default 200, at most 1000) and `offset` page it: `total`
+  /// counts every matching file, `nextOffset` is null on the last page.
+  Future<JsonMap> listAllFiles(JsonMap input) async {
+    final limit = math.min((input['limit'] as num?)?.toInt() ?? 200, 1000);
+    final offset = (input['offset'] as num?)?.toInt() ?? 0;
+    if (limit < 1 || offset < 0) {
+      throw const Failure(FailureCode.invalidInput,
+          'limit must be 1..1000 and offset at least 0.');
+    }
+    final sourceId = input['sourceId'] as String?;
+    final localOnly = input['localOnly'] == true;
+    final filters = <String>[], args = <Object?>[];
+    if (sourceId != null) {
+      filters.add('(l.source=? OR instr(l.source,?)=1)');
+      args.addAll([sourceId, '$sourceId@']);
+    }
+    if (localOnly) {
+      filters.add("l.source='local' AND l.owner_device_id=?");
+      args.add(store.ownerDeviceId);
+    }
+    final located = [
+      'l.file_id=f.id',
+      ...filters,
+    ].join(' AND ');
+    final where = "f.kind='file' "
+        'AND NOT EXISTS (SELECT 1 FROM media_file_aliases a WHERE a.old_id=f.id) '
+        'AND EXISTS (SELECT 1 FROM media_locations l WHERE $located)';
+    final db = store.database;
+    final total = (await db.rawQuery(
+            'SELECT COUNT(*) AS n FROM media_entities f WHERE $where', args))
+        .single['n'] as int;
+    final rows = await db.rawQuery(
+        'SELECT f.id,f.attributes FROM media_entities f WHERE $where '
+        'ORDER BY f.id LIMIT ? OFFSET ?',
+        [...args, limit, offset]);
+    final files = <JsonMap>[];
+    for (final row in rows) {
+      final id = row['id'] as String;
+      final locations = await db.rawQuery(
+          'SELECT l.source,l.owner_device_id,l.locator,l.available '
+          'FROM media_locations l JOIN media_entities f ON f.id=l.file_id '
+          'WHERE f.id=? AND $located ORDER BY l.id',
+          [id, ...args]);
+      final own = store.ownerDeviceId;
+      // This device's own local file first, then its other locations,
+      // then other devices'; an available one before an unavailable one.
+      int rank(Map l) =>
+          (l['owner_device_id'] != own
+              ? 4
+              : l['source'] == 'local'
+                  ? 0
+                  : 2) +
+          (l['available'] == 1 ? 0 : 1);
+      final ordered = [...locations]
+        ..sort((a, b) => rank(a).compareTo(rank(b)));
+      final probe = decodeMediaJson(row['attributes'])['probe'];
+      files.add({
+        ...await _fileDescription(id, ordered.first['locator'] as String,
+            probe is Map ? probe.cast<String, Object?>() : <String, Object?>{}),
+        'locations': [
+          for (final l in ordered)
+            {
+              'path': l['locator'],
+              'source': l['source'],
+              'ownerDeviceId': l['owner_device_id'],
+              'local': l['owner_device_id'] == own,
+              'available': l['available'] == 1,
+            }
+        ],
+      });
+    }
+    final next = offset + files.length;
+    return {
+      'files': files,
+      'total': total,
+      'offset': offset,
+      'limit': limit,
+      'nextOffset': files.isNotEmpty && next < total ? next : null,
+    };
   }
 
   Future<JsonMap> _fileDescription(

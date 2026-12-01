@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -46,6 +47,23 @@ void main() {
     // The diagnostic must leave the endpoint closed, preserving the failure.
     final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, port);
     await socket.close();
+  });
+
+  test('passes a Uint8List body through, as the native SMB reader streams it',
+      () async {
+    final diagnostics = RemoteProxyDiagnostics('SMB');
+    final body = Stream<Uint8List>.fromIterable([
+      Uint8List.fromList([1, 2]),
+      Uint8List.fromList([3]),
+    ]);
+    final response = await diagnostics.wrap((_) => Response(206, body: body))(
+        Request('GET', Uri.parse('http://localhost/smb/stream?conn=c&path=p'),
+            headers: {'range': 'bytes=0-2'}));
+    expect(response.statusCode, 206);
+    final received = <int>[];
+    await response.read().forEach(received.addAll);
+    expect(received, [1, 2, 3]);
+    expect(logs.join('\n'), isNot(contains('handler-error')));
   });
 
   test('preserves status, headers, bytes and stream errors without URL secrets',

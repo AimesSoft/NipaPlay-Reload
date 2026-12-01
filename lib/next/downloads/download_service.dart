@@ -5,6 +5,7 @@ import 'package:nipa_harness/nipa_harness.dart';
 import 'download_backend.dart';
 import 'download_executor.dart';
 import 'download_paths.dart';
+import 'settle.dart';
 
 /// Coordinates identity and controls for GUI and Actions. The backend remains
 /// the source of live torrent/seeding state; the engine owns durable stages.
@@ -13,11 +14,15 @@ final class DownloadService {
       {required this.engine,
       required this.executor,
       required this.backends,
-      required this.library});
+      required this.library,
+      this.settle = const SettlePolicy()});
   final TaskEngine engine;
   final DownloadExecutor executor;
   final DownloadBackends backends;
   final DownloadLibrary library;
+
+  /// How long deleted data may take to disappear from the backend's disk.
+  final SettlePolicy settle;
   Future<JsonMap?> Function(Invocation)? returnTarget;
   JsonMap? _lastBandwidthFacts;
 
@@ -178,7 +183,10 @@ final class DownloadService {
   Future<Job> _downloadJob(String jobId) async {
     final job = await engine.get(jobId);
     if (job.type != 'download') {
-      throw const Failure(FailureCode.invalidInput, 'Job is not a download.');
+      throw Failure(
+          FailureCode.invalidInput,
+          'Job $jobId is a ${job.type} job, not a download; '
+          'read it with task.get (or task.wait).');
     }
     return job;
   }
@@ -537,11 +545,20 @@ final class DownloadService {
               }
             }
             await backend.delete(task.handle);
-            for (final file in task.files) {
-              if (file.included && await backend.readSize(file) != null) {
-                throw const Failure(FailureCode.unavailable,
-                    'Download session was removed but a downloaded file remains.');
-              }
+            // qBittorrent deletes the files a moment after it answers.
+            final included = [
+              for (final file in task.files)
+                if (file.included) file
+            ];
+            final remaining = await settle.until(
+                () async => [
+                      for (final file in included)
+                        if (await backend.readSize(file) != null) file
+                    ],
+                (List<DownloadFile> left) => left.isEmpty);
+            if (remaining.isNotEmpty) {
+              throw const Failure(FailureCode.unavailable,
+                  'Download session was removed but a downloaded file remains.');
             }
           } else {
             await backend.remove(task.handle);

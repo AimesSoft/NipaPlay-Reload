@@ -6,6 +6,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import '../media/file_identity_merge.dart' show canonicalFileId;
 import '../media/presentation.dart';
 import '../media/presentation_store.dart';
+import 'local_targets.dart';
 import 'service.dart';
 
 /// Where each part of a work's page comes from, for the agent: the page's
@@ -213,14 +214,14 @@ extension UiDetailLayout on UiDataService {
             conflictAlgorithm: ConflictAlgorithm.replace);
       }
     } else {
-      final entity = await _localWork(scope);
       await media.store.overrideFields([
-        {
-          'entityId': entity,
-          'field': 'presentation',
-          'value': rule?.toJson(),
-          'mode': rule == null ? 'clear' : 'persistent',
-        }
+        for (final entity in await _localWorks(scope))
+          {
+            'entityId': entity,
+            'field': 'presentation',
+            'value': rule?.toJson(),
+            'mode': rule == null ? 'clear' : 'persistent',
+          }
       ], invocation);
     }
     notifyLibraryChanged();
@@ -232,32 +233,27 @@ extension UiDetailLayout on UiDataService {
     };
   }
 
-  /// A work entity of this device's library; a merged library ID names
-  /// its owners through media.management.targets.
-  Future<String> _localWork(String workId) async {
-    var id = workId;
-    if (meshLibrary case final mesh? when workId.startsWith('mesh-')) {
-      final entry = ((await mesh.managementTargets([workId]))['entries']
-              as List)
-          .cast<Map>()
-          .single;
-      final local = [
-        for (final t in (entry['targets'] as List? ?? const []).cast<Map>())
-          if (t['local'] == true) t['workId'] as String
-      ].firstOrNull;
-      if (local == null) {
-        throw const Failure(FailureCode.invalidInput,
-            'This merged work is not on this device; set its rule on the device that holds it (media.management.targets names it).');
+  /// A work entity of this device's library; a merged library ID stands
+  /// for its primary work here ([_localWorks]).
+  Future<String> _localWork(String workId) async =>
+      (await _localWorks(workId)).first;
+
+  /// The work entities of this device's library behind [workId]: a merged
+  /// library ID names every member of it here (media.management.targets
+  /// lists them), the primary first; a work only on another device is set
+  /// there.
+  Future<List<String>> _localWorks(String workId) async {
+    final ids = <String>[];
+    for (final member in await localEntities(workId)) {
+      final id = await canonicalFileId(db, member);
+      final rows = await db.query('media_entities',
+          columns: ['kind'], where: 'id=?', whereArgs: [id]);
+      if (rows.isEmpty || rows.single['kind'] != 'work') {
+        throw const Failure(
+            FailureCode.notFound, 'workId must identify a library work.');
       }
-      id = local;
+      if (!ids.contains(id)) ids.add(id);
     }
-    id = await canonicalFileId(db, id);
-    final rows = await db.query('media_entities',
-        columns: ['kind'], where: 'id=?', whereArgs: [id]);
-    if (rows.isEmpty || rows.single['kind'] != 'work') {
-      throw const Failure(
-          FailureCode.notFound, 'workId must identify a library work.');
-    }
-    return id;
+    return ids;
   }
 }

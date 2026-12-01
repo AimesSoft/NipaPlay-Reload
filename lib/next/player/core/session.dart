@@ -11,6 +11,7 @@ import '../kernel/driver.dart';
 import '../kernel/track_match.dart';
 import '../perf/budget.dart';
 import '../progress/records.dart';
+import '../sources/fallback.dart';
 import '../subtitles/controller.dart';
 import '../subtitles/cue_index.dart';
 import '../subtitles/look.dart';
@@ -314,8 +315,11 @@ final class _Closed implements Exception {
 /// Everything here runs on the main isolate in O(1) per event; the kernel
 /// is reached only through its driver's queue.
 final class PlaybackSession {
-  PlaybackSession(this.id, this.request, this._source, this._deps)
-      : openedAt = DateTime.now().toUtc(),
+  PlaybackSession(this.id, this.request, ResolvedSource source, this._deps)
+      : _primary = source,
+        _source = source,
+        _sourceUsed = sourceLabel(source),
+        openedAt = DateTime.now().toUtc(),
         clock = PlaybackClock(position: request.start ?? Duration.zero),
         _transport = ValueNotifier(Transport(
           playIntent: request.paused != true,
@@ -332,8 +336,22 @@ final class PlaybackSession {
 
   final String id;
   final MediaRequest request;
-  final ResolvedSource _source;
+  /// The source asked for; every open tries it first.
+  final ResolvedSource _primary;
+
+  /// The source the kernel opened: [_primary], or an alternate when that
+  /// did not open (same locator, another way to the file).
+  ResolvedSource _source;
   ResolvedSource get source => _source;
+
+  /// What opened, as facts say it: `proxy`, `unc` or `primary`.
+  String _sourceUsed;
+  String get sourceUsed => _sourceUsed;
+
+  /// The other ways to the media, tried in order when [_primary] does not
+  /// open (an SMB share's UNC path on Windows). Set before [start] in tests.
+  List<AlternateSource> Function(ResolvedSource primary) alternatesOf =
+      smbAlternates;
   final SessionDeps _deps;
 
   /// The kernel this session plays on now: the one it opened on, or the
@@ -442,16 +460,15 @@ final class PlaybackSession {
             .acquire(KernelOwner.next, reason: 'session $id swap');
         await _checkOrRelease();
       }
-      final next = _driver = await _deps.createDriver(kernel, _lease!);
+      final made = await _attachDriver(kernel);
       _kernelId = kernel;
-      _kernelEvents = next.events.listen(_kernel);
-      next.surface.addListener(_surfaceChanged);
-      await _checkOrRelease();
       // Opened at the position, paused, the subtitle as the new kernel draws
       // it; the audio and an embedded subtitle wait for its own list.
-      final plan = subtitles.planForMove(next.capabilities);
+      final plan = subtitles.planForMove(made.capabilities);
       _openPlan = plan;
-      final opened = await next.open(_source,
+      // The source asked for, then its alternates (an SMB share's UNC path
+      // on Windows), each on a fresh instance of the kernel.
+      final (driver: next, :opened) = await _openSource(made, kernel,
           start: target,
           volume: intent.volume * _boost,
           rate: intent.rate,
@@ -541,6 +558,8 @@ final class PlaybackSession {
         'opened': true,
         'sessionId': id,
         'from': from?.id,
+        'sourceUsed': _sourceUsed,
+        'sourceAttempts': List.of(_sourceAttempts),
         'preserved': preserved,
       };
     } on _Closed {
@@ -556,6 +575,7 @@ final class PlaybackSession {
         'sessionId': id,
         'from': from?.id,
         'failure': e.message,
+        'sourceAttempts': List.of(_sourceAttempts),
         'preserved': preserved,
       };
     } catch (error) {
@@ -672,17 +692,16 @@ final class PlaybackSession {
     _lease = await _deps.arbiter
         .acquire(KernelOwner.next, reason: 'session $id');
     await _checkOrRelease();
-    final driver = _driver = await _deps.createDriver(_deps.kernel, _lease!);
-    _kernelEvents = driver.events.listen(_kernel);
-    driver.surface.addListener(_surfaceChanged);
-    await _checkOrRelease();
+    final made = await _attachDriver(_deps.kernel);
     // loading: open at the start position, paused, the tracks set first.
     _setPhase(SessionPhase.loading);
     final t = _transport.value;
     final audioPlanned = _audio.value.want;
     final plan = subtitles.openPlan(audio: audioPlanned);
     _openPlan = plan;
-    final opened = await driver.open(_source,
+    // The source asked for first; when it does not open, its alternates
+    // (an SMB share's UNC path on Windows) on a fresh instance each.
+    final (:driver, :opened) = await _openSource(made, _deps.kernel,
         start: _start, volume: t.volume * _boost, rate: t.rate, tracks: plan);
     _check();
     _landed = opened.landed;
@@ -724,6 +743,98 @@ final class PlaybackSession {
     }
     _setPhase(SessionPhase.active);
     _syncSaver();
+  }
+
+  /// A new instance of [kernel] under the lease, listened to; released at
+  /// once if the session closed meanwhile.
+  Future<KernelDriver> _attachDriver(KernelId kernel) async {
+    final driver = _driver = await _deps.createDriver(kernel, _lease!);
+    _kernelEvents = driver.events.listen(_kernel);
+    driver.surface.addListener(_surfaceChanged);
+    await _checkOrRelease();
+    return driver;
+  }
+
+  /// How the last open went, source by source: `{source, opened, stage?,
+  /// code?}` (never a URL or the kernel's words).
+  final _sourceAttempts = <JsonMap>[];
+
+  List<AlternateSource> _alternates() {
+    try {
+      return alternatesOf(_primary);
+    } catch (error) {
+      debugPrint('[NextPlayer] alternate sources: ${error.runtimeType}');
+      return const [];
+    }
+  }
+
+  /// Opens the media on [driver] from the source asked for. When the
+  /// kernel cannot open it or it is not ready in time ([fallbackStages];
+  /// not when it is no media) and the source has another way to the same file
+  /// ([alternatesOf]), each alternate is opened in turn on a fresh instance
+  /// of [kernel] (the one that failed is released first). Returns the
+  /// instance that opened; throws the first source's failure when none did.
+  Future<({KernelDriver driver, KernelOpened opened})> _openSource(
+      KernelDriver driver, KernelId kernel,
+      {required Duration start,
+      required double volume,
+      required double rate,
+      required KernelTrackPlan tracks}) async {
+    _sourceAttempts.clear();
+    final primaryLabel = sourceLabel(_primary);
+    try {
+      final opened = await driver.open(_primary,
+          start: start, volume: volume, rate: rate, tracks: tracks);
+      _source = _primary;
+      _sourceUsed = primaryLabel;
+      _sourceAttempts.add({'source': primaryLabel, 'opened': true});
+      return (driver: driver, opened: opened);
+    } on KernelOpenFailure catch (failure, stack) {
+      _sourceAttempts.add({
+        'source': primaryLabel,
+        'opened': false,
+        'stage': failure.stage,
+        if (failure.code != null) 'code': failure.code,
+      });
+      _check();
+      // Only a source that did not open or get ready may open another way;
+      // a file that is not media is not media from anywhere.
+      if (!fallbackStages.contains(failure.stage)) rethrow;
+      final alternates = _alternates();
+      if (alternates.isEmpty) rethrow;
+      for (final alternate in alternates) {
+        await _detachDriver();
+        _check();
+        final next = await _attachDriver(kernel);
+        try {
+          final opened = await next.open(alternate.source,
+              start: start, volume: volume, rate: rate, tracks: tracks);
+          _source = alternate.source;
+          _sourceUsed = alternate.label;
+          _sourceAttempts.add({'source': alternate.label, 'opened': true});
+          // What the abandoned instance said as it failed (a `failed` event
+          // and the fault, from Erika or video_player before the open threw)
+          // is not of this one: the session plays, without a fault, and
+          // `source_fallback` follows that `failed` to say so.
+          _fault.value = null;
+          _emit('source_fallback', {
+            'from': primaryLabel,
+            'to': alternate.label,
+            'stage': failure.stage,
+          });
+          return (driver: next, opened: opened);
+        } on KernelOpenFailure catch (e) {
+          _sourceAttempts.add({
+            'source': alternate.label,
+            'opened': false,
+            'stage': e.stage,
+            if (e.code != null) 'code': e.code,
+          });
+          _check();
+        }
+      }
+      Error.throwWithStackTrace(failure, stack);
+    }
   }
 
   Future<void> _fail(String stage, String message, {int? code}) async {
@@ -1151,6 +1262,8 @@ final class PlaybackSession {
           'subtitles': subtitles.facts(),
         },
         'fault': _fault.value?.toJson(),
+        'sourceUsed': _sourceUsed,
+        'sourceAttempts': List.of(_sourceAttempts),
         'lastSave': _lastSave,
         'lease': _lease?.id,
       };

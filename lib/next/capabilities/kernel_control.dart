@@ -975,6 +975,11 @@ final class KernelControl {
           if (reply['reason'] != null) 'reason': reply['reason'],
           'failure': reply['failure'],
           'error': error,
+          // Which way to the media opened: proxy (NipaPlay's loopback
+          // stream), unc (an SMB share's UNC path, on Windows, when the
+          // proxy did not open) or primary; and each source tried.
+          'sourceUsed': reply['sourceUsed'],
+          'sourceAttempts': reply['sourceAttempts'],
           'preserved': reply['preserved'],
           'nextMediaOpensConfiguredKernel':
               actual != null && actual != _configured,
@@ -1091,7 +1096,7 @@ final class KernelControlCapability implements Capability {
                   id: 'playback.reopen_with_kernel',
                   title: 'Reopen this media on another kernel',
                   description:
-                      'Move this playback to a new instance of kernel and reopen the current media at its position, without changing the kernel setting; the session stays and so does its watch record. Position, playing or paused, rate, volume, the audio and subtitle track (matched by language, title and codec, else index) and mounted external subtitle files are carried over, and what was asked meanwhile (a pause, a seek) is applied to the new instance. Reports the kernel requested, the one actually running (a kernel this device cannot run is refused), whether it opened, the playback error, and each carried value before and after. Changes made by set_kernel_properties end with the old instance. The next media opens on the kernel setting again.',
+                      'Move this playback to a new instance of kernel and reopen the current media at its position, without changing the kernel setting; the session stays and so does its watch record. Position, playing or paused, rate, volume, the audio and subtitle track (matched by language, title and codec, else index) and mounted external subtitle files are carried over, and what was asked meanwhile (a pause, a seek) is applied to the new instance. Reports the kernel requested, the one actually running (a kernel this device cannot run is refused), whether it opened, the playback error, and each carried value before and after. The media\'s own source is tried first; on Windows an SMB file whose local proxy stream does not open is opened again from the share\'s UNC path (\\\\host\\share\\path, port 445, as the signed-in Windows user; no credentials are put in it): sourceUsed says which opened (proxy, unc or primary), sourceAttempts each source tried with the stage it failed at. Changes made by set_kernel_properties end with the old instance. The next media opens on the kernel setting again.',
                   effect: Effect.write,
                   input: ObjectSchema({
                     'sessionId': const StringSchema(minLength: 1),

@@ -25,7 +25,8 @@ final class _ManagementTargets extends Action<MeshJson, MeshJson> {
   ActionSpec get spec => const ActionSpec(id: 'media.management.targets',
     title: '读取作品管理的来源设备和实体',
     description: 'Resolve merged workIds to each owning body\'s original work/episode/file IDs. '
-      'Offline targets remain present with source_device_offline. Local writes use these local IDs; '
+      'Offline targets remain present with source_device_offline. Targets are in the merged card\'s order: this device\'s first, identified (an identity key; identified:true) before unidentified, the first one being the work the card is built on. '
+      'Local writes use these local IDs (media.library.work, media.artwork.set/clear, media.metadata.put, ui.detail.layout.set and ui.open also accept the merged ID and resolve it this way); '
       'remote writes use mesh.invoke(deviceId, action, input) with the original IDs, so all '
       'domain checks and decisions execute on the owner. Never send a receiving-process path to another body. '
       'Unsupported host actions return unavailable from the target catalogue, not silent success. '
