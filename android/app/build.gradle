@@ -1,13 +1,14 @@
 plugins {
     id "com.android.application"
     id "kotlin-android"
+    id "org.jetbrains.kotlin.plugin.compose"
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id "dev.flutter.flutter-gradle-plugin"
 }
 
 android {
     namespace = "com.aimessoft.nipaplay"
-    compileSdk = flutter.compileSdkVersion
+    compileSdkVersion 37
     // Erika、应用 C++ 模块与打包的 libc++_shared.so 统一使用同一 NDK。
     ndkVersion = rootProject.ext.android_ndk_version
 
@@ -25,6 +26,8 @@ android {
             // Native runtimes intentionally share one C++ runtime. Other duplicate
             // libraries are build errors and must not be hidden by a broad *.so rule.
             pickFirsts += ["**/libc++_shared.so"]
+            // AGP 9 no longer accepts android:extractNativeLibs in the manifest.
+            useLegacyPackaging = true
         }
         resources {
             pickFirsts += ["META-INF/*.version"]
@@ -98,6 +101,10 @@ android {
         }
     }
     
+    buildFeatures {
+        compose = true
+    }
+
     // 配置aaptOptions减少资源内存消耗
     aaptOptions {
         cruncherEnabled = false
@@ -136,4 +143,10 @@ dependencies {
     // GPU加速相关
     implementation "androidx.core:core-ktx:1.10.1"
     implementation "com.google.android.material:material:1.8.0"
+
+    // 安卓端原生 Compose 液态玻璃底栏（Android 13+ 使用，低于 13 回退 Flutter 实现）
+    implementation "top.yukonga.miuix.kmp:miuix-ui-android:0.9.4"
+    implementation "top.yukonga.miuix.kmp:miuix-blur-android:0.9.4"
+    implementation "androidx.compose.material:material-icons-extended:1.7.8"
+    implementation "androidx.lifecycle:lifecycle-runtime-compose:2.11.0"
 }
