@@ -85,15 +85,15 @@ class _AndroidLiquidNavState extends State<AndroidLiquidNav> {
     _update();
     return SafeArea(
       top: false,
-      minimum: const EdgeInsets.fromLTRB(12, 0, 12, 0),
+      minimum: const EdgeInsets.fromLTRB(4, 0, 4, 0),
       child: Center(
         heightFactor: 1,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 472),
+          constraints: const BoxConstraints(maxWidth: 560),
           child: SizedBox(
-            // The 64dp bar grows to 78dp on press; reserve room so hybrid
+            // The 72dp bar grows to ~89dp on press; reserve room so hybrid
             // composition cannot clip the indicator or its shadow.
-            height: 96,
+            height: 104,
             child: PlatformViewLink(
               viewType: _viewType,
               surfaceFactory: (context, controller) => AndroidViewSurface(

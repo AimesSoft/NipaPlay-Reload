@@ -172,7 +172,7 @@ private class ComposeLiquidNavView(
                         val items = config.items
                         val tabsCount = items.size.coerceAtLeast(1)
                         FloatingBottomBar(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
                             selectedIndex = config.selectedIndex.coerceIn(0, tabsCount - 1),
                             onSelected = { index ->
                                 if (!disposed && index in items.indices) {
