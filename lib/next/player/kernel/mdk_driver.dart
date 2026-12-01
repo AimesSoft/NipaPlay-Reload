@@ -41,6 +41,13 @@ KernelConfig mdkConfigFrom(SharedPreferences prefs) {
     ];
   }
   final pixelFormat = prefs.getString('soft_decode_pixel_format') ?? '';
+  final decoderOptions = [
+    if (pixelFormat.isNotEmpty) 'pixel_format=$pixelFormat',
+    // Zero-copy hardware frames (MFT/D3D11) keep about 3 GB of GPU memory
+    // after each playback on Windows (MDK 0.35–0.40); copying them to a new
+    // texture keeps it to about 0.1 GB at the same load.
+    if (defaultTargetPlatform == TargetPlatform.windows) 'copy=2',
+  ];
   final seconds = prefs.getInt('player_precache_buffer_duration_seconds');
   return KernelConfig(
     kernel: KernelId.mdk,
@@ -51,7 +58,7 @@ KernelConfig mdkConfigFrom(SharedPreferences prefs) {
       // MDK loads no subtitle file it finds beside the video by itself.
       // Whether it draws a subtitle at all is the open's track plan.
       'auto_load': '0',
-      if (pixelFormat.isNotEmpty) 'video.decoder': 'pixel_format=$pixelFormat',
+      if (decoderOptions.isNotEmpty) 'video.decoder': decoderOptions.join(':'),
     },
   );
 }
