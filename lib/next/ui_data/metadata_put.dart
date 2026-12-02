@@ -64,7 +64,7 @@ extension UiMetadataPut on UiDataService {
                 saved['workId'] as String? ?? input['workId'] as String)
           };
         }
-        final workId = await media.localWorkId(input['workId'] as String);
+        final workId = await media.writableWorkId(input['workId'] as String);
 
         final workRows = await db.query('media_entities',
             where: "id=? AND kind='work'", whereArgs: [workId]);
