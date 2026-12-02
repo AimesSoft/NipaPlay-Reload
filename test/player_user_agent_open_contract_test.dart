@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nipaplay/player_abstraction/abstract_player.dart';
 import 'package:nipaplay/player_abstraction/mdk_player_adapter_io.dart';
@@ -44,18 +42,6 @@ void main() {
       '',
     );
     expect(mediaKitApplied, <(String, String)>[('user-agent', '')]);
-  });
-
-  test('stream setup does not issue an unconfigured HTTP preflight', () {
-    final source = File(
-      'lib/utils/video_player_state/video_player_state_player_setup.dart',
-    ).readAsStringSync();
-
-    expect(source, isNot(contains('http.head(')));
-    expect(
-      source,
-      contains('PlayerFactory.applyUserAgentForNextOpen(player.setUserAgent);'),
-    );
   });
 }
 

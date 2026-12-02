@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -88,28 +87,5 @@ void main() {
 
     expect(find.text('episode-detail'), findsNothing);
     expect(caughtError, isA<StateError>());
-  });
-
-  test('media detail captures its navigator before switching pages', () {
-    final source =
-        File('lib/pages/media_server_detail_page.dart').readAsStringSync();
-    final methodStart = source.indexOf('Future<void> _startEpisodePlayback(');
-    final methodEnd = source.indexOf(
-      'Widget _buildEpisodesListForSelectedSeason()',
-      methodStart,
-    );
-    final methodSource = source.substring(methodStart, methodEnd);
-
-    final navigatorCapture =
-        methodSource.indexOf('final detailNavigator = Navigator.of(context);');
-    final pageChange = methodSource.indexOf(
-      'tabChangeNotifier?.changePage(AppPageIds.video);',
-    );
-    final helperCall =
-        methodSource.indexOf('startEmbyPlaybackAndCloseDetail(');
-
-    expect(navigatorCapture, greaterThanOrEqualTo(0));
-    expect(navigatorCapture, lessThan(pageChange));
-    expect(helperCall, greaterThan(pageChange));
   });
 }

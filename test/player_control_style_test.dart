@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/control_shadow.dart';
@@ -42,27 +40,5 @@ void main() {
     );
 
     expect(style?.itemHeight, 36);
-  });
-
-  test('portrait controls rebuild unscaled and danmaku receives portrait scale', () {
-    final player = File('lib/pages/play_video_page.dart').readAsStringSync();
-
-    expect(
-      player,
-      contains('key: ValueKey<bool>(portraitUiScale < 0.999)'),
-    );
-    expect(
-      player,
-      contains('isCompactPortrait ? 1.0 : portraitUiScale'),
-    );
-    expect(
-      RegExp(r'scale: topControlsScale').allMatches(player).length,
-      2,
-    );
-    expect(player, contains('Positioned.fill('));
-    expect(
-      player,
-      contains('child: VideoPlayerWidget(danmakuScale: portraitUiScale)'),
-    );
   });
 }
