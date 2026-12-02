@@ -39,6 +39,16 @@ void main() {
     expect(rows, contains(('超分回退', '1 次')));
   });
 
+  test('the GPU Erika renders on leads the rows', () {
+    final rows = erikaPlaybackInfoRows({
+      'upscalerStatus': {'requestedMode': 'off', 'activeBackend': 'off'},
+      'diagnostics': {
+        'presenter': {'gpuAdapter': 'NVIDIA GeForce RTX 5080 (PCI c6:00.0)'},
+      },
+    });
+    expect(rows.first, ('显卡', 'NVIDIA GeForce RTX 5080 (PCI c6:00.0)'));
+  });
+
   test('Windows decoder comes from native diagnostics without event payload',
       () {
     expect(

@@ -190,6 +190,12 @@ abstract final class ApplicationSettings {
         !ErikaPlayerAdapter.supportsNeuralUpscaler) {
       return platforms(const ['desktop', 'ios'], false, '此设备暂不提供自定义超分模型。');
     }
+    if (key == 'player.erikaGraphicsAdapter') {
+      if (ErikaPlayerAdapter.graphicsAdapters.length < 2) {
+        return platforms(const ['desktop'], false, '只适用于有两块以上显卡的 Windows 设备。');
+      }
+      return kernels(const ['erika']);
+    }
     if (key == 'player.erikaUpscalerMode' || key == 'player.erikaUpscalerModelPath') {
       if (ErikaPlayerAdapter.availableUpscalerModes.length <= 1) {
         return platforms(const ['desktop', 'ios'], false,
@@ -335,6 +341,7 @@ abstract final class ApplicationSettings {
     'player.anime4kProfile': 'Anime4K 画质预设',
     'player.crtProfile': 'CRT 画质预设',
     'player.erikaUpscalerMode': 'Erika 超分辨率',
+    'player.erikaGraphicsAdapter': 'Erika 显卡',
     'player.videoAspectMode': '视频画面适配模式',
     'player.screenshotSaveTarget': '截图保存目标',
     'player.screenshotQuality': '截图质量',
@@ -441,6 +448,10 @@ abstract final class ApplicationSettings {
     if (key == 'player.erikaUpscalerMode') {
       return kernel == PlayerKernelType.erika &&
           ErikaPlayerAdapter.availableUpscalerModes.length > 1;
+    }
+    if (key == 'player.erikaGraphicsAdapter') {
+      return kernel == PlayerKernelType.erika &&
+          ErikaPlayerAdapter.graphicsAdapters.length > 1;
     }
     if (const {
       'player.useHardwareDecoder',
@@ -1137,6 +1148,22 @@ abstract final class ApplicationSettings {
         scope: 'device',
         decode: (raw) => decodeIndexedEnum(
             raw, PlayerUpscalerMode.values, PlayerUpscalerMode.off));
+    add(
+        'player.erikaGraphicsAdapter',
+        'player.erikaGraphicsAdapter',
+        StringSchema(values: [
+          'auto',
+          for (final adapter in ErikaPlayerAdapter.graphicsAdapters)
+            ErikaPlayerAdapter.graphicsAdapterId(adapter)
+        ]),
+        'auto',
+        ErikaPlayerAdapter.graphicsAdapterPrefKey, (value) async {
+      await PlayerFactory.saveErikaGraphicsAdapter(value as String);
+    },
+        setter: 'saveErikaGraphicsAdapter',
+        source: 'lib/player_abstraction/player_factory.dart',
+        scope: 'device',
+        apply: 'reload_player');
     add('player.erikaUpscalerModelPath', 'Erika 自定义超分模型',
         const StringSchema(), '', 'erika_upscaler_model_path', (value) async {
       await player.setErikaUpscalerModelPath(value as String);

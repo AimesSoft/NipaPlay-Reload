@@ -6,6 +6,8 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart' show InputDecoration, TextField;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
+import 'package:nipaplay/player_abstraction/player_data_models.dart'
+    show PlayerUpscalerMode;
 import 'package:nipaplay/utils/globals.dart' as globals;
 import 'package:nipa_harness/nipa_harness.dart' show Failure;
 
@@ -35,6 +37,7 @@ enum _Page {
   danmaku,
   chapters,
   playback,
+  upscaler,
   info,
   danmakuStyle,
   blockWords,
@@ -162,6 +165,7 @@ class MoreMenuState extends State<MoreMenu> {
                   onOpen: _open,
                   set: _set),
               _Page.playback => _playbackPage(),
+              _Page.upscaler => _upscalerPage(),
               _Page.info => _PlaybackInfo(playback: _playback, onBack: back),
               _Page.danmakuStyle => _danmakuStyle(),
               _Page.blockWords => PlayerSettings(
@@ -405,8 +409,46 @@ class MoreMenuState extends State<MoreMenu> {
                 model: m,
                 setting: 'danmaku.showDensityChart',
                 label: '进度条上的弹幕密度'),
+            // Erika only: the setting applies to the video playing now.
+            if (m['player.erikaUpscalerMode'] case final upscaler?)
+              PlayerMenuLink(
+                  label: '超分',
+                  value: upscaler.names['${upscaler.value}'] ??
+                      '${upscaler.value}',
+                  onTap: () => _open(_Page.upscaler)),
           ],
         ),
+      );
+
+  Widget _upscalerPage() => PlayerSettings(
+        data: widget.settings,
+        builder: (context, m) {
+          final upscaler = m['player.erikaUpscalerMode'];
+          if (upscaler == null) return const SizedBox.shrink();
+          return _list<Object?>(
+            title: '超分',
+            options: [
+              for (final mode in upscaler.choices)
+                (mode, upscaler.names['$mode'] ?? '$mode')
+            ],
+            selected: (mode) => mode == upscaler.value,
+            onTap: (mode) {
+              unawaited(m.change('player.erikaUpscalerMode', mode));
+              // The setting waits for the next video; the one playing
+              // switches now.
+              final native = _session?.session?.driver?.native;
+              final chosen = PlayerUpscalerMode.values
+                  .where((m) => m.name == mode)
+                  .firstOrNull;
+              if (native is ErikaNative && chosen != null) {
+                unawaited(native.setUpscaler(chosen).catchError((Object e) {
+                  debugPrint('[NextPlayer] upscaler: $e');
+                }));
+              }
+              back();
+            },
+          );
+        },
       );
 
   /// The rest of Classic's 弹幕设置: outline, shadow, font, colours, how
@@ -1170,6 +1212,7 @@ class _PlaybackInfoState extends State<_PlaybackInfo> {
   Object? _decoderOf;
   Map<String, Object?>? _erikaStatus;
   String? _runtimeError;
+  bool? _debugHud;
   Timer? _runtimePoll;
 
   @override
@@ -1223,6 +1266,7 @@ class _PlaybackInfoState extends State<_PlaybackInfo> {
     _decoderOf = driver;
     _decoder = null;
     _erikaStatus = null;
+    _debugHud = null;
     _runtimeError = null;
     if (driver == null || driver.fenced) return;
     unawaited(_readRuntime(driver));
@@ -1234,9 +1278,11 @@ class _PlaybackInfoState extends State<_PlaybackInfo> {
     try {
       if (native is ErikaNative) {
         final status = await native.status();
+        final hud = await native.debugHud();
         if (mounted && identical(driver, _decoderOf)) {
           setState(() {
             _erikaStatus = status;
+            _debugHud = hud;
             _decoder = erikaDecoderLabel(status);
             _runtimeError = null;
           });
@@ -1260,6 +1306,17 @@ class _PlaybackInfoState extends State<_PlaybackInfo> {
         _runtimePoll = Timer(
             const Duration(seconds: 2), () => unawaited(_readRuntime(driver)));
       }
+    }
+  }
+
+  /// Erika draws decoder, frame, GPU and upscaler figures over the video.
+  Future<void> _setDebugHud(ErikaNative native, bool on) async {
+    setState(() => _debugHud = on);
+    try {
+      await native.setDebugHud(on);
+    } catch (error) {
+      debugPrint('[NextPlayer] debug HUD: $error');
+      if (mounted) setState(() => _debugHud = !on);
     }
   }
 
@@ -1362,6 +1419,20 @@ class _PlaybackInfoState extends State<_PlaybackInfo> {
                       ]),
                 ),
               const PlayerMenuDivider(),
+              if (session?.driver?.native case final ErikaNative native
+                  when _debugHud != null)
+                PlayerSettingRow(
+                  label: '调试 HUD',
+                  labelWidth: 200,
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: NextToggle(
+                      value: _debugHud!,
+                      label: '调试 HUD',
+                      onChanged: (on) => unawaited(_setDebugHud(native, on)),
+                    ),
+                  ),
+                ),
               PlayerSettingAction(
                   label: _copied ? '已复制诊断' : '复制诊断',
                   onTap: () => unawaited(_copy())),

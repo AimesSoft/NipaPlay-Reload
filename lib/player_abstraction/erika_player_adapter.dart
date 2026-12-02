@@ -8,6 +8,7 @@ import 'package:erika_flutter/erika_flutter.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import './abstract_player.dart';
 import './erika_gif_export.dart';
@@ -1051,6 +1052,7 @@ class ErikaPlayerAdapter
         return;
       }
       await _player.ensureCreated();
+      await _applyGraphicsAdapter();
       await _player.open(
         _media,
         httpHeaders: _userAgent.isEmpty ? null : {'User-Agent': _userAgent},
@@ -1500,6 +1502,61 @@ class ErikaPlayerAdapter
   }
 
   bool get supportsUpscaler => _isSupported;
+
+  /// Where the GPU choice is stored: 'auto' or a [graphicsAdapterId].
+  static const graphicsAdapterPrefKey = 'erika_graphics_adapter';
+
+  /// The physical GPUs Erika can use on this device (Windows), read once at
+  /// startup. Empty where there is no choice.
+  static List<ErikaGraphicsAdapter> graphicsAdapters = const [];
+
+  static Future<void> loadGraphicsAdapters() async {
+    if (!_isSupported || defaultTargetPlatform != TargetPlatform.windows) {
+      return;
+    }
+    try {
+      // Software and virtual adapters have no PCI location; a virtual one can
+      // carry a real GPU's name.
+      graphicsAdapters = (await ErikaPlayer.graphicsAdapters())
+          .where((a) => !a.software && a.pciLocation != null)
+          .toList(growable: false);
+    } catch (error) {
+      debugPrint('Erika: listing GPUs failed: $error');
+    }
+  }
+
+  /// A GPU's id that survives reboots (its LUID does not): its vendor and
+  /// device ids, and its PCI location to tell two of one model apart.
+  static String graphicsAdapterId(ErikaGraphicsAdapter adapter) =>
+      '${adapter.vendorId.toRadixString(16).padLeft(4, '0')}:'
+      '${adapter.deviceId.toRadixString(16).padLeft(4, '0')}'
+      '@${adapter.pciLocation}';
+
+  /// The GPU's name, with its PCI location when another GPU has the name.
+  static String graphicsAdapterLabel(ErikaGraphicsAdapter adapter) =>
+      graphicsAdapters.where((a) => a.name == adapter.name).length > 1
+          ? '${adapter.name}（PCI ${adapter.pciLocation}）'
+          : adapter.name;
+
+  /// The GPU [choice] names; auto (or a GPU that is gone) leaves it to the
+  /// system (null).
+  static ErikaGraphicsAdapter? resolveGraphicsAdapter(String choice,
+          [List<ErikaGraphicsAdapter>? adapters]) =>
+      (adapters ?? graphicsAdapters)
+          .where((a) => graphicsAdapterId(a) == choice)
+          .firstOrNull;
+
+  Future<void> _applyGraphicsAdapter() async {
+    if (graphicsAdapters.length < 2) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final adapter = resolveGraphicsAdapter(
+          prefs.getString(graphicsAdapterPrefKey) ?? 'auto');
+      await ErikaPlayer.setPreferredGraphicsAdapter(adapter?.luid);
+    } catch (error) {
+      debugPrint('Erika: choosing GPU failed: $error');
+    }
+  }
 
   Future<void> setUpscaler(PlayerUpscalerMode mode) async {
     if (!availableUpscalerModes.contains(mode)) return;

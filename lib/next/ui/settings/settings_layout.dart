@@ -138,6 +138,7 @@ abstract final class SettingsLayout {
           [
             'player.videoAspectMode',
             'player.erikaUpscalerMode',
+            'player.erikaGraphicsAdapter',
             'player.anime4kProfile',
             'player.crtProfile',
             'player.doubleResolutionPlaybackEnabled',
