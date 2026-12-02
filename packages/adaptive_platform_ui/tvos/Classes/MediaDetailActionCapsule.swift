@@ -22,6 +22,9 @@ final class MediaCapsuleModel: ObservableObject {
     @Published private(set) var actions: [MediaCapsuleAction] = []
     var onPressed: ((Int) -> Void)?
     var onSelected: ((Int, Int) -> Void)?
+    /// macOS presents the "more" menu through AppKit so the slot keeps its
+    /// full 44pt target; other hosts keep SwiftUI's native `Menu`.
+    var onMenu: ((Int) -> Void)?
 
     func update(_ args: [String: Any]) {
         actions = (args["actions"] as? [[String: Any]] ?? []).enumerated().map { index, action in
@@ -43,7 +46,11 @@ final class MediaCapsuleModel: ObservableObject {
 
     func activate(_ index: Int) {
         guard isEnabled(index) else { return }
-        if actions[index].items == nil { onPressed?(index) }
+        if actions[index].items == nil {
+            onPressed?(index)
+        } else {
+            onMenu?(index)
+        }
     }
 
     func select(_ index: Int, item: Int) {
@@ -51,11 +58,11 @@ final class MediaCapsuleModel: ObservableObject {
               items.indices.contains(item), items[item].enabled else { return }
         onSelected?(index, item)
     }
-
 }
 
-/// Matches Erika's shared HStack + regular interactive glass. Buttons retain
-/// independent hit targets, and the system owns the glass's response/animation.
+/// One system glass surface for related buttons, as Erika's `ControlGroup`
+/// draws one capsule around its native buttons: the glass belongs to the
+/// group, so the buttons stay plain and keep independent hit targets.
 @available(macOS 26.0, iOS 26.0, tvOS 26.0, *)
 struct MediaDetailActionCapsule: View {
     @ObservedObject var model: MediaCapsuleModel
@@ -68,11 +75,11 @@ struct MediaDetailActionCapsule: View {
         HStack(spacing: 0) {
             ForEach(model.actions) { action in
                 control(action)
+                    .frame(width: Self.itemWidth, height: Self.height)
                     .disabled(!action.enabled)
                     .accessibilityLabel(Text(verbatim: action.label))
                     .accessibilityIdentifier("media-detail-action-\(action.id)")
                     .help(action.label)
-
             }
         }
         .font(.system(size: 18, weight: .regular))
@@ -88,6 +95,14 @@ struct MediaDetailActionCapsule: View {
     }
 
     @ViewBuilder private func control(_ action: MediaCapsuleAction) -> some View {
+        #if os(macOS)
+        // SwiftUI's borderless `Menu` resolves to an AppKit pop-up button that
+        // ignores the slot frame and collapses to its ~20pt intrinsic width.
+        // The hosting view presents the NSMenu instead, so every slot stays a
+        // plain 44x44 button with the same hit target.
+        Button { model.activate(action.id) } label: { label(action) }
+            .buttonStyle(MediaCapsuleButtonStyle())
+        #else
         if let items = action.items {
             Menu {
                 ForEach(items) { item in
@@ -95,15 +110,12 @@ struct MediaDetailActionCapsule: View {
                         .disabled(!item.enabled)
                 }
             } label: { label(action) }
-            #if os(macOS)
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            #endif
             .buttonStyle(MediaCapsuleButtonStyle())
         } else {
             Button { model.activate(action.id) } label: { label(action) }
                 .buttonStyle(MediaCapsuleButtonStyle())
         }
+        #endif
     }
 
     private func label(_ action: MediaCapsuleAction) -> some View {

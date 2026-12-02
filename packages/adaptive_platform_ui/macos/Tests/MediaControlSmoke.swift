@@ -178,7 +178,13 @@ if #available(macOS 26.0, *) {
     capsule.frame = NSRect(x: 0, y: 0, width: 184, height: 44)
     capsule.layoutSubtreeIfNeeded()
     let model = capsule.model
+    // Erika's ControlGroup draws one glass capsule around the whole row, so the
+    // platform view adds no AppKit glass of its own: the SwiftUI hosting view is
+    // the only subview and the capsule hugs the four 44pt slots exactly.
     assert(capsule.hosting.superview === capsule)
+    assert(capsule.subviews.count == 1)
+    assert(MediaDetailActionCapsule.itemWidth * CGFloat(model.actions.count)
+        + MediaDetailActionCapsule.inset * 2 == 184)
     assert(capsule.hosting.rootView.model === model)
     assert(capsule.hosting.frame.size == capsule.bounds.size)
     assert(model.actions.map { $0.id } == [0, 1, 2, 3])

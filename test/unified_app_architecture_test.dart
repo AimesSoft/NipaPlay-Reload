@@ -1941,7 +1941,10 @@ void main() {
     expect(mainPage, contains('GlassTabBar.bottom('));
     expect(mainPage, contains('backgroundColor: const Color(0x00000000)'));
     expect(mainPage, contains('Positioned.fill(child: body)'));
-    expect(mainPage, contains('bottom: glassTabBarBottom'));
+    expect(mainPage, contains('glassTabBarBottom'));
+    // Android 13+ swaps the Flutter bar for the native Compose bar; the
+    // Flutter implementation must stay as the fallback.
+    expect(mainPage, contains('useNativeAndroidLiquidNav'));
     expect(mainPage, contains('verticalPadding: 0'));
     expect(mainPage, isNot(contains('Expanded(child: body)')));
     expect(mainPage, contains('settings: glassTabBarSettings'));

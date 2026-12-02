@@ -439,20 +439,27 @@ private final class MediaCapsuleHostingView: NSHostingView<MediaDetailActionCaps
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
+/// The shared SwiftUI capsule owns its glass, as Erika's `ControlGroup` does:
+/// one `glassEffect` around the HStack, with the system drawing the material,
+/// the specular highlights and the interactive press animation on every Apple
+/// host. This container only forwards SwiftUI button activations to Flutter.
 @available(macOS 26.0, *)
 private final class SwiftUIMediaActionGroupView: NSView {
-    let model = MediaCapsuleModel()
+    let model: MediaCapsuleModel
     let hosting: MediaCapsuleHostingView
     private let channel: FlutterMethodChannel
+    private var openMenuActionIndex: Int?
 
     init(_ id: Int64, _ messenger: FlutterBinaryMessenger, _ args: [String: Any]) {
+        let model = MediaCapsuleModel()
+        self.model = model
         hosting = MediaCapsuleHostingView(rootView: MediaDetailActionCapsule(model: model))
         channel = FlutterMethodChannel(name: "nipaplay/native_media_control_\(id)", binaryMessenger: messenger)
         super.init(frame: .zero)
         appearance = NSAppearance(named: .darkAqua)
         hosting.sizingOptions = []
-        hosting.autoresizingMask = [.width, .height]
         hosting.frame = bounds
+        hosting.autoresizingMask = [.width, .height]
         addSubview(hosting)
         model.onPressed = { [weak self] index in
             self?.channel.invokeMethod("pressed", arguments: ["index": index])
@@ -460,21 +467,56 @@ private final class SwiftUIMediaActionGroupView: NSView {
         model.onSelected = { [weak self] index, selected in
             self?.channel.invokeMethod("selected", arguments: ["index": index, "selected": selected])
         }
+        model.onMenu = { [weak self] index in
+            self?.presentMenu(at: index)
+        }
         model.update(args)
         channel.setMethodCallHandler { [weak self] call, result in
-            guard call.method == "update" else { result(FlutterMethodNotImplemented); return }
-            if let args = call.arguments as? [String: Any] { self?.model.update(args) }
-            result(nil)
+            guard let self else { result(FlutterMethodNotImplemented); return }
+            switch call.method {
+            case "update":
+                if let args = call.arguments as? [String: Any] { self.model.update(args) }
+                result(nil)
+            default:
+                result(FlutterMethodNotImplemented)
+            }
         }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-    override func layout() {
-        super.layout()
-        hosting.frame = bounds
+
+    deinit { channel.setMethodCallHandler(nil) }
+
+    /// Presents the "more" menu for `index`. The capsule keeps a plain button in
+    /// every slot on macOS because SwiftUI's borderless `Menu` collapses to the
+    /// AppKit pop-up's intrinsic width.
+    private func presentMenu(at index: Int) {
+        guard model.isEnabled(index),
+              model.actions.indices.contains(index),
+              let items = model.actions[index].items else { return }
+        openMenuActionIndex = index
+        let menu = NSMenu()
+        for (itemIndex, item) in items.enumerated() {
+            let menuItem = NSMenuItem(title: item.label,
+                                      action: #selector(menuItemSelected(_:)),
+                                      keyEquivalent: "")
+            menuItem.target = self
+            menuItem.tag = itemIndex
+            menuItem.isEnabled = item.enabled
+            menu.addItem(menuItem)
+        }
+        menu.autoenablesItems = false
+        let slotCenterX = CGFloat(MediaDetailActionCapsule.inset)
+            + CGFloat(index) * MediaDetailActionCapsule.itemWidth
+            + MediaDetailActionCapsule.itemWidth / 2
+        menu.popUp(positioning: nil,
+                   at: NSPoint(x: slotCenterX, y: bounds.height),
+                   in: self)
+        openMenuActionIndex = nil
     }
 
-    // No hitTest override: AppKit must deliver real input to SwiftUI so the
-    // interactive glass, pressed state, Menu and accessibility remain native.
-    deinit { channel.setMethodCallHandler(nil) }
+    @objc func menuItemSelected(_ item: NSMenuItem) {
+        guard let actionIndex = openMenuActionIndex else { return }
+        model.select(actionIndex, item: item.tag)
+    }
 }
