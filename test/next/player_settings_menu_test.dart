@@ -134,4 +134,28 @@ void main() {
     expect(settings.sets, [('seek.stepSeconds', 11.0)]);
     expect(find.text('11 秒'), findsOneWidget);
   });
+
+  testWidgets('⋯ › 播放设置 › 超分: Erika switches its upscaler while playing',
+      (tester) async {
+    final settings = _Settings([
+      {
+        ..._text('player.erikaUpscalerMode', 'off', ['off', 'erikaArtCnnC4F32']),
+        'enumNames': ['关闭', 'ArtCNN C4F32'],
+      },
+    ]);
+    await tester.pumpWidget(_host(MoreMenu(
+      playback: FakePlayback(_State()),
+      settings: settings,
+      calls: GuiCalls.none(),
+      onScreenshot: () {},
+      onPictureInPicture: () {},
+    )));
+    await tester.tap(find.text('播放设置'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('超分'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('ArtCNN C4F32'));
+    await tester.pumpAndSettle();
+    expect(settings.sets, [('player.erikaUpscalerMode', 'erikaArtCnnC4F32')]);
+  });
 }

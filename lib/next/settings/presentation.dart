@@ -1,3 +1,4 @@
+import 'package:nipaplay/player_abstraction/erika_player_adapter.dart';
 import 'package:nipaplay/player_abstraction/player_data_models.dart';
 import 'package:nipa_harness/nipa_harness.dart';
 
@@ -20,6 +21,14 @@ const _pathFormats = {
 };
 
 String _label(String key, Object? value) {
+  if (key == 'player.erikaGraphicsAdapter' && value != 'auto') {
+    final adapter = ErikaPlayerAdapter.graphicsAdapters
+        .where((a) => ErikaPlayerAdapter.graphicsAdapterId(a) == value)
+        .firstOrNull;
+    return adapter == null
+        ? '$value'
+        : ErikaPlayerAdapter.graphicsAdapterLabel(adapter);
+  }
   if (key == 'player.erikaUpscalerMode') {
     return PlayerUpscalerMode.values.where((mode) => mode.name == value).firstOrNull?.label ?? '$value';
   }
