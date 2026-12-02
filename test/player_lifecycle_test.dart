@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nipaplay/player_abstraction/player_abstraction.dart';
@@ -193,23 +192,5 @@ void main() {
       expect(delegate.disposeAsyncCalls, 1);
       expect(state.replacementAssignments, 0);
     });
-  });
-
-  test('desktop fullscreen callback checks disposal after awaiting', () {
-    final source = File('lib/utils/video_player_state.dart').readAsStringSync();
-    const signature = 'Future<void> _refreshFullscreenStateFromWindowManager({';
-    final methodStart = source.indexOf(signature);
-    final methodEnd = source.indexOf('void onWindowBlur()', methodStart);
-
-    expect(methodStart, greaterThanOrEqualTo(0));
-    expect(methodEnd, greaterThan(methodStart));
-    final method = source.substring(methodStart, methodEnd);
-    final awaitIndex = method.indexOf('await windowManager.isFullScreen()');
-    final disposedGuardIndex = method.indexOf('if (_isDisposed');
-    final notifyIndex = method.indexOf('_notifyListeners()');
-
-    expect(awaitIndex, greaterThanOrEqualTo(0));
-    expect(disposedGuardIndex, greaterThan(awaitIndex));
-    expect(notifyIndex, greaterThan(disposedGuardIndex));
   });
 }

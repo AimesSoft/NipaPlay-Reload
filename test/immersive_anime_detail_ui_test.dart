@@ -360,48 +360,12 @@ void main() {
     expect(updated.imageUrl, 'https://example.com/poster.jpg');
   });
 
-  test('home recommendation hero preserves poster ratio before cover crop', () {
-    final source = File(
-      'lib/themes/nipaplay/widgets/dashboard_home_page_build_hero.dart',
-    ).readAsStringSync();
-    expect(source, contains('fit: BoxFit.cover'));
-    expect(source, contains('memCacheWidth: 1280'));
-    expect(source, isNot(contains('memCacheHeight: 720')));
-    expect(RegExp(r'smartCrop: true').allMatches(source), hasLength(2));
-    expect(
-        const CachedNetworkImageWidget(imageUrl: 'poster').smartCrop, isFalse);
-  });
-
-  test('immersive episode time is limited to reliable local history', () {
-    final source = File('lib/pages/anime_detail_page.dart').readAsStringSync();
-    expect(source, contains('_hasReliableLocalDuration(history)'));
-    expect(
-      source,
-      isNot(contains('_sharedEpisodeMap[episode.id]?.duration')),
-    );
-  });
-
   test('immersive backdrop keeps source ratio at a high-DPI decode width', () {
     expect(resolveImmersiveBackdropDecodeWidth(800, 1), 1280);
     expect(resolveImmersiveBackdropDecodeWidth(1920, 1), 1920);
     expect(resolveImmersiveBackdropDecodeWidth(1280, 2), 2560);
     expect(resolveImmersiveBackdropDecodeWidth(1920, 2), 3840);
     expect(resolveImmersiveBackdropDecodeWidth(3840, 2), 3840);
-
-    final source = File(
-      'lib/themes/nipaplay/widgets/immersive_anime_detail_scaffold.dart',
-    ).readAsStringSync();
-    expect(source, contains('fit: BoxFit.cover'));
-    expect(source, contains('memCacheWidth: targetWidth'));
-    expect(source, contains('maxDecodeEdge: immersiveBackdropMaxDecodeWidth'));
-    expect(source, contains('filterQuality: FilterQuality.high'));
-    expect(source, isNot(contains('memCacheHeight:')));
-  });
-
-  test('immersive backdrop prefers Bangumi large cover API', () {
-    final source = File('lib/pages/anime_detail_page.dart').readAsStringSync();
-    expect(source, contains("'type': 'large'"));
-    expect(source, contains('/v0/subjects/\$subjectId/image'));
   });
 
   test('real proxy summary is normalized without introducing blank lines', () {

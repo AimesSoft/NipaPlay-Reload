@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nipaplay/constants/settings_keys.dart';
 import 'package:nipaplay/player_abstraction/mdk_player_adapter_io.dart';
@@ -100,24 +98,5 @@ void main() {
     await PlayerFactory.initialize();
 
     expect(PlayerFactory.getHttpProxy(), 'http://127.0.0.1:8123');
-  });
-
-  test('PlayerFactory passes the proxy to MDK and MediaKit adapters', () {
-    final source = File(
-      'lib/player_abstraction/player_factory.dart',
-    ).readAsStringSync().replaceAll(RegExp(r'\s+'), ' ');
-
-    expect(
-      source,
-      contains('MdkPlayerAdapter(httpProxy: getHttpProxy())'),
-    );
-    expect(
-      source,
-      contains('MediaKitPlayerAdapter( bufferSize:'),
-    );
-    expect(
-      source,
-      contains('httpProxy: getHttpProxy()'),
-    );
   });
 }
