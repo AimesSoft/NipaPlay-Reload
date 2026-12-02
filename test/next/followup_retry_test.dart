@@ -99,13 +99,21 @@ void main() {
     expect(retried['retries'], 1);
   });
 
-  test('others are refused: still waiting, delivered elsewhere', () async {
+  // A followup whose delivery to another device failed for good may be
+  // retried here (mesh_delivery_constraints_test); one still waiting to be
+  // delivered there may not.
+  test('others are refused: still waiting, waiting on another device',
+      () async {
     final id = (await registered())['id'] as String;
     await expectLater(followups.retry(id, invocation),
         throwsA(isA<Failure>().having((f) => f.code, 'code', FailureCode.conflict)));
-    await put(id, 'execution_failed', {'remoteDeviceId': 'mac'});
+    await put(id, 'ready', {
+      'remoteDeviceId': 'mac',
+      'retryAt': DateTime.now().toUtc().add(const Duration(minutes: 2)).toIso8601String(),
+    });
     await expectLater(followups.retry(id, invocation),
-        throwsA(isA<Failure>().having((f) => f.code, 'code', FailureCode.conflict)));
+        throwsA(isA<Failure>().having((f) => f.code, 'code', FailureCode.conflict)
+            .having((f) => f.message, 'message', contains('another device'))));
   });
 
   test('stopping one waiting for its automatic delivery cancels it', () async {
