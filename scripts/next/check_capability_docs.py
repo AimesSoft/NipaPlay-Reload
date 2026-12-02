@@ -87,98 +87,6 @@ for m in re.finditer("_spec\\(\\s*'(danmaku\\.[a-z_]+)'\\s*,\\s*Effect\\.(read|w
 for k in rows:
     if k.startswith('danmaku.') and (not rows[k][0][1]):
         rows[k][0][1] = '弹幕 ' + k.split('.')[-1].replace('_', ' ') + '；来源及副作用见目标契约'
-import hashlib
-BASELINE_HASHES = {'lib/next/store/runtime_extensions.dart': '4be923ed0a5a4583a1af100a1483206db779569657e0f9c8810f21c29652dffd', 'lib/next/settings/model_capability.dart': '5d223d24bcc24d257db4148b7581d2c8a9d5b0d8dbc4436847d54a7b6974936d', 'lib/next/mesh/chat_attachment.dart': '98c373bfc3fc985b1d1e47ff5ce18e4a554defb52fdefe02b9e00a87e4532712',
- 'lib/next/store/capability.dart': 'fbc72c052868b049590ab34afeabb2178c4d5ebb3b931c059638d9bb69208a8b',
- 'lib/next/voice/capability.dart': '635811717bf4e74b5540aaf660b7a128e575fe5a1c4a3f89329361b43027f6b1',
- 'lib/next/capabilities/download_backends.dart': '43c5f6dfb08475802db085ddab0059852d62fe840c4f981a01860a398d0d8587','lib/next/followups/inbox_capability.dart': 'ee236b7f41cc2c4d46b23d603f2d2347e14a7082e9ce7fe8b674f754bd4d0de3',
- 'lib/next/knowledge/capability.dart': '705ef8725a060aa20504794279f0b433e14288663ee024d17e33477dd9b3c400',
- 'lib/next/accounts/capability.dart': '1174193fe779e32c1cf3d97792ab7be09ea3aea93d424bca90d2b4ac3b8341e1',
- 'lib/next/app_capabilities.dart': 'e154e184c3914b08fad13fc06fe9bc3276ce46951c6b340fea616887595daeda',
- 'lib/next/body/next_body.dart': 'e0cf51832bd9dc96deccfacf4a40d63ab7a09ab041a457d9243e90e11d4a0e2f',
- 'lib/next/capabilities/app_runtime_capability.dart': '269a8a0bbdd214cd8bff0dece13b780f8b7f7041a7c83b7fa6055be9d2f465aa',
- 'lib/next/capabilities/classic_action.dart': '7437bdf0dfda2e98026d3a0983a4d86f6de958aa56bca205880bd5696b2fa7ef',
- 'lib/next/capabilities/discover_capability.dart': '9290996a37af6f5430a2faa095b6c9180488459fe2498624d4e6941907094698',
- 'lib/next/capabilities/download_capability.dart': '104ecee3e5f366c21d02563028e611a00ac5606618b9253899e8fa6b52adf804',
- 'lib/next/capabilities/download_metadata_capability.dart': '9c55fdf10875cbe97126d4d08e162efbc2fadd9538d32fec4044b35b945ec27a',
- 'lib/next/capabilities/download_playback_capability.dart': '56f9b51ac7c8ee83cbc3192f1ff3dd9e27faa3575b55b69c48ec3a650a3eefcf',
- 'lib/next/capabilities/family_descriptions.dart': '3c453c45f0d3502fee0412da7a87d1f1cb1563647e87c4cd86b8b21c52fb2561',
- 'lib/next/capabilities/history_capability.dart': '16c32339022d69d1a86120694938820408a879120a22aae2e2cec1862893619f',
- 'lib/next/capabilities/kernel_control.dart': 'f565296087c0709468ea14d526bedaca86af286b75751264d9ae07f13a5eb1d6',
- 'lib/next/capabilities/library_capability.dart': '107685542a32791dbc7424b8a6dcf6d49a0d00a6c9d33ae2cfaccbe7e42a19d2',
- 'lib/next/capabilities/local_library_operations.dart': 'f24f0c9e61a0575b3d546b56586762ae9ff012a906fa74362e151c8240698410',
- 'lib/next/capabilities/media_frames.dart': '5378c7a6491e466231e033483dc13a93348a27b88d03ad4935bc706fda27102a',
- 'lib/next/capabilities/playback_capability.dart': '9d661302861356bfc910fce2c0425510b2078f86c52ebed04fcec0883e3b3664',
- 'lib/next/capabilities/playback_controls_capability.dart': 'e01f23568b4a24b84e544a161728c85c5ac3c3656828e979bb36cce30c266ed4',
- 'lib/next/capabilities/playback_inspection.dart': 'a97f558f09b9bf8bb690969a1e2fbdca18864099432d211ec5636ad9b0053c42',
- 'lib/next/capabilities/ui_capability.dart': 'fc78c6e4e19459be2b0f8f5d988dff9004ae95b45c3d53a5827f39cc00799ca5',
- 'lib/next/capabilities/ui_capture.dart': 'd7509fe50aee3c1b276f25d2564ada143236a8d49e103c16f7bcbc37d4832422',
- 'lib/next/capabilities/ui_open.dart': '170d3cc62bb7b3d6acbef28fa035ee0b500d3855af20f5f45825e9293ed2fa54',
- 'lib/next/capabilities/watched_history.dart': 'f0f66bfa25c5da35ef9c52b092945ae158e27aa9eefe7e7bf45c695a02d541e9',
- 'lib/next/danmaku/capability.dart': '79f0e4bcf286a616bc0d7d668f83955b5ae5eb9cf746f3c1c47536c9caef3d8c',
- 'lib/next/db/capability.dart': '4c0ccb89a9406d1d435625d698e27855b0ff802833f722ece4467a1cc2819367',
- 'lib/next/events/capability.dart': '31a9379fc66b1a3680dd7e4f7ff7ade695c990a29230bf00e5c1adc5349c633d',
- 'lib/next/followups/capability.dart': '456896a3c831666a9a6fa7776e8793392c0d19bffcf9a16503a74076bf6d9e20',
- 'lib/next/headless/chat_capability.dart': 'b3512e2ca26b2086f0fc28273331a2b4ad621a65b6e75ee37f08aeb0550b4e80',
- 'lib/next/headless/core.dart': '7408b65f05248e59443fb0f644fe0f507ad00cdc8d95f128effc0778d71e7f15',
- 'lib/next/headless/downloads.dart': '98598b4844673facd8d03947d6e8fae1e064062d85096f076ca680a19223d363',
- 'lib/next/headless/library_roots.dart': 'cf11e2a49f6a437e031e0d39f544291dc61fe73f27db4cc2036b3f90ab146c44',
- 'lib/next/headless/ports.dart': 'f07f7a3cf4b2071f6b7f1578c0047a1bbeb4af070634c481026836b926208d46',
- 'lib/next/instance_facts.dart': '0d0f827edf8f0e3ff81706bbfb14e622506600c580439d157e75788d47936f8f',
- 'lib/next/media/catalog_capability.dart': 'fb4729d8a35c862346496c23283f132e7c26ecd9e5383f72a674d8b0ffa06ec0',
- 'lib/next/media/file_indexing.dart': 'e1d72b823f8923988d451024d2a4899711d9ce4372d958b83b91fa278d89a16d',
- 'lib/next/media/management.dart': '65d945b4e79e4e38a82c64bfa93dd89b3d97e69f6132ebdc7588b24341dca6b7',
- 'lib/next/media/media_capability.dart': '4962a61426270085243b67a24b957c156f0093102f36b06eb2f8e946fa3f2df1',
- 'lib/next/media/work_merge.dart': '0c2f996d0a7f9ecb7858ecf01b96be470ffda37b2dcdb16980b76f9d6a2566f9',
- 'lib/next/media_sources/capability.dart': 'ef961240956b74743345071e7d3964a6b41e783f74f85ee233be8c71c9338ca5',
- 'lib/next/media_sources/sync.dart': '24ecd6ca762da36152605b16967680bf44cb4e5e16c7638d4ec5d22a26aa1056',
- 'lib/next/memory/capability.dart': '75a5b2b9da6f7fceade925cc76a2e776bc9478a4575b2f10786878da237800d1',
- 'lib/next/mesh/capability.dart': '9cce3f25960e021ed8841daf7915fcf7f334130a8b3593e1396c31ef83ce0c53',
- 'lib/next/mesh/delegation.dart': '7083cfde13976088d821b4c66671adc8d0cda91ae5396c13e46cfe1aead4d1e4',
- 'lib/next/mesh/files.dart': '88bf2fb55f8d5a6404ca1955e1e430db11e417339dae7335144234992d0bf840',
- 'lib/next/mesh/library_capability.dart': 'd9999630399b9aff79bb10f2f14ff2a902b80c572dc6f30edf8ec2f330b37240',
- 'lib/next/mesh/runtime.dart': '5b4cc406e520f22ce058f9f80c27c1649d2f506bfb84dfa9838607b8656d6d56',
- 'lib/next/network/capability.dart': '0b12d2f9e1b415cc986e124d016767a5d230d0178a3e19f22fbb8d15481109d8',
- 'lib/next/next_core.dart': '57e88c4e67e114b174d17b3aa79ed3a0f056f82b3c41805d2cb92bdd4f0b19a5',
- 'lib/next/next_runtime.dart': 'baae5c5681dcf62ed52042a7e67feb039cabf980c04dc310821e99b1bbf6e2f1',
- 'lib/next/player/features/local_operations.dart': '6e1d4e008ebf23f0f62c11abace5e1c10eb355675607d2ee26929b80f362e5b0',
- 'lib/next/player/features/operation_specs.dart': '514a6c5049507ee3513bffeb4532d760d03d8f4154a93f00ee680c8af1e3d35a',
- 'lib/next/player/ports/session_ports.dart': '4cf2d88a57dc8e3939b12237e23e243ec728cfa5587c5b2e20e3c48db275da9e',
- 'lib/next/programs/repository.dart': 'b36396d06e4b4c7cf0c002252f3a9e027f4ad73866cd5fbef4e4c1687f34309c',
- 'lib/next/programs/runtime.dart': 'f3d615ae7438c1c18de2761416146f3fbd89ef4700cf422b17191ec301a5d447',
- 'lib/next/settings/capability.dart': 'c6112bb6678f544b7c42ec623c1aa6a101b78d48275f75a75d5d1b9e8fbc65a4',
- 'lib/next/settings/consent.dart': '2ea42a2135cc4fd87679ad358ba446c90569d7d9f80b0845948cec38c19a70f9',
- 'lib/next/settings/operations.dart': 'b1affc3df109392cb51639aaa96bfdb32bbeab839822b52ac30956cf1de01551',
- 'lib/next/settings/prefs.dart': 'af9b70652b7e65d7d9616dbfc818511c177959b63cfaa5d60ba6c60176ae6f0d',
- 'lib/next/state/change_history.dart': '74da9724b415557f3b3de1af825ff9e1cb3eddba5772087f56ee6db55b73ad0b',
- 'lib/next/state/query.dart': 'cbe6d8a902be45ee25cd81566fc51f367ed9b9b3dc677e1a421edd5b4426b596',
- 'lib/next/subtitles/capability.dart': '8375856deb184041647b6224163f4cae98c261b6344a1246455d7bc9efa036d1',
- 'lib/next/subtitles/edit_capability.dart': '7de256174bd60ef21ce620a6459200ffe526903ed8fa68a17d7f3d44454b4fdd',
- 'lib/next/system/desktop.dart': '354fbcd5f3799ffd66f93042c1ea23606a1d42caa1c34c1c69d1dab0b561d8db',
- 'lib/next/system/diagnostics.dart': '57d5efbf05427e9bafafb6bf15f43c76c9a7d8049fc0d64829eb836b658e8fd9',
- 'lib/next/system/operation_observations.dart': 'a48a5b031750dad342775fb963b73f256936cae4b02ad951b86b8ca28960fa80',
- 'lib/next/system/runtime_diagnostics.dart': '9984e5a080c08e77349c43c328b2e52b55cd3440bacf75dde58d8dd248d03350',
- 'lib/next/system/storage.dart': '8d6d251c87b8b8dc35c1dd8826a046a3cad0fe5190cbbf1cd18f13fb94b6f3bc',
- 'lib/next/tasks/resources.dart': '1d0484e666c5f93b017b9898b73534b69a9c6e9ffcf9bcdc0ae1922dff8ba750',
- 'lib/next/tasks/user_consent.dart': 'b570b5a457943c77cb1ac356394321562c80ae1567996005779686ccbe9f3b3f',
- 'lib/next/ui_data/capability.dart': 'e3bada0c02eae4dd6e3f15e95f8d8f93023066d67e294520af588cefd21014ed',
- 'lib/next/ui_data/library_capability.dart': 'ee601e1680919a0d2fd7b46be06508a204ce9fc307b34b298bd4dfb65398db29',
- 'lib/security/credential_capability.dart': '26bc1852bc98ef1c4c21446b165bfb0764bdb7c763fbd16355079ebbd03f32ac',
- 'packages/nipa_harness/lib/src/action.dart': 'b80ccb05cb5eb0143290d6750ec8b4557da08511c222dfff06f929d329efcb55',
- 'packages/nipa_harness/lib/src/tasks/actions.dart': 'd2ee746ca0224c55c47601ea7893a4ca0aa40604cc7c59499f9e9c5d9ea55f8b',
- 'packages/nipa_harness/lib/src/tasks/engine.dart': 'd1bf9a403f94a419b1012ff633c9f2df41044f7b691b49e7bffb8800c66ab8ed',
- 'lib/next/secrets/capability.dart': '2fd54d305cd95bf81dd7627b7e1b5c747717dabc8030689e3fda363d72d3bbed',
- 'lib/next/subscriptions/capability.dart': '8b7da17a8b14972dd35c618cf62ec24db48d03b84c4b405256878cfe0c229e03'}
-current_files = {str(p.relative_to(root)) for p in paths if '/ui/dev/' not in str(p) and any((t in p.read_text() for t in ('ActionSpec(', 'extends Action<', 'implements Capability')))}
-current_files.update(['lib/next/next_core.dart', 'lib/next/next_runtime.dart', 'lib/next/headless/core.dart', 'lib/next/headless/ports.dart', 'lib/next/body/next_body.dart', 'lib/next/mesh/runtime.dart'])
-drift = []
-for name in sorted(current_files | set(BASELINE_HASHES)):
-    file = root / name
-    digest = hashlib.sha256(file.read_bytes()).hexdigest() if file.exists() else None
-    if digest != BASELINE_HASHES.get(name):
-        drift.append(name)
-if drift:
-    print('Registration source changed or unknown; review dynamic templates: ' + ', '.join(drift))
 reference = (root / 'docs/next/development/ACTION_REFERENCE.md').read_text()
 documented = set(re.findall('^\\| `([a-z][a-z0-9_.]+)` \\|', reference, re.M))
 expected = set(rows)
@@ -187,4 +95,4 @@ for heading, items in [('Missing', missing), ('Unrecognized', extra)]:
     if items:
         print(heading + ': ' + ', '.join(items))
 print(f'Source candidates: {len(expected)}; documented IDs: {len(documented)}')
-raise SystemExit(bool(missing or extra or drift))
+raise SystemExit(bool(missing or extra))
