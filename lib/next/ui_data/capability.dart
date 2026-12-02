@@ -73,7 +73,7 @@ final class UiDataCapability implements Capability {
               }, required: ['entityId','kind']))}, required: ['entries']),
               output: ObjectSchema({}, additionalProperties: true)), (input, invocation) async {
                 final entries = [for(final e in (input['entries'] as List).cast<JsonMap>())
-                  {...e, 'entityId': await service.media.localWorkId(e['entityId'] as String)}];
+                  {...e, 'entityId': await service.media.writableWorkId(e['entityId'] as String)}];
                 for(final e in entries) {
                   final entity = await service.media.store.entity(e['entityId'] as String);
                   if(entity['kind'] != (e['kind'] == 'still' ? 'episode' : 'work')) {
