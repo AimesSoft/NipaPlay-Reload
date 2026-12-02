@@ -1238,6 +1238,23 @@ void main() {
     expect(library.lookups, isNot(contains(backend.video.location.path)));
   });
 
+  test('a backend that stops or deletes a moment later is waited for',
+      () async {
+    final job = await add();
+    await phase(job.jobId, 'downloading');
+    backend.pauseLagReads = 2;
+    await downloads.remove(job.jobId);
+    final removed = await untilState(engine, job.jobId, JobState.cancelled);
+    expect(removed.error, isNull);
+    final second = await add();
+    await phase(second.jobId, 'downloading');
+    await File(backend.video.location.path).writeAsString('part');
+    backend.deleteLagReads = 2;
+    await downloads.remove(second.jobId, deleteData: true);
+    expect(backend.deletions, 1);
+    expect(await File(backend.video.location.path).exists(), isFalse);
+  });
+
   test('remove keeps downloaded files while delete removes only its own files',
       () async {
     final job = await add();

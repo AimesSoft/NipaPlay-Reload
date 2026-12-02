@@ -178,7 +178,8 @@ final class DownloadService {
   Future<Job> _downloadJob(String jobId) async {
     final job = await engine.get(jobId);
     if (job.type != 'download') {
-      throw const Failure(FailureCode.invalidInput, 'Job is not a download.');
+      throw Failure(FailureCode.invalidInput,
+          'Job $jobId is a ${job.type} job, not a download; use task.get.');
     }
     return job;
   }
@@ -537,10 +538,14 @@ final class DownloadService {
               }
             }
             await backend.delete(task.handle);
-            for (final file in task.files) {
-              if (file.included && await backend.readSize(file) != null) {
-                throw const Failure(FailureCode.unavailable,
-                    'Download session was removed but a downloaded file remains.');
+            // qBittorrent deletes the files a moment after it answers.
+            for (final file in task.files.where((f) => f.included)) {
+              for (var i = 0; await backend.readSize(file) != null; i++) {
+                if (i == 30) {
+                  throw const Failure(FailureCode.unavailable,
+                      'Download session was removed but a downloaded file remains.');
+                }
+                await Future<void>.delayed(const Duration(milliseconds: 300));
               }
             }
           } else {

@@ -235,23 +235,7 @@ extension UiDetailLayout on UiDataService {
   /// A work entity of this device's library; a merged library ID names
   /// its owners through media.management.targets.
   Future<String> _localWork(String workId) async {
-    var id = workId;
-    if (meshLibrary case final mesh? when workId.startsWith('mesh-')) {
-      final entry = ((await mesh.managementTargets([workId]))['entries']
-              as List)
-          .cast<Map>()
-          .single;
-      final local = [
-        for (final t in (entry['targets'] as List? ?? const []).cast<Map>())
-          if (t['local'] == true) t['workId'] as String
-      ].firstOrNull;
-      if (local == null) {
-        throw const Failure(FailureCode.invalidInput,
-            'This merged work is not on this device; set its rule on the device that holds it (media.management.targets names it).');
-      }
-      id = local;
-    }
-    id = await canonicalFileId(db, id);
+    final id = await canonicalFileId(db, await media.localWorkId(workId));
     final rows = await db.query('media_entities',
         columns: ['kind'], where: 'id=?', whereArgs: [id]);
     if (rows.isEmpty || rows.single['kind'] != 'work') {

@@ -48,6 +48,10 @@ final class FakeDownloadBackend
   Future<void>? addGate;
   bool stopAddBeforeCommit = false;
   Future<void> Function(DownloadFile)? onReadSize;
+
+  /// Reads that still show the torrent running after a pause, and size
+  /// reads that still find a file after delete (qBittorrent's lag).
+  int pauseLagReads = 0, deleteLagReads = 0;
   void _online() {
     if (!online) {
       throw const Failure(FailureCode.unavailable, 'offline', retryable: true);
@@ -95,6 +99,13 @@ final class FakeDownloadBackend
     _online();
     if (!present || this.handle != handle) {
       throw const Failure(FailureCode.notFound, 'missing handle');
+    }
+    if (paused && pauseLagReads > 0) {
+      pauseLagReads--;
+      paused = false;
+      final running = snapshot;
+      paused = true;
+      return running;
     }
     return snapshot;
   }
@@ -182,6 +193,10 @@ final class FakeDownloadBackend
   Future<int?> readSize(DownloadFile file) async {
     _online();
     await onReadSize?.call(file);
+    if (deleteLagReads > 0 && !present) {
+      deleteLagReads--;
+      return file.expectedSize;
+    }
     final localFile = File(file.location.path);
     return await localFile.exists() ? await localFile.length() : null;
   }

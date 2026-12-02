@@ -177,6 +177,41 @@ void main() {
     expect((source['fields'] as Map).containsKey('actors'), true);
     expect(source['acquisition'], detailEvidence);
   });
+  test('a merged card takes artwork set by hand on any member', () async {
+    await worker.build('probe');
+    JsonMap peer(UiArtwork artwork, JsonMap fields) => {
+          'name': 'peer',
+          'records': [
+            {
+              'kind': 'work',
+              'id': 'remote',
+              'keys': [
+                jsonEncode(['tmdb', 'tv', '', '777'])
+              ],
+              'added': 1,
+              'attributes': <String, Object?>{},
+              'metadata': {'fields': fields, 'sources': const []},
+              'value': workJson(
+                  UiWork(workId: 'remote', title: '合并', artwork: artwork))
+            }
+          ]
+        };
+    final snapshot = await worker.compose({
+      'a': peer(const UiArtwork(poster: 'poster-a', backdrop: 'backdrop-a'),
+          {'title': '合并'}),
+      'b': peer(const UiArtwork(backdrop: 'backdrop-b'), {
+        'title': '合并',
+        'artwork.backdrop': {'file': 'backdrop-b'}
+      }),
+    }, {
+      'a': true,
+      'b': true
+    }, null);
+    final work = snapshot.works.values.singleWhere((w) => w.title == '合并');
+    expect(work.artwork.backdrop, contains('backdrop-b'));
+    expect(work.artwork.poster, contains('poster-a'));
+  });
+
   test('explicit empty provider collection clears composite', () async {
     final f = MediaFixture();
     await f.open();

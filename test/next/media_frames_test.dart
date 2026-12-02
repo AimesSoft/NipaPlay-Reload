@@ -257,7 +257,7 @@ void main() {
   test('a file that is not there, a relative path and a bad scheme fail',
       () async {
     final h = harness();
-    for (final path in [ppath.join(media.path, 'missing.mkv'), 'ep.mkv', 'smb://x/y.mkv']) {
+    for (final path in [ppath.join(media.path, 'missing.mkv'), 'ep.mkv', 'ftp://x/y.mkv']) {
       expect(
           await call(h, {
             'path': path,

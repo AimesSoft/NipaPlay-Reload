@@ -257,7 +257,7 @@ final class UiOpenAction extends Action<UiOpenValue, UiOpenValue> {
       return _play(target, path, invocation,
           startPositionMs: meshEpisode ? null : merged['resumeMs'] as int?);
     }
-    final entity = await service.store.entity(id);
+    final entity = await service.store.entity(await service.localWorkId(id));
     if (target.containsKey('workId') && entity['kind'] != 'work') {
       throw const Failure(FailureCode.invalidInput, '请选择一部作品。');
     }

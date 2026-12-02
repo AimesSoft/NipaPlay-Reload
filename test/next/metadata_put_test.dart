@@ -458,4 +458,35 @@ void main() {
     expect(await facts(), isNot(contains('nothing')));
     expect(((await facts())['identities'] as Map)['tmdb'], true);
   });
+
+  test('a merged library ID reads and writes this device\'s work', () async {
+    service.media.mergedWorkId = (id) async => id == 'mesh-work:merged'
+        ? workId
+        : throw const Failure(FailureCode.notFound, 'Unknown merged work.');
+    final library =
+        await call('media.library.work', {'workId': 'mesh-work:merged'});
+    expect((library['work'] as Map)['workId'], workId);
+    final art = await call('media.artwork.set', {
+      'entries': [
+        {
+          'entityId': 'mesh-work:merged',
+          'kind': 'backdrop',
+          'url': 'https://img.test/backdrop.png',
+          'source': {'label': 'test'}
+        }
+      ]
+    });
+    expect((art['entries'] as List).single['entityId'], workId);
+    expect((await merged(workId))['artwork.backdrop'], isNotNull);
+    final put = await call('media.metadata.put', {
+      'requestId': 'merged',
+      'workId': 'mesh-work:merged',
+      'language': 'zh-CN',
+      'source': source,
+      'work': {'overview': '合并卡写入'}
+    });
+    expect(put['workId'], workId);
+    expect(await invoke('media.library.work', {'workId': 'mesh-work:other'}),
+        isA<Failed>());
+  });
 }

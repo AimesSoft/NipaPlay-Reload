@@ -48,6 +48,20 @@ void main() {
     await socket.close();
   });
 
+  test('passes a Uint8List body, as the native SMB reader streams it',
+      () async {
+    final diagnostics = RemoteProxyDiagnostics('SMB');
+    final response = await diagnostics.wrap((_) => Response(206,
+        body: Stream<Uint8List>.fromIterable([
+          Uint8List.fromList([1, 2]),
+          Uint8List.fromList([3])
+        ])))(Request('GET', Uri.parse('http://localhost/smb/stream')));
+    final received = <int>[];
+    await response.read().forEach(received.addAll);
+    expect(received, [1, 2, 3]);
+    expect(logs.join('\n'), isNot(contains('handler-error')));
+  });
+
   test('preserves status, headers, bytes and stream errors without URL secrets',
       () async {
     final diagnostics = RemoteProxyDiagnostics('SMB');

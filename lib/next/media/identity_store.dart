@@ -1392,6 +1392,18 @@ final class IdentityStore {
     for (final work in works) {
       if (decodeMediaJson(work['attributes'])['removed'] == true) continue;
       final id = work['id'] as String;
+      // A work a source browse made for its files steps aside once each of
+      // them is bound to another episode (as in the library projection).
+      if (id.startsWith('source-work:') &&
+          (await database.rawQuery(
+                  "SELECT 1 FROM media_entities r JOIN media_entities e ON e.parent_id=r.id "
+                  "JOIN media_file_episodes f ON f.episode_id=e.id AND f.relation='source_catalog' "
+                  "WHERE r.parent_id=? AND NOT EXISTS (SELECT 1 FROM media_file_episodes g "
+                  "WHERE g.file_id=f.file_id AND g.relation<>'source_catalog') LIMIT 1",
+                  [id]))
+              .isEmpty) {
+        continue;
+      }
       final metadata = await mergedMetadata(id);
       final fields = metadata['fields'] as JsonMap;
       final title = fields['title'] as String? ??

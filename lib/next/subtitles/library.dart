@@ -443,10 +443,29 @@ final class SubtitleLibrary implements SubtitleOperations {
   Future<JsonMap> importSubtitle(JsonMap input, Invocation invocation) =>
       withSubtitleStorage(root, () => _importSubtitle(input, invocation));
 
+  static bool _isRemote(String path) =>
+      path.startsWith('smb://') || path.startsWith('webdav://');
+
+  /// The file's local path, or its smb:// / webdav:// locator on this device.
+  Future<String> _targetPath(String id) async {
+    try {
+      return (await media.readFile({'entityId': id}, includeDuration: false))
+          .path;
+    } on Failure catch (failure) {
+      if (failure.code != FailureCode.unavailable) rethrow;
+      final remote = (await identities.locations(id))
+          .where((row) => row['owner_device_id'] == identities.ownerDeviceId)
+          .map((row) => row['locator'] as String)
+          .where(_isRemote)
+          .firstOrNull;
+      if (remote == null) rethrow;
+      return remote;
+    }
+  }
+
   Future<JsonMap> _importSubtitle(JsonMap input, Invocation invocation) async {
     final id = await canonicalFileId(db, input['fileId'] as String);
-    final target =
-        (await media.readFile({'entityId': id}, includeDuration: false)).path;
+    final target = await _targetPath(id);
     final sourcePath = input['filePath'] as String;
     final source = input['source'] as JsonMap;
     final sourceUrl = source['url'] as String?;
@@ -565,8 +584,7 @@ final class SubtitleLibrary implements SubtitleOperations {
   Future<JsonMap> mutateFacts(String fileId, String operation, JsonMap input,
       Invocation invocation) async {
     final id = await canonicalFileId(db, fileId);
-    final path =
-        (await media.readFile({'entityId': id}, includeDuration: false)).path;
+    final path = await _targetPath(id);
     final result = await _serial(
         id,
         () => mutateSubtitleFacts(this, id, operation, input, invocation,
@@ -655,9 +673,17 @@ final class SubtitleLibrary implements SubtitleOperations {
 
   Future<bool> loadForPlayback(SubtitleTarget player, String path) async {
     if (await remoteLoader?.call(player, path) == true) return true;
-    if (path.contains('://')) return false;
-    final id = await identities.ensureFile(path);
-    await inspect(id, path);
+    final String id;
+    if (_isRemote(path)) {
+      // Imported tracks are local copies; the remote file is never probed.
+      final known = await identities.registeredFileId(path);
+      if (known == null) return false;
+      id = known;
+    } else {
+      if (path.contains('://')) return false;
+      id = await identities.ensureFile(path);
+      await inspect(id, path);
+    }
     if (player.path != path) return true;
     final value = await facts(id);
     for (final track in (value['tracks'] as List).cast<JsonMap>()) {
