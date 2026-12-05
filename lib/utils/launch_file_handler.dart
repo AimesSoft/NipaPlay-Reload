@@ -58,7 +58,10 @@ class LaunchFileHandler {
         return;
       }
     }
-    await PlaybackService().play(resolved ?? PlayableItem(videoPath: url));
-    debugPrint('[FileAssociation] 启动链接已提交给PlaybackService');
+    // false 只来自取消选集或界面已关闭，播放出错会抛到 handle 的 onError。
+    final started =
+        await PlaybackService().play(resolved ?? PlayableItem(videoPath: url));
+    debugPrint(
+        '[FileAssociation] 启动链接${started ? '已提交给PlaybackService' : '未开始播放'}');
   }
 }
