@@ -27,6 +27,10 @@ void main() {
       expect(media.indexOf(fact), greaterThan(lower), reason: fact);
     }
     expect(media, contains('release 不表示 TV 版、无修版这类版本'));
+    expect(media, contains('同一作品里一个季号只有一个 release'));
+    expect(media, contains('不能按来源自己的分法建出新的季或集'));
+    expect(familyFacts['media.library'], contains('numberingDifferences'));
+    expect(familyFacts['media.library'], contains('create.release'));
     expect(media, contains('media.library.episodes'));
   });
 

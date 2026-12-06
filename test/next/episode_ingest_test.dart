@@ -465,33 +465,162 @@ void main() {
         ]);
   });
 
-  test('create numbering that differs from the source record is listed as a fact',
+  test('season and number are ours; the source\'s numbering is a listed fact',
       () async {
     final path = await downloaded('ep2.mkv');
     final entry = single(await ingest('numbering', [
       {
         'path': path,
         'workId': workId,
-        'create': {'number': '14', 'season': 2},
+        'create': {'number': '14'},
         'sources': [mediaEpisodeRef(2)]
       }
     ]));
     expect(entry['status'], 'written', reason: jsonEncode(entry));
     expect(entry['numberingDifferences'], [
-      {'field': 'number', 'requested': '14', 'source': '2', 'ref': mediaEpisodeRef(2)},
-      {'field': 'season', 'requested': 2, 'source': 1, 'ref': mediaEpisodeRef(2)},
+      {'field': 'number', 'ours': '14', 'source': '2', 'ref': mediaEpisodeRef(2)},
     ]);
-    // The episode takes the record's values, as the catalogue path does.
-    expect(await attributes(entry['episodeId'] as String),
-        allOf(containsPair('number', '2'), containsPair('season', 1)));
-    final same = single(await ingest('numbering-same', [
+    final episodeId = entry['episodeId'] as String;
+    expect(await attributes(episodeId), {
+      'title': '第二集',
+      'type': 'regular',
+      'number': '14',
+      'season': 1,
+      'order': 'aired'
+    });
+    // The source's numbering stays in its binding.
+    expect([for (final b in await bindings(episodeId)) jsonDecode(b['scope'] as String)['numbers']],
+        [
+          ['2']
+        ]);
+    // Attached to an existing episode, its own numbering stays.
+    final again = single(await ingest('numbering-existing', [
       {
         'path': await downloaded('ep2-v2.mkv'),
         'workId': workId,
-        'episodeId': entry['episodeId'],
+        'episodeId': episodeId,
         'sources': [mediaEpisodeRef(2)]
       }
     ]));
-    expect(same.containsKey('numberingDifferences'), false);
+    expect(again['status'], 'written', reason: jsonEncode(again));
+    expect((await attributes(episodeId))['number'], '14');
+    expect(again['numberingDifferences'], [
+      {'field': 'number', 'ours': '14', 'source': '2', 'ref': mediaEpisodeRef(2)},
+    ]);
+  });
+
+  test(
+      'split cour: Dandanplay episode 13 is our season 2 episode 1; a missing season is created only when asked',
+      () async {
+    f.dandanplay.responses['/api/v2/bangumi/7002'] = {
+      'success': true,
+      'bangumi': {
+        'animeId': 7002,
+        'animeTitle': '动画样本 分割第二部分',
+        'episodes': [
+          {'episodeId': 70020013, 'episodeTitle': '第十三话', 'episodeNumber': '13'}
+        ]
+      }
+    };
+    f.tmdb.responses['/3/tv/9001/season/2'] = {
+      'id': 9102,
+      'name': '第 2 季',
+      'season_number': 2,
+      'air_date': '2020-01-01',
+      'episodes': [],
+      'aggregate_credits': {'cast': [], 'crew': []},
+      'external_ids': {'id': 9102},
+    };
+    const thirteen = {
+      'provider': 'dandanplay',
+      'objectType': 'episode',
+      'externalId': '70020013',
+      'scope': 'anime/7002'
+    };
+    const season2 = {
+      'provider': 'tmdb',
+      'objectType': 'season',
+      'externalId': '9102',
+      'scope': 'tv/9001/season/2'
+    };
+    final path = await downloaded('s2e01.mkv');
+    JsonMap entry([JsonMap create = const {}]) => {
+          'path': path,
+          'workId': workId,
+          'create': {'number': '1', 'season': 2, ...create},
+          'sources': [thirteen],
+        };
+    // Season 2 is not in the work: the preview says so and creates nothing.
+    final preview = await f.call(
+        'media.library.ingest_episodes', request('split', [entry()]));
+    final refused = (preview['entries'] as List).single as Map;
+    expect((refused['error'] as Map)['code'], 'invalid_input');
+    expect(
+        [
+          for (final r in (((refused['error'] as Map)['details'] as Map)['releases']
+                  as List)
+              .cast<Map>())
+            r['season']
+        ],
+        [1]);
+    final written = single(await ingest('split-new-season', [
+      entry({
+        'release': {
+          'season': 2,
+          'title': '第二季',
+          'sources': [season2]
+        }
+      })
+    ]));
+    expect(written['status'], 'written', reason: jsonEncode(written));
+    expect(written['releaseCreated'], true);
+    final release = written['releaseId'] as String;
+    expect(release, stableMediaId('release', season2));
+    expect((await attributes(release)), containsPair('season', 2));
+    expect([for (final b in await bindings(release)) b['relation']], ['contains']);
+    final episodeId = written['episodeId'] as String;
+    expect((await f.identities.entity(episodeId))['parent_id'], release);
+    final attrs = await attributes(episodeId);
+    expect(attrs.keys.toSet(), (await attributes(normalEpisodeId)).keys.toSet());
+    expect(attrs, {
+      'title': '第十三话',
+      'type': 'regular',
+      'number': '1',
+      'season': 2,
+      'order': 'provider'
+    });
+    expect([for (final b in await bindings(episodeId)) jsonDecode(b['scope'] as String)['numbers']],
+        [
+          ['13']
+        ]);
+    expect(written['numberingDifferences'], [
+      {'field': 'number', 'ours': '1', 'source': '13', 'ref': thirteen},
+    ]);
+    // One season, one release: asking for season 2 again is a listed problem.
+    final again = await f.call(
+        'media.library.ingest_episodes',
+        request('split-again', [
+          {
+            ...entry({
+              'release': {'season': 2}
+            }),
+            'path': await downloaded('s2e01-v2.mkv'),
+          }
+        ]));
+    expect(
+        [
+          for (final p in (((again['entries'] as List).single as Map)['problems'] as List)
+              .cast<Map>())
+            p['code']
+        ],
+        contains('season_release_exists'));
+    // Undo removes the season it created along with the episode.
+    await f.call('media.library.undo_ingest', {
+      'ingestRequestId': 'split-new-season',
+      'requestId': 'undo-split',
+      'reason': '撤回测试'
+    });
+    expect((await attributes(release))['removed'], true);
+    expect(await bindings(release), isEmpty);
   });
 }

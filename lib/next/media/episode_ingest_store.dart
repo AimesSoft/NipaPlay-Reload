@@ -64,7 +64,7 @@ extension EpisodeIngestStore on IdentityStore {
         final fileId = entry['fileId'] as String;
         final create = entry['create'] as JsonMap?;
         var episodeId = entry['episodeId'] as String;
-        final releaseId = entry['releaseId'] as String;
+        var releaseId = entry['releaseId'] as String;
         final guard = await ingestGuard(tx,
             episodeId: create == null ? episodeId : null,
             releaseId: create == null ? null : releaseId,
@@ -90,7 +90,75 @@ extension EpisodeIngestStore on IdentityStore {
         ];
         final now = _now;
 
-        // The episode: created in the catalogue path's shape, or kept.
+        // A season the caller asked for: our release, with the season
+        // identities that were fetched attached as the catalogue path does.
+        final wanted = entry['newRelease'] as JsonMap?;
+        final releaseBindings = <String, JsonMap>{};
+        final releaseSnapshots = <String, String>{};
+        if (wanted != null) {
+          final workId = entry['workId'] as String;
+          final season = wanted['season'] as int;
+          if ((await workReleases(tx, workId)).any((r) => r['season'] == season)) {
+            throw Failure(FailureCode.conflict,
+                'The work now has a release holding season $season; preview again.');
+          }
+          final seasonRecords = [
+            for (final r in (wanted['records'] as List).cast<JsonMap>())
+              MetadataRecord.fromJson(r)
+          ];
+          releaseId = seasonRecords.isEmpty
+              ? releaseId
+              : stableMediaId('release', seasonRecords.first.ref.toJson());
+          if ((await tx.query('media_entities', where: 'id=?', whereArgs: [releaseId]))
+              .isNotEmpty) {
+            releaseId = stableMediaId('release', [releaseId, workId]);
+          }
+          final title = wanted['title'] as String?;
+          await tx.insert('media_entities', {
+            'id': releaseId,
+            'kind': 'release',
+            'parent_id': workId,
+            'revision': 0,
+            'attributes': jsonEncode(seasonRecords.isEmpty
+                ? {'title': title, 'season': season}
+                : {
+                    ...ingestAttributes(seasonRecords.first),
+                    'title': title ?? seasonRecords.first.title,
+                    'season': season,
+                  }),
+          });
+          for (final record in seasonRecords) {
+            final objectId = await _object(tx, record.ref);
+            final refKey = stableMediaId('ref', record.ref.toJson());
+            releaseSnapshots[refKey] = await _snapshot(tx, objectId, record);
+            await _checkObjects(tx, releaseId, [record], invocation);
+            final id = await _bindRecord(
+                tx,
+                releaseId,
+                record,
+                'contains',
+                {
+                  'order': record.order,
+                  'season': record.season,
+                  'cour': null,
+                  'numbers': <String>[],
+                  'startMs': null,
+                  'endMs': null
+                },
+                actor,
+                'explicit_binding',
+                invocation,
+                requestKey,
+                0,
+                saveMetadata: false);
+            await _audit(tx, id, audit, invocation,
+                extra: {'action': 'media.library.ingest_episodes'});
+            releaseBindings[refKey] = {'bindingId': id, 'created': true};
+          }
+        }
+
+        // The episode: created in the catalogue path's shape with our season
+        // and number, or kept.
         JsonMap? before;
         if (create != null) {
           if (!localOnly &&
@@ -112,7 +180,13 @@ extension EpisodeIngestStore on IdentityStore {
                     'number': create['number'],
                     if (create['season'] != null) 'season': create['season'],
                   }
-                : ingestAttributes(records.first)),
+                : {
+                    ...ingestAttributes(records.first),
+                    if (records.first.title.trim().isEmpty)
+                      'title': create['title'],
+                    'number': create['number'],
+                    'season': entry['season'],
+                  }),
           });
         } else {
           final row = (await tx
@@ -178,8 +252,12 @@ extension EpisodeIngestStore on IdentityStore {
                     : e.value;
                 next[e.key] = value ?? old[e.key];
               }
+              // Season and number are ours: the source's stay in its binding.
+              next['number'] = old['number'];
+              next['season'] = old['season'];
             } else {
               for (final e in ingestAttributes(source).entries) {
+                if (e.key == 'number' || e.key == 'season') continue;
                 if (next[e.key] == null && e.value != null) next[e.key] = e.value;
               }
             }
@@ -356,6 +434,10 @@ extension EpisodeIngestStore on IdentityStore {
             .single;
         return {
           'episodeId': episodeId,
+          'releaseId': releaseId,
+          'releaseCreated': wanted != null,
+          'releaseSnapshots': releaseSnapshots,
+          'releaseBindings': releaseBindings,
           'created': create != null,
           'fileId': fileId,
           'relation': linkAfter['relation'],
@@ -388,6 +470,14 @@ extension EpisodeIngestStore on IdentityStore {
             'prunedLinks': pruned,
             'link': {'before': linkBefore, 'after': linkAfter},
             'danmakuBindings': danmaku,
+            if (wanted != null)
+              'release': {
+                'id': releaseId,
+                'created': true,
+                'bindings': [
+                  for (final b in releaseBindings.values) b['bindingId']
+                ],
+              },
             'file': {
               'id': fileId,
               'bindingRevisionBefore': bindingRevisionBefore,
@@ -436,9 +526,11 @@ extension EpisodeIngestStore on IdentityStore {
               .single;
           final fileRow = await entity(fileId, db: tx);
           final fileAttrs = fileRow['attributes'] as JsonMap;
+          final release = undo['release'] as JsonMap?;
           final created = [
             ...(undo['episodeBindings'] as List).cast<String>(),
-            ...(undo['fileBindings'] as List).cast<String>()
+            ...(undo['fileBindings'] as List).cast<String>(),
+            ...(release?['bindings'] as List? ?? const []).cast<String>(),
           ];
           final stillAccepted = created.isEmpty
               ? <Map>[]
@@ -520,6 +612,20 @@ extension EpisodeIngestStore on IdentityStore {
                   [revision, episodeId, after['revision'], ...danmaku]);
             }
           }
+          if (release != null) {
+            final row = (await tx.query('media_entities',
+                    where: 'id=?', whereArgs: [release['id']]))
+                .single;
+            await tx.update(
+                'media_entities',
+                {
+                  'revision': (row['revision'] as int) + 1,
+                  'attributes': jsonEncode(
+                      {...decodeMediaJson(row['attributes']), 'removed': true}),
+                },
+                where: 'id=?',
+                whereArgs: [release['id']]);
+          }
           if (file['bindingRevisionAfter'] != file['bindingRevisionBefore']) {
             final bindingRevision = (fileAttrs['bindingRevision'] as int) + 1;
             await tx.update(
@@ -545,6 +651,7 @@ extension EpisodeIngestStore on IdentityStore {
             'index': entry['index'],
             'episodeId': episodeId,
             'fileId': fileId,
+            if (release != null) 'release': 'removed',
             'episode': !changed
                 ? 'unchanged'
                 : episode['created'] == true

@@ -38,7 +38,7 @@ const dbTableDocs = <String, DbTableDoc>{
   // ── 媒体身份与资料：可写 ──────────────────────────────────────────────
   'media_entities': DbTableDoc(
     DbAccess.write,
-    '本机身份实体：作品 work → 版本 release → 剧集 episode，以及文件 file。parent_id 表示层级（file 没有 parent）；文件与剧集的对应在 media_file_episodes。',
+    '本机身份实体：作品 work → 季 release → 剧集 episode，以及文件 file。同一作品里一个季号一个 release；来源的季、剧集表以身份（media_bindings）挂在这些节点上。parent_id 表示层级（file 没有 parent）；文件与剧集的对应在 media_file_episodes。',
     json: {'attributes': DbJson.object},
     notes: [
       'attributes 是 JSON 对象：title、type、number、season、order；localOnly=true 表示本机目录自建的作品；removed=true 是 remove 留下的墓碑（媒体库不显示，进度与来源保留）；file 的 probe、bindingRevision。',

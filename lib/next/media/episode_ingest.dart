@@ -32,27 +32,34 @@ const _ref = ObjectSchema({
 const _builtIn = ['tmdb', 'bangumi', 'dandanplay'];
 
 const _ingestDescription =
-    'Put files of this device into the library as episodes of an existing work. '
+    'Put files of this device into the library as episodes of an existing work. The work → season (release) → '
+    'episode structure is ours; provider seasons and episode lists only attach as identities. '
     'Inputs you decide and supply: workId (local or merged mesh-work ID), the target — episodeId of an existing episode '
-    '(a source episode or a local catalogue placeholder) or create {number, releaseId?, season?, title?} — and sources: the '
-    'episode refs (TMDB/Bangumi/Dandanplay or other) this file is, or [] with localOnly:true for a local catalogue episode. '
+    '(a source episode or a local catalogue placeholder) or create {number, season?, releaseId?, release?, title?} — and '
+    'sources: the episode refs (TMDB/Bangumi/Dandanplay or other) this file is, or [] with localOnly:true for a local '
+    'catalogue episode. Season and number are ours: an existing episode keeps its own, create uses yours, a converted '
+    'placeholder keeps its own; a source\'s numbering stays in its binding scope and is listed in numberingDifferences '
+    '(ours / the source\'s / ref) — the split-cour case where Dandanplay says 13 and we say season 2 episode 1. '
+    'Without releaseId, create goes to the release holding create.season (or the only release); a season the work does not '
+    'have is created only when you ask with create.release {season, title?, sources?}. '
     'Without expectedPlan nothing is written: the preview lists facts — the file (path existence, locations, current links and '
-    'bindings with relation/scope/source/boundBy), the work and release source objects, every episode of the target release '
-    '(number, localOnly, file relations, file locations and existence, bound refs), episodes with the same number, where each '
-    'ref is already bound, and the writes below with problems the host invariants would refuse. '
-    'With the returned expectedPlan each entry, independently: indexes the file only if it is not indexed (re-indexes when its '
-    'content changed); never moves or renames it; fetches every given ref from its provider and saves the snapshot; binds each '
-    'fetched ref to the episode exactly as bind_batch\'s catalogue path does (relation exact, catalogue scope); creates a new '
-    'episode in that path\'s shape (ID episode-<hash of the first fetched ref>, attributes title/type/number/season/order from '
-    'the record); turns a local catalogue episode that now has source identities into the same shape in place (same ID, so '
-    'progress, danmaku, subtitles and edits stay; localOnly dropped); binds the file to every exact identity of the episode and '
-    'links it exact (localOnly: local_catalog, no identities), keeping the episode\'s other files. A ref that cannot be fetched '
-    'is not bound; its error (code, retryable) or the provider\'s not_found is reported and other refs proceed. Existing file '
-    'bindings are kept unless you name them in replaceFileBindingIds or set replaceFileBindings:true (explicit bindings only). '
-    'Work/release identities are not written. Returns per entry and per ref what was written, then reads back facts: file '
-    'locations and whether each path exists, the episode\'s identities, title/overview/still with their sources, '
-    'sourceCoverage and ui_facts-style missing groups. requestId is per calling origin; the same input replays the receipt '
-    'with a fresh readback. media.library.undo_ingest reverts a receipt.';
+    'bindings with relation/scope/source/boundBy), the work and its releases with their seasons and source objects, every '
+    'episode of the target release (number, localOnly, file relations, file locations and existence, bound refs), episodes '
+    'with the same number, where each ref is already bound, and the writes below with problems the host invariants would '
+    'refuse (one season, one release). With the returned expectedPlan each entry, independently: indexes the file only if it '
+    'is not indexed (re-indexes when its content changed); never moves or renames it; fetches every given ref and saves the '
+    'snapshot; binds each fetched ref to the episode as bind_batch\'s catalogue path does (relation exact, catalogue scope '
+    'carrying the source\'s numbering); creates a new episode in that path\'s shape (ID episode-<hash of the first fetched '
+    'ref>; title/type/order from the record, season/number ours); turns a local catalogue episode that now has source '
+    'identities into the same shape in place (same ID, so progress, danmaku, subtitles and edits stay; localOnly dropped); '
+    'binds the file to every exact identity of the episode and links it exact (localOnly: local_catalog, no identities), '
+    'keeping the episode\'s other files. A ref that cannot be fetched is not bound; its error (code, retryable) or the '
+    'provider\'s not_found is reported and other refs proceed. Existing file bindings are kept unless you name them in '
+    'replaceFileBindingIds or set replaceFileBindings:true (explicit bindings only). Work identities are not written. '
+    'Returns per entry and per ref what was written, then reads back facts: file locations and whether each path exists, '
+    'the episode\'s identities, title/overview/still with their sources, sourceCoverage and ui_facts-style missing groups. '
+    'requestId is per calling origin; the same input replays the receipt with a fresh readback. media.library.undo_ingest '
+    'reverts a receipt, including a season it created.';
 
 final class EpisodeIngestCapability implements Capability {
   EpisodeIngestCapability(MediaService service)
@@ -88,9 +95,16 @@ final class EpisodeIngestCapability implements Capability {
                       'releaseId': _text,
                       'season': IntegerSchema(minimum: 0),
                       'title': _text,
+                      'release': ObjectSchema({
+                        'season': IntegerSchema(minimum: 0),
+                        'title': _text,
+                        'sources': ArraySchema(_ref),
+                      }, required: [
+                        'season'
+                      ], description: 'Create this season in the work (it has no release holding it): our release with that season; sources are season-level refs (e.g. a TMDB season) bound contains when fetched.'),
                     }, required: [
                       'number'
-                    ], description: 'A new episode. With sources its attributes come from the first fetched record; number/season/title are written only for localOnly.'),
+                    ], description: 'A new episode in our structure: number and season are ours (season defaults to its release\'s); title/type/order come from the first fetched source record. Without releaseId the release is the one holding create.season (or the only one); a season the work lacks needs create.release.'),
                     'sources': ArraySchema(_ref),
                     'localOnly': BooleanSchema(
                         description:
@@ -211,8 +225,10 @@ final class EpisodeIngest {
       final works = <String, JsonMap>{};
       for (final plan in plans) {
         if (plan['error'] != null) continue;
-        releases[plan['releaseId'] as String] ??=
-            await _facts.release(plan['releaseId'] as String);
+        if (plan['newRelease'] == null) {
+          releases[plan['releaseId'] as String] ??=
+              await _facts.release(plan['releaseId'] as String);
+        }
         works[plan['workId'] as String] ??=
             await _facts.work(plan['workId'] as String);
       }
@@ -341,6 +357,7 @@ final class EpisodeIngest {
     }
 
     // Target episode.
+    JsonMap? newRelease;
     final String releaseId;
     final String episodeId;
     final JsonMap target;
@@ -370,13 +387,12 @@ final class EpisodeIngest {
       }
     } else {
       final create = Map<String, Object?>.from(entry['create'] as Map);
-      final releases = [
-        for (final r in await _db.query('media_entities',
-            where: "kind='release' AND parent_id=?",
-            whereArgs: [workId],
-            orderBy: 'rowid'))
-          if (decodeMediaJson(r['attributes'])['removed'] != true) r
-      ];
+      final releases = await store.workReleases(_db, workId);
+      final wanted = create['release'] as Map?;
+      if (wanted != null && create['releaseId'] != null) {
+        throw const Failure(FailureCode.invalidInput,
+            'Give create.releaseId (an existing release) or create.release (a new season), not both.');
+      }
       if (create['releaseId'] case final String requested) {
         final id = await canonicalFileId(_db, requested);
         final row = await store.entity(id);
@@ -385,24 +401,64 @@ final class EpisodeIngest {
               'create.releaseId must be a release of the work.');
         }
         releaseId = id;
-      } else if (releases.length == 1) {
-        releaseId = releases.single['id'] as String;
+      } else if (wanted != null) {
+        // A season the caller decided to add; created only on commit.
+        final season = wanted['season'] as int;
+        if (create['season'] != null && create['season'] != season) {
+          throw const Failure(FailureCode.invalidInput,
+              'create.season and create.release.season differ.');
+        }
+        final refs = [
+          for (final s in (wanted['sources'] as List? ?? const []).cast<Map>())
+            canonicalExternalRef(Map<String, Object?>.from(s))
+        ];
+        var planned = refs.isEmpty
+            ? stableMediaId('release', [workId, season])
+            : stableMediaId('release', refs.first.toJson());
+        if ((await _db.query('media_entities',
+                columns: ['id'], where: 'id=?', whereArgs: [planned]))
+            .isNotEmpty) {
+          planned = stableMediaId('release', [planned, workId]);
+        }
+        releaseId = planned;
+        newRelease = {
+          'releaseId': planned,
+          'season': season,
+          'title': wanted['title'],
+          'sources': [for (final ref in refs) ref.toJson()],
+          'releaseIdNote': refs.isEmpty
+              ? 'Release ID of this work and season.'
+              : 'release-<hash of the first fetched season ref>; another ID results when that ref is not fetched.',
+        };
+        final same = [
+          for (final r in releases)
+            if (r['season'] == season) r
+        ];
+        if (same.isNotEmpty) {
+          problem('season_release_exists',
+              'The work already has a release holding this season; one season has one release. Use create.releaseId.',
+              {'releases': same});
+        }
       } else {
-        throw Failure(
-            FailureCode.invalidInput,
-            releases.isEmpty
-                ? 'The work has no release to hold episodes; bind or create one first.'
-                : 'The work has ${releases.length} releases; give create.releaseId.',
-            details: {
-              'releases': [
-                for (final r in releases)
-                  {
-                    'releaseId': r['id'],
-                    'season': decodeMediaJson(r['attributes'])['season'],
-                    'title': decodeMediaJson(r['attributes'])['title'],
-                  }
-              ]
-            });
+        final season = create['season'] as int?;
+        final same = [
+          for (final r in releases)
+            if (season == null || r['season'] == season) r
+        ];
+        if (same.length == 1) {
+          releaseId = same.single['releaseId'] as String;
+        } else {
+          throw Failure(
+              FailureCode.invalidInput,
+              season == null
+                  ? (releases.isEmpty
+                      ? 'The work has no release; give create.release {season, title?, sources?} to create its season.'
+                      : 'The work has ${releases.length} releases; give create.season or create.releaseId.')
+                  : same.isEmpty
+                      ? 'The work has no release holding season $season. Give create.release {season: $season, title?, sources?} to create that season, or create.releaseId if an existing release holds it.'
+                      : 'Several releases hold season $season; give create.releaseId.',
+              details: {'season': season, 'releases': releases});
+        }
       }
       var planned = localOnly
           ? stableMediaId('episode-local',
@@ -421,19 +477,23 @@ final class EpisodeIngest {
             'A new episode needs sources, or localOnly:true for a local catalogue episode.');
       }
       episodeId = planned;
+      final seasonOfRelease = newRelease?['season'] ??
+          releases
+              .where((r) => r['releaseId'] == releaseId)
+              .firstOrNull?['season'];
       target = {
         'kind': 'create',
         'episodeId': planned,
         'number': create['number'],
-        'season': create['season'],
+        'season': create['season'] ?? seasonOfRelease,
         'title': create['title'],
         'episodeIdNote': localOnly
             ? 'Local catalogue episode ID.'
             : 'episode-<hash of the first fetched ref>; another ID results when that ref is not fetched.',
       };
     }
-    final release = await store.entity(releaseId);
-    final releaseSeason = (release['attributes'] as JsonMap)['season'];
+    final releaseSeason = newRelease?['season'] ??
+        ((await store.entity(releaseId))['attributes'] as JsonMap)['season'];
 
     // Facts: same number in this release.
     final number = num.tryParse('${target['number'] ?? ''}');
@@ -610,8 +670,10 @@ final class EpisodeIngest {
       'target': target,
       'sameNumber': sameNumber,
       'sources': sourceFacts,
+      if (newRelease != null) 'newRelease': newRelease,
       'writes': {
         'indexFile': file['fileId'] == null,
+        'release': newRelease != null ? 'create' : 'existing',
         'episode': target['kind'] == 'create'
             ? 'create'
             : convert
@@ -633,6 +695,7 @@ final class EpisodeIngest {
       'problems': problems,
       '_entry': entry,
       '_sources': [for (final ref in sources) ref.toJson()],
+      '_releaseSeason': releaseSeason,
     };
   }
 
@@ -737,6 +800,16 @@ final class EpisodeIngest {
     for (final ref in sources) {
       fetched.add(await _fetch(ref, language));
     }
+    // A new season's own identities, when the caller gave any.
+    final newRelease = plan['newRelease'] as JsonMap?;
+    final seasonRefs = [
+      for (final s in (newRelease?['sources'] as List? ?? const []).cast<JsonMap>())
+        ExternalRef.fromJson(s)
+    ];
+    final seasonFetched = <JsonMap>[];
+    for (final ref in seasonRefs) {
+      seasonFetched.add(await _fetch(ref, language));
+    }
     final records = [
       for (final f in fetched)
         if (f['record'] case final MetadataRecord record) record
@@ -801,25 +874,6 @@ final class EpisodeIngest {
     if (create && !localOnly) {
       episodeId = stableMediaId('episode', records.first.ref.toJson());
     }
-    // The number/season the caller asked for against each fetched record.
-    final requested = create ? entry['create'] as Map : const {};
-    final numbering = <JsonMap>[
-      for (final record in localOnly ? const <MetadataRecord>[] : records)
-        for (final (field, asked, recorded) in [
-          ('number', requested['number'], record.number),
-          ('season', requested['season'], record.season),
-        ])
-          if (asked != null &&
-              recorded != null &&
-              '$asked' != '$recorded' &&
-              num.tryParse('$asked') != num.tryParse('$recorded'))
-            {
-              'field': field,
-              'requested': asked,
-              'source': recorded,
-              'ref': record.ref.toJson(),
-            }
-    ];
     // A local episode whose refs were saved earlier converts from those
     // snapshots when this call fetched none.
     final storedRecords = <JsonMap>[];
@@ -844,7 +898,19 @@ final class EpisodeIngest {
           'fileId': fileId,
           'episodeId': episodeId,
           'releaseId': releaseId,
+          'workId': plan['workId'],
           if (create) 'create': entry['create'],
+          if (create)
+            'season': (entry['create'] as Map)['season'] ?? plan['_releaseSeason'],
+          if (newRelease != null)
+            'newRelease': {
+              'season': newRelease['season'],
+              'title': newRelease['title'],
+              'records': [
+                for (final f in seasonFetched)
+                  if (f['record'] case final MetadataRecord record) record.toJson()
+              ],
+            },
           'localOnly': localOnly,
           'guard': guard,
           'records': [for (final r in records) r.toJson()],
@@ -853,6 +919,26 @@ final class EpisodeIngest {
           'reason': entry['reason'] ?? request['reason'],
           'evidence': entry['evidence'],
         }, invocation, key));
+    // Our season and number against each source's numbering: facts only;
+    // the source's stays in its binding and changes nothing here.
+    final ours = (written['attributes'] as Map)['after'] as Map;
+    final ourSeason = ours['season'] ?? plan['_releaseSeason'];
+    final numbering = <JsonMap>[
+      for (final record in records)
+        for (final (field, our, recorded) in [
+          ('number', ours['number'], record.number),
+          ('season', ourSeason, record.season),
+        ])
+          if (recorded != null &&
+              '$our' != '$recorded' &&
+              (our == null || num.tryParse('$our') != num.tryParse('$recorded')))
+            {
+              'field': field,
+              'ours': our,
+              'source': recorded,
+              'ref': record.ref.toJson(),
+            }
+    ];
     JsonMap? delivery;
     try {
       await service.projection.drain(fileId: fileId);
@@ -863,7 +949,25 @@ final class EpisodeIngest {
       'index': index,
       'status': 'written',
       'workId': plan['workId'],
-      'releaseId': releaseId,
+      'releaseId': written['releaseId'],
+      if (written['releaseCreated'] == true) ...{
+        'releaseCreated': true,
+        'releaseSources': [
+          for (var i = 0; i < seasonRefs.length; i++)
+            {
+              'ref': seasonRefs[i].toJson(),
+              'fetch': {
+                'status': seasonFetched[i]['record'] == null
+                    ? seasonFetched[i]['status']
+                    : 'fetched_saved',
+                if (seasonFetched[i]['error'] != null)
+                  'error': seasonFetched[i]['error'],
+              },
+              'releaseBinding': (written['releaseBindings'] as Map)[
+                  stableMediaId('ref', seasonRefs[i].toJson())],
+            }
+        ],
+      },
       'episodeId': written['episodeId'],
       'episodeCreated': written['created'],
       'fileId': fileId,

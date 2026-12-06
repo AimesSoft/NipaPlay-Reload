@@ -161,7 +161,7 @@
 | `media.indexers.status` | read | 自动行为实际状态 | Core | 允许 | [源码](../../../lib/next/system/diagnostics.dart) |
 | `media.library.episodes` | read | 按作品 → 季 → 集列出本机的文件（路径是否存在）与各来源状态 | 通用/组合 | 允许 | [源码](../../../lib/next/media/library_facts.dart) |
 | `media.library.import_history` | write | Explicitly import Classic paths and visible Dandanplay matches into Next, preserving source observations and conflicts | 通用/组合 | 允许 | [源码](../../../lib/next/media/media_capability.dart) |
-| `media.library.ingest_episodes` | write | 把本机文件入库为作品的某一集：预览事实，确认后索引、按来源集形态绑定并拉取保存、回读 | 通用/组合 | 允许 | [源码](../../../lib/next/media/episode_ingest.dart) |
+| `media.library.ingest_episodes` | write | 把本机文件入库为作品的某一集：预览事实；确认后索引、按来源集形态绑定并拉取保存，季号集号以我们的结构为准，可显式新建一季，回读 | 通用/组合 | 允许 | [源码](../../../lib/next/media/episode_ingest.dart) |
 | `media.library.progress` | write | 记录并同步跨设备观看进度 | 通用/组合 | 允许 | [源码](../../../lib/next/mesh/library_capability.dart) |
 | `media.library.readable` | read | 解析剧集在本机或 Mesh 的可读地址 | 通用/组合 | 允许 | [源码](../../../lib/next/mesh/library_capability.dart) |
 | `media.library.refresh` | read | 刷新认证设备目录，失败保留旧目录 | 通用/组合 | 允许 | [源码](../../../lib/next/mesh/library_capability.dart) |

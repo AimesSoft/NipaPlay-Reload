@@ -18,6 +18,7 @@ import 'file_identity_merge.dart';
 
 part 'source_catalog_store.dart';
 part 'episode_ingest_store.dart';
+part 'release_placement_store.dart';
 
 String stableMediaId(String prefix, Object value) =>
     '$prefix-${sha256.convert(utf8.encode(jsonEncode(_canonical(value))))}';
@@ -1737,14 +1738,14 @@ final class IdentityStore {
                 String? releaseId;
                 final episodeIds = <String>[];
                 if (kind != 'work') {
-                  releaseId = await _local(
-                      tx,
-                      kind == 'release'
-                          ? entry['entityId'] as String?
-                          : entry['releaseId'] as String?,
-                      'release',
-                      release,
-                      workId);
+                  final namedRelease = kind == 'release'
+                      ? entry['entityId'] as String?
+                      : entry['releaseId'] as String?;
+                  // Unnamed, the catalogue joins the release holding its
+                  // season; it adds one only where no choice is left open.
+                  releaseId = namedRelease != null
+                      ? await _local(tx, namedRelease, 'release', release, workId)
+                      : await _placeRelease(tx, release, workId);
                   await _checkObjects(tx, releaseId, [release], invocation);
                   await bind(releaseId, release, 'contains', parentScope);
                   for (var i = 0; i < selected.length; i++) {
@@ -1894,6 +1895,7 @@ final class IdentityStore {
                 });
               } on Failure catch (error) {
                 throw Failure(error.code, 'Entry $index: ${error.message}',
+                    details: error.details,
                     violations: [
                       SchemaViolation('/entries/$index', error.message)
                     ]);
