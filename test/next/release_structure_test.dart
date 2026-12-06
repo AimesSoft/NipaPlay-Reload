@@ -118,7 +118,7 @@ void main() {
     expect([for (final b in await bindings(releaseId)) b['provider']],
         ['dandanplay', 'tmdb']);
     expect(
-        [for (final b in await bindings(releaseId)) b['relation']].toSet(), {'contains'});
+        {for (final b in await bindings(releaseId)) b['relation']}, {'contains'});
   });
 
   test('a new work, or a season the work lacks, is created from its input',
