@@ -9,6 +9,7 @@ import '../capabilities/classic_action.dart';
 import '../harness_redaction.dart';
 import 'file_identity_merge.dart';
 import 'identity_store.dart';
+import 'library_facts.dart';
 import 'media_service.dart';
 import 'metadata_coverage.dart';
 import 'metadata_provider.dart';
@@ -141,15 +142,17 @@ final class EpisodeIngestCapability implements Capability {
 /// `media.library.ingest_episodes`: mechanical steps around the agent's
 /// identification. No title, filename or number matching happens here.
 final class EpisodeIngest {
-  EpisodeIngest(this.service);
+  EpisodeIngest(this.service) : _facts = LibraryFacts(service.store);
   final MediaService service;
   IdentityStore get store => service.store;
   Database get _db => store.database;
+  LibraryFacts _facts;
 
   static String operationKey(String origin, Object? requestId) =>
       stableMediaId('media.library.ingest_episodes', [origin, requestId]);
 
   Future<JsonMap> run(JsonMap input, Invocation invocation) async {
+    _facts = LibraryFacts(store);
     final request = {...input}..remove('expectedPlan');
     final entries = (request['entries'] as List).cast<JsonMap>();
     if (entries.isEmpty || entries.length > 50) {
@@ -209,9 +212,9 @@ final class EpisodeIngest {
       for (final plan in plans) {
         if (plan['error'] != null) continue;
         releases[plan['releaseId'] as String] ??=
-            await _releaseFacts(plan['releaseId'] as String);
+            await _facts.release(plan['releaseId'] as String);
         works[plan['workId'] as String] ??=
-            await _workFacts(plan['workId'] as String);
+            await _facts.work(plan['workId'] as String);
       }
       return _public({
         'mode': 'preview',
@@ -263,12 +266,14 @@ final class EpisodeIngest {
     final receipt = <String, Object?>{
       'mode': 'committed',
       'requestId': request['requestId'],
+      'committedAt': DateTime.now().toUtc().toIso8601String(),
       'atomic': false,
       'entries': results,
     };
     await _db.insert('media_binding_operations',
         {'id': key, 'fingerprint': fingerprint, 'result': jsonEncode(receipt)},
         conflictAlgorithm: ConflictAlgorithm.ignore);
+    _facts = LibraryFacts(store);
     return _public({...receipt, 'entries': await _withReadback(results)});
   }
 
@@ -356,7 +361,7 @@ final class EpisodeIngest {
       target = {
         'kind': 'existing',
         if (requested != episodeId) 'requestedEpisodeId': requested,
-        ...await _episodeFacts(episodeId, row['revision'] as int,
+        ...await _facts.episode(episodeId, row['revision'] as int,
             row['attributes'] as JsonMap),
       };
       if ((row['attributes'] as JsonMap)['removed'] == true) {
@@ -449,7 +454,7 @@ final class EpisodeIngest {
           'season': attrs['season'] ?? releaseSeason,
           'localOnly': attrs['localOnly'] == true,
           'sources': [
-            for (final b in await _bindingFacts(row['id'] as String)) b['ref']
+            for (final b in await _facts.bindings(row['id'] as String)) b['ref']
           ],
           'files': [
             for (final l in await _db.query('media_file_episodes',
@@ -665,7 +670,7 @@ final class EpisodeIngest {
         if (authorization != null) 'authorizationError': authorization,
         'fileId': fileId,
         'indexed': fileId != null,
-        ...await _fileState(fileId),
+        ...await _facts.fileState(fileId),
       };
     }
     final id = await canonicalFileId(_db, entry['fileId'] as String);
@@ -673,7 +678,7 @@ final class EpisodeIngest {
     if (row['kind'] != 'file') {
       throw const Failure(FailureCode.invalidInput, 'fileId must name a file.');
     }
-    final state = await _fileState(id);
+    final state = await _facts.fileState(id);
     final here = [
       for (final l in (state['locations'] as List).cast<JsonMap>())
         if (l['exists'] == true) l
@@ -684,139 +689,6 @@ final class EpisodeIngest {
       'path': here.firstOrNull?['locator'],
       'exists': here.isNotEmpty,
       ...state,
-    };
-  }
-
-  Future<JsonMap> _fileState(String? fileId) async => fileId == null
-      ? {'locations': const [], 'links': const [], 'bindings': const []}
-      : {
-          'locations': await _locations(fileId),
-          'links': [
-            for (final l in await _db.query('media_file_episodes',
-                where: 'file_id=?', whereArgs: [fileId], orderBy: 'ordinal,episode_id'))
-              {
-                'episodeId': l['episode_id'],
-                'relation': l['relation'],
-                'ordinal': l['ordinal'],
-                'startMs': l['start_ms'],
-                'endMs': l['end_ms'],
-              }
-          ],
-          'bindings': await _bindingFacts(fileId),
-        };
-
-  Future<List<JsonMap>> _bindingFacts(String entityId) async => [
-        for (final row in await _db.rawQuery(
-            'SELECT b.id,b.relation,b.scope,b.source,b.bound_by,b.created_at,'
-            'o.provider,o.object_type,o.external_id,o.scope AS object_scope '
-            'FROM media_bindings b JOIN media_external_objects o ON o.id=b.object_id '
-            "WHERE b.entity_id=? AND b.status='accepted' ORDER BY b.created_at,b.id",
-            [entityId]))
-          {
-            'bindingId': row['id'],
-            'ref': {
-              'provider': row['provider'],
-              'objectType': row['object_type'],
-              'externalId': row['external_id'],
-              'scope': row['object_scope'],
-            },
-            'relation': row['relation'],
-            'scope': decodeMediaJson(row['scope']),
-            'source': row['source'],
-            'boundBy': row['bound_by'],
-            'createdAt': row['created_at'],
-          }
-      ];
-
-  Future<List<JsonMap>> _locations(String fileId) async => [
-        for (final l in await store.locations(fileId))
-          {
-            'locationId': l['id'],
-            'locator': l['locator'],
-            'source': l['source'],
-            'ownerDeviceId': l['owner_device_id'],
-            'available': l['available'] == 1,
-            'exists': l['source'] == 'local' &&
-                    l['owner_device_id'] == store.ownerDeviceId
-                ? await File(l['locator'] as String).exists()
-                : null,
-          }
-      ];
-
-  Future<List<JsonMap>> _episodeFiles(String episodeId) async => [
-        for (final l in await _db.query('media_file_episodes',
-            where: 'episode_id=?', whereArgs: [episodeId], orderBy: 'ordinal,file_id'))
-          {
-            'fileId': l['file_id'],
-            'relation': l['relation'],
-            'startMs': l['start_ms'],
-            'endMs': l['end_ms'],
-            'locations': await _locations(l['file_id'] as String),
-          }
-      ];
-
-  Future<JsonMap> _episodeFacts(
-      String id, int revision, JsonMap attributes) async {
-    final metadata = await store.mergedMetadata(id);
-    final fields = metadata['fields'] as JsonMap;
-    return {
-      'episodeId': id,
-      'revision': revision,
-      'number': attributes['number'],
-      'season': attributes['season'],
-      'type': attributes['type'],
-      'order': attributes['order'],
-      'localOnly': attributes['localOnly'] == true,
-      'title': fields['title'] ?? attributes['title'],
-      'titleSource': (metadata['provenance'] as Map)['title'],
-      'sources': await _bindingFacts(id),
-      'files': await _episodeFiles(id),
-    };
-  }
-
-  Future<JsonMap> _releaseFacts(String id) async {
-    final row = await store.entity(id);
-    final attrs = row['attributes'] as JsonMap;
-    final episodes = <JsonMap>[];
-    for (final e in await _db.query('media_entities',
-        where: "kind='episode' AND parent_id=?", whereArgs: [id], orderBy: 'rowid')) {
-      final a = decodeMediaJson(e['attributes']);
-      if (a['removed'] == true) continue;
-      episodes.add(await _episodeFacts(e['id'] as String, e['revision'] as int, a));
-    }
-    num order(JsonMap e) => num.tryParse('${e['number'] ?? ''}') ?? double.infinity;
-    episodes.sort((a, b) => order(a).compareTo(order(b)));
-    return {
-      'releaseId': id,
-      'workId': row['parent_id'],
-      'season': attrs['season'],
-      'title': attrs['title'],
-      'localOnly': attrs['localOnly'] == true,
-      'sources': await _bindingFacts(id),
-      'episodes': episodes,
-    };
-  }
-
-  Future<JsonMap> _workFacts(String id) async {
-    final row = await store.entity(id);
-    final attrs = row['attributes'] as JsonMap;
-    final metadata = await store.mergedMetadata(id);
-    return {
-      'workId': id,
-      'title': (metadata['fields'] as Map)['title'] ?? attrs['title'],
-      'localOnly': attrs['localOnly'] == true,
-      'sources': await _bindingFacts(id),
-      'releases': [
-        for (final r in await _db.query('media_entities',
-            where: "kind='release' AND parent_id=?", whereArgs: [id], orderBy: 'rowid'))
-          if (decodeMediaJson(r['attributes'])['removed'] != true)
-            {
-              'releaseId': r['id'],
-              'season': decodeMediaJson(r['attributes'])['season'],
-              'title': decodeMediaJson(r['attributes'])['title'],
-              'sources': await _bindingFacts(r['id'] as String),
-            }
-      ],
     };
   }
 
@@ -872,7 +744,7 @@ final class EpisodeIngest {
     final identities = create
         ? const <JsonMap>[]
         : [
-            for (final b in await _bindingFacts(episodeId))
+            for (final b in await _facts.bindings(episodeId))
               if (b['relation'] == 'exact') b
           ];
     List<JsonMap> sourceResults([JsonMap? written]) => [
@@ -929,6 +801,25 @@ final class EpisodeIngest {
     if (create && !localOnly) {
       episodeId = stableMediaId('episode', records.first.ref.toJson());
     }
+    // The number/season the caller asked for against each fetched record.
+    final requested = create ? entry['create'] as Map : const {};
+    final numbering = <JsonMap>[
+      for (final record in localOnly ? const <MetadataRecord>[] : records)
+        for (final (field, asked, recorded) in [
+          ('number', requested['number'], record.number),
+          ('season', requested['season'], record.season),
+        ])
+          if (asked != null &&
+              recorded != null &&
+              '$asked' != '$recorded' &&
+              num.tryParse('$asked') != num.tryParse('$recorded'))
+            {
+              'field': field,
+              'requested': asked,
+              'source': recorded,
+              'ref': record.ref.toJson(),
+            }
+    ];
     // A local episode whose refs were saved earlier converts from those
     // snapshots when this call fetched none.
     final storedRecords = <JsonMap>[];
@@ -982,6 +873,7 @@ final class EpisodeIngest {
       'fileBindings': written['fileBindings'],
       'revokedFileBindings': written['revokedFileBindings'],
       'attributes': written['attributes'],
+      if (numbering.isNotEmpty) 'numberingDifferences': numbering,
       if (written['classicProjection'] != null || delivery != null)
         'classicProjection': {
           ...?written['classicProjection'] as JsonMap?,
@@ -1057,7 +949,7 @@ final class EpisodeIngest {
     final fields = metadata['fields'] as JsonMap;
     final provenance = metadata['provenance'] as JsonMap;
     final identities = [
-      for (final b in await _bindingFacts(episodeId))
+      for (final b in await _facts.bindings(episodeId))
         if (b['relation'] == 'exact') b
     ];
     final coverage = metadataSourceCoverage(
@@ -1074,9 +966,9 @@ final class EpisodeIngest {
             columns: ['id'], where: "kind='release' AND parent_id=?", whereArgs: [workId]))
           r['id'] as String
       ])
-        for (final b in await _bindingFacts(id)) (b['ref'] as Map)['provider'] as String
+        for (final b in await _facts.bindings(id)) (b['ref'] as Map)['provider'] as String
     };
-    final locations = await _locations(fileId);
+    final locations = await _facts.locations(fileId);
     bool present(Object? v) => v is String ? v.trim().isNotEmpty : v != null;
     return {
       'file': {
@@ -1091,7 +983,7 @@ final class EpisodeIngest {
         'revision': row['revision'],
         'attributes': attrs,
         'identities': identities,
-        'files': await _episodeFiles(episodeId),
+        'files': await _facts.episodeFiles(episodeId),
         'title': {'value': title, 'source': titleSource},
         'overview': {
           'available': present(fields['overview']),

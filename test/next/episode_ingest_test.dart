@@ -464,4 +464,34 @@ void main() {
           ['2']
         ]);
   });
+
+  test('create numbering that differs from the source record is listed as a fact',
+      () async {
+    final path = await downloaded('ep2.mkv');
+    final entry = single(await ingest('numbering', [
+      {
+        'path': path,
+        'workId': workId,
+        'create': {'number': '14', 'season': 2},
+        'sources': [mediaEpisodeRef(2)]
+      }
+    ]));
+    expect(entry['status'], 'written', reason: jsonEncode(entry));
+    expect(entry['numberingDifferences'], [
+      {'field': 'number', 'requested': '14', 'source': '2', 'ref': mediaEpisodeRef(2)},
+      {'field': 'season', 'requested': 2, 'source': 1, 'ref': mediaEpisodeRef(2)},
+    ]);
+    // The episode takes the record's values, as the catalogue path does.
+    expect(await attributes(entry['episodeId'] as String),
+        allOf(containsPair('number', '2'), containsPair('season', 1)));
+    final same = single(await ingest('numbering-same', [
+      {
+        'path': await downloaded('ep2-v2.mkv'),
+        'workId': workId,
+        'episodeId': entry['episodeId'],
+        'sources': [mediaEpisodeRef(2)]
+      }
+    ]));
+    expect(same.containsKey('numberingDifferences'), false);
+  });
 }

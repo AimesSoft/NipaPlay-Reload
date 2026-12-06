@@ -46,6 +46,10 @@ final class MediaService {
         : workId;
   }
 
+  /// The owner devices' works behind merged library work IDs
+  /// (`media.management.targets`); installed by the Mesh library.
+  Future<JsonMap> Function(List<String> workIds)? mergedTargets;
+
   /// Resolves a merged library episode ID (`mesh-episode:…`) to this
   /// device's episode, null when it is not here; installed by the Mesh library.
   Future<String?> Function(String episodeId)? mergedEpisodeId;

@@ -47,6 +47,7 @@ final class MeshLibrary {
     ui.media.searchWorkIds = searchWorkIds;
     ui.media.mergedWorkId = localWorkId;
     ui.media.mergedEpisodeId = localEpisodeId;
+    ui.media.mergedTargets = managementTargets;
     mesh.hostConfigurationChanged = _hostConfigurationChanged;
     _libraryChanges = ui.changes.listen((_) => invalidateIndex());
     _catalogueChanges = CatalogueChanges.forPath(ui.db.path).listen((_) {
