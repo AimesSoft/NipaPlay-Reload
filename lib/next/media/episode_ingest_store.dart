@@ -1,0 +1,578 @@
+part of 'identity_store.dart';
+
+/// The binding scope the catalogue path (`bind_batch` with workRef +
+/// episodeRefs) gives an episode and its file. TMDB seasons, Bangumi
+/// subjects and Dandanplay anime share their episodes' order and season, so
+/// the episode record alone determines it.
+JsonMap ingestScope(MetadataRecord record) => {
+      'order': record.order,
+      'season': record.season,
+      'cour': null,
+      'numbers': [record.number],
+      'startMs': null,
+      'endMs': null,
+    };
+
+/// The attributes the catalogue path writes on an episode it materializes.
+JsonMap ingestAttributes(MetadataRecord record) => {
+      'title': record.title,
+      'type': record.episodeType,
+      'number': record.number,
+      'season': record.season,
+      'order': record.order,
+    };
+
+/// Writes of `media.library.ingest_episodes` / `undo_ingest`. Each entry is
+/// one transaction; the shapes are the catalogue path's, not put_batch's.
+extension EpisodeIngestStore on IdentityStore {
+  /// What must not change between the planning reads and the write.
+  Future<String> ingestGuard(DatabaseExecutor db,
+      {String? episodeId, String? releaseId, required String fileId}) async {
+    final episodes = episodeId != null
+        ? await db.query('media_entities',
+            columns: ['id', 'revision', 'attributes', 'parent_id'],
+            where: 'id=?',
+            whereArgs: [episodeId])
+        : await db.query('media_entities',
+            columns: ['id', 'revision', 'attributes'],
+            where: "kind='episode' AND parent_id=?",
+            whereArgs: [releaseId],
+            orderBy: 'id');
+    final ids = [for (final e in episodes) e['id']];
+    final marks = List.filled(ids.length, '?').join(',');
+    return stableMediaId('ingest-guard', [
+      episodes,
+      if (ids.isNotEmpty)
+        await db.rawQuery(
+            'SELECT id,status FROM media_bindings WHERE entity_id IN ($marks) ORDER BY id',
+            ids),
+      await db.query('media_file_episodes',
+          where: 'file_id=?${episodeId == null ? '' : ' OR episode_id=?'}',
+          whereArgs: [fileId, if (episodeId != null) episodeId],
+          orderBy: 'file_id,episode_id'),
+      await db.query('media_bindings',
+          columns: ['id', 'status', 'relation'],
+          where: 'entity_id=?',
+          whereArgs: [fileId],
+          orderBy: 'id'),
+    ]);
+  }
+
+  Future<JsonMap> writeEpisodeIngest(
+          JsonMap entry, Invocation invocation, String requestKey) =>
+      _transaction((tx) async {
+        final fileId = entry['fileId'] as String;
+        final create = entry['create'] as JsonMap?;
+        var episodeId = entry['episodeId'] as String;
+        final releaseId = entry['releaseId'] as String;
+        final guard = await ingestGuard(tx,
+            episodeId: create == null ? episodeId : null,
+            releaseId: create == null ? null : releaseId,
+            fileId: fileId);
+        if (guard != entry['guard']) {
+          throw const Failure(FailureCode.conflict,
+              'The episode, its release or the file changed while this entry was prepared; preview again with a new requestId.');
+        }
+        final localOnly = entry['localOnly'] == true;
+        final actor = invocation.origin == 'gui' ? 'user' : 'agent';
+        final audit = <String, Object?>{
+          'reason': entry['reason'],
+          'evidence': entry['evidence'] ?? const [],
+        };
+        final records = [
+          for (final r in (entry['records'] as List).cast<JsonMap>())
+            MetadataRecord.fromJson(r)
+        ];
+        final stored = [
+          for (final r in (entry['storedRecords'] as List? ?? const [])
+              .cast<JsonMap>())
+            MetadataRecord.fromJson(r)
+        ];
+        final now = _now;
+
+        // The episode: created in the catalogue path's shape, or kept.
+        JsonMap? before;
+        if (create != null) {
+          if (!localOnly &&
+              (await tx.query('media_entities',
+                      where: 'id=?', whereArgs: [episodeId]))
+                  .isNotEmpty) {
+            episodeId = stableMediaId('episode', [episodeId, releaseId]);
+          }
+          await tx.insert('media_entities', {
+            'id': episodeId,
+            'kind': 'episode',
+            'parent_id': releaseId,
+            'revision': 0,
+            'attributes': jsonEncode(localOnly
+                ? {
+                    'localOnly': true,
+                    'removed': false,
+                    'title': create['title'],
+                    'number': create['number'],
+                    if (create['season'] != null) 'season': create['season'],
+                  }
+                : ingestAttributes(records.first)),
+          });
+        } else {
+          final row = (await tx
+                  .query('media_entities', where: 'id=?', whereArgs: [episodeId]))
+              .single;
+          before = {
+            'revision': row['revision'],
+            'attributes': decodeMediaJson(row['attributes']),
+          };
+        }
+
+        // Each fetched record: snapshot, and the episode's exact identity.
+        final saved = <String, String>{};
+        final episodeBindings = <String, JsonMap>{};
+        for (final record in records) {
+          final objectId = await _object(tx, record.ref);
+          final refKey = stableMediaId('ref', record.ref.toJson());
+          saved[refKey] = await _snapshot(tx, objectId, record);
+          final current = await tx.query('media_bindings',
+              where: "entity_id=? AND object_id=? AND status='accepted'",
+              whereArgs: [episodeId, objectId]);
+          if (current.isNotEmpty) {
+            episodeBindings[refKey] = {
+              'bindingId': current.first['id'],
+              'created': false
+            };
+            continue;
+          }
+          await _checkObjects(tx, episodeId, [record], invocation);
+          final id = await _bindRecord(tx, episodeId, record, 'exact',
+              ingestScope(record), actor, 'explicit_binding', invocation,
+              requestKey, 0,
+              saveMetadata: false);
+          await _audit(tx, id, audit, invocation,
+              extra: {'action': 'media.library.ingest_episodes'});
+          episodeBindings[refKey] = {'bindingId': id, 'created': true};
+        }
+
+        // Attributes from source data, when there is source data.
+        final identities = await tx.rawQuery(
+            'SELECT b.id,b.object_id,b.scope,o.provider,o.object_type,o.external_id,o.scope AS object_scope '
+            'FROM media_bindings b JOIN media_external_objects o ON o.id=b.object_id '
+            "WHERE b.entity_id=? AND b.status='accepted' AND b.relation='exact' ORDER BY b.created_at,b.id",
+            [episodeId]);
+        var revision = 0;
+        final danmaku = <String>[];
+        if (before != null) {
+          final old = before['attributes'] as JsonMap;
+          revision = before['revision'] as int;
+          final source = [...records, ...stored].firstOrNull;
+          var next = {...old};
+          if (!localOnly && source != null && identities.isNotEmpty) {
+            if (old['localOnly'] == true) {
+              // A local catalogue episode given source identities takes the
+              // catalogue path's attributes; a value the source lacks stays.
+              next
+                ..remove('localOnly')
+                ..remove('removed');
+              final fresh = ingestAttributes(source);
+              for (final e in fresh.entries) {
+                final value = e.value is String && (e.value as String).trim().isEmpty
+                    ? null
+                    : e.value;
+                next[e.key] = value ?? old[e.key];
+              }
+            } else {
+              for (final e in ingestAttributes(source).entries) {
+                if (next[e.key] == null && e.value != null) next[e.key] = e.value;
+              }
+            }
+          }
+          if (stableMediaId('attrs', next) != stableMediaId('attrs', old)) {
+            revision++;
+            await tx.update('media_entities',
+                {'revision': revision, 'attributes': jsonEncode(next)},
+                where: 'id=?', whereArgs: [episodeId]);
+            // Danmaku pools follow the episode across this revision, as a
+            // work merge carries them; nothing else of them changes.
+            for (final b in await tx.query('danmaku_bindings',
+                columns: ['id'],
+                where: 'entity_id=? AND entity_revision=?',
+                whereArgs: [episodeId, revision - 1])) {
+              danmaku.add(b['id'] as String);
+            }
+            if (danmaku.isNotEmpty) {
+              await tx.rawUpdate(
+                  'UPDATE danmaku_bindings SET entity_revision=?,revision=revision+1 '
+                  'WHERE id IN (${List.filled(danmaku.length, '?').join(',')})',
+                  [revision, ...danmaku]);
+            }
+          }
+        }
+
+        // File: replaced bindings, then exact bindings to every identity.
+        final file = await entity(fileId, db: tx);
+        final fileAttrs = file['attributes'] as JsonMap;
+        final linksBefore = await tx.query('media_file_episodes',
+            where: 'file_id=?', whereArgs: [fileId], orderBy: 'episode_id');
+        final revoked = <JsonMap>[];
+        for (final id
+            in (entry['revokeFileBindings'] as List? ?? const []).cast<String>()) {
+          final rows = await tx.rawQuery(
+              'SELECT b.*,o.provider,o.external_id,o.scope AS object_scope FROM media_bindings b '
+              'JOIN media_external_objects o ON o.id=b.object_id '
+              "WHERE b.id=? AND b.entity_id=? AND b.status='accepted' AND b.source!='classic_match'",
+              [id, fileId]);
+          if (rows.isEmpty) {
+            throw Failure(FailureCode.conflict,
+                'File binding $id is no longer an accepted explicit binding of this file.');
+          }
+          await tx.update('media_bindings', {'status': 'revoked'},
+              where: 'id=?', whereArgs: [id]);
+          await _audit(tx, id, audit, invocation,
+              event: 'unbind',
+              extra: {'action': 'media.library.ingest_episodes', 'replaced': true});
+          revoked.add(rows.single);
+        }
+        if (revoked.isNotEmpty) await _pruneFileLinks(tx, fileId);
+        final linksAfterPrune = await tx.query('media_file_episodes',
+            where: 'file_id=?', whereArgs: [fileId], orderBy: 'episode_id');
+        final pruned = [
+          for (final link in linksBefore)
+            if (!linksAfterPrune.any((l) => l['episode_id'] == link['episode_id']))
+              link
+        ];
+        final fileBindings = <String, JsonMap>{};
+        final added = <String>[];
+        if (!localOnly) {
+          for (final row in identities) {
+            final ref = ExternalRef(row['provider'] as String,
+                row['object_type'] as String, row['external_id'] as String,
+                scope: row['object_scope'] as String);
+            final refKey = stableMediaId('ref', ref.toJson());
+            final current = await tx.query('media_bindings',
+                where:
+                    "entity_id=? AND object_id=? AND status='accepted' AND source!='classic_match'",
+                whereArgs: [fileId, row['object_id']]);
+            if (current.isNotEmpty) {
+              fileBindings[refKey] = {
+                'ref': ref.toJson(),
+                'bindingId': current.first['id'],
+                'created': false
+              };
+              continue;
+            }
+            final record = MetadataRecord(
+                ref: ref, title: '', kind: 'episode', fetchedAt: DateTime.now().toUtc());
+            await _checkObjects(tx, fileId, [record], invocation);
+            final id = await _bindRecord(
+                tx,
+                fileId,
+                record,
+                'exact',
+                decodeMediaJson(row['scope']),
+                actor,
+                'explicit_binding',
+                invocation,
+                requestKey,
+                fileAttrs['bindingRevision'] as int? ?? 0,
+                saveMetadata: false);
+            await _audit(tx, id, audit, invocation,
+                file: file, extra: {'action': 'media.library.ingest_episodes'});
+            fileBindings[refKey] = {
+              'ref': ref.toJson(),
+              'bindingId': id,
+              'created': true
+            };
+            added.add(id);
+          }
+        }
+
+        // The file—episode relation.
+        final relation = localOnly ? 'local_catalog' : 'exact';
+        final linkRows = await tx.query('media_file_episodes',
+            where: 'file_id=? AND episode_id=?', whereArgs: [fileId, episodeId]);
+        final linkBefore = linkRows.firstOrNull;
+        if (linkBefore == null) {
+          final last = await tx.rawQuery(
+              'SELECT MAX(ordinal) AS m FROM media_file_episodes WHERE file_id=?',
+              [fileId]);
+          await tx.insert('media_file_episodes', {
+            'file_id': fileId,
+            'episode_id': episodeId,
+            'relation': relation,
+            'ordinal': ((last.single['m'] as int?) ?? -1) + 1,
+            'start_ms': null,
+            'end_ms': null,
+          });
+        } else if (linkBefore['relation'] == 'local_catalog' &&
+            relation == 'exact') {
+          await tx.update('media_file_episodes', {'relation': 'exact'},
+              where: 'file_id=? AND episode_id=?',
+              whereArgs: [fileId, episodeId]);
+        }
+        final linkAfter = (await tx.query('media_file_episodes',
+                where: 'file_id=? AND episode_id=?',
+                whereArgs: [fileId, episodeId]))
+            .single;
+
+        // File binding revision and the Classic projection, as bind_batch.
+        final bindingRevisionBefore = fileAttrs['bindingRevision'] as int? ?? 0;
+        var bindingRevision = bindingRevisionBefore;
+        JsonMap? projection;
+        if (added.isNotEmpty || revoked.isNotEmpty) {
+          bindingRevision++;
+          for (final id in added) {
+            await tx.update('media_bindings', {'revision': bindingRevision},
+                where: 'id=?', whereArgs: [id]);
+          }
+          final current = (await entity(fileId, db: tx))['attributes'] as JsonMap;
+          await tx.update(
+              'media_entities',
+              {
+                'attributes':
+                    jsonEncode({...current, 'bindingRevision': bindingRevision})
+              },
+              where: 'id=?',
+              whereArgs: [fileId]);
+          try {
+            await _queueFileProjection(
+                tx, fileId, file['revision'] as int, bindingRevision,
+                removed: [
+                  for (final b in revoked)
+                    if (b['provider'] == 'dandanplay') b
+                ]);
+            final queued = await tx.query('media_projection_outbox',
+                columns: ['id'],
+                where: 'file_id=? AND binding_revision=?',
+                whereArgs: [fileId, bindingRevision]);
+            projection = {
+              'queued': queued.isNotEmpty,
+              'projectionId': queued.firstOrNull?['id'],
+            };
+          } on Failure catch (error) {
+            // Raised before the outbox write: identities still commit.
+            projection = {'queued': false, 'error': error.toJson()};
+          }
+        }
+        final finalEpisode = (await tx
+                .query('media_entities', where: 'id=?', whereArgs: [episodeId]))
+            .single;
+        return {
+          'episodeId': episodeId,
+          'created': create != null,
+          'fileId': fileId,
+          'relation': linkAfter['relation'],
+          'snapshots': saved,
+          'episodeBindings': episodeBindings,
+          'fileBindings': fileBindings.values.toList(),
+          'revokedFileBindings': [for (final b in revoked) b['id']],
+          'attributes': {
+            'before': before?['attributes'],
+            'after': decodeMediaJson(finalEpisode['attributes']),
+          },
+          if (projection != null) 'classicProjection': projection,
+          'undo': {
+            'at': now,
+            'episode': {
+              'id': episodeId,
+              'created': create != null,
+              'before': before,
+              'after': {
+                'revision': finalEpisode['revision'],
+                'attributes': decodeMediaJson(finalEpisode['attributes']),
+              },
+            },
+            'episodeBindings': [
+              for (final b in episodeBindings.values)
+                if (b['created'] == true) b['bindingId']
+            ],
+            'fileBindings': added,
+            'revokedFileBindings': [for (final b in revoked) b['id']],
+            'prunedLinks': pruned,
+            'link': {'before': linkBefore, 'after': linkAfter},
+            'danmakuBindings': danmaku,
+            'file': {
+              'id': fileId,
+              'bindingRevisionBefore': bindingRevisionBefore,
+              'bindingRevisionAfter': bindingRevision,
+            },
+          },
+        };
+      });
+
+  /// Reverts the written entries of one ingest receipt in one transaction,
+  /// refusing when anything they wrote has changed since.
+  Future<JsonMap> undoEpisodeIngest(String ingestKey, JsonMap input,
+          Invocation invocation, String key, String fingerprint) =>
+      _transaction((tx) async {
+        final saved = await operation(key, fingerprint, db: tx);
+        if (saved != null) return saved;
+        final rows = await tx.query('media_binding_operations',
+            where: 'id=?', whereArgs: [ingestKey]);
+        if (rows.isEmpty) {
+          throw const Failure(FailureCode.notFound,
+              'No ingest receipt for this requestId from this calling origin.');
+        }
+        final receipt = decodeMediaJson(rows.single['result']);
+        if (receipt['undone'] != null) {
+          throw const Failure(
+              FailureCode.conflict, 'This ingest was already undone.');
+        }
+        final audit = <String, Object?>{
+          'reason': input['reason'],
+          'evidence': const [],
+        };
+        final results = <JsonMap>[];
+        final written = [
+          for (final e in (receipt['entries'] as List).cast<JsonMap>())
+            if (e['status'] == 'written') e
+        ].reversed;
+        for (final entry in written) {
+          final undo = entry['undo'] as JsonMap;
+          final episode = undo['episode'] as JsonMap;
+          final episodeId = episode['id'] as String;
+          final after = episode['after'] as JsonMap;
+          final file = undo['file'] as JsonMap;
+          final fileId = file['id'] as String;
+          final row = (await tx
+                  .query('media_entities', where: 'id=?', whereArgs: [episodeId]))
+              .single;
+          final fileRow = await entity(fileId, db: tx);
+          final fileAttrs = fileRow['attributes'] as JsonMap;
+          final created = [
+            ...(undo['episodeBindings'] as List).cast<String>(),
+            ...(undo['fileBindings'] as List).cast<String>()
+          ];
+          final stillAccepted = created.isEmpty
+              ? <Map>[]
+              : await tx.rawQuery(
+                  "SELECT id FROM media_bindings WHERE status='accepted' AND id IN (${List.filled(created.length, '?').join(',')})",
+                  created);
+          final link = await tx.query('media_file_episodes',
+              where: 'file_id=? AND episode_id=?',
+              whereArgs: [fileId, episodeId]);
+          final linkAfter = (undo['link'] as JsonMap)['after'] as JsonMap;
+          final before = episode['before'] as JsonMap?;
+          // Only an entry that created or changed the episode reverts it.
+          final changed = episode['created'] == true ||
+              before!['revision'] != after['revision'];
+          if (changed &&
+                  (row['revision'] != after['revision'] ||
+                      stableMediaId('attrs', decodeMediaJson(row['attributes'])) !=
+                          stableMediaId('attrs', after['attributes'] as JsonMap)) ||
+              stillAccepted.length != created.length ||
+              link.length != 1 ||
+              stableMediaId('link', link.single) !=
+                  stableMediaId('link', linkAfter) ||
+              fileAttrs['bindingRevision'] != file['bindingRevisionAfter']) {
+            throw Failure(FailureCode.conflict,
+                'Entry ${entry['index']} changed after the ingest (episode, its identities, the file link or file bindings); nothing was undone.');
+          }
+          final revokedRows = <JsonMap>[];
+          for (final id in created) {
+            final b = await tx.rawQuery(
+                'SELECT b.*,o.provider,o.external_id,o.scope AS object_scope FROM media_bindings b '
+                'JOIN media_external_objects o ON o.id=b.object_id WHERE b.id=?',
+                [id]);
+            if (b.single['entity_id'] == fileId) revokedRows.add(b.single);
+            await tx.update('media_bindings', {'status': 'revoked'},
+                where: 'id=?', whereArgs: [id]);
+            await _audit(tx, id, audit, invocation,
+                event: 'unbind', extra: {'action': 'media.library.undo_ingest'});
+          }
+          for (final id
+              in (undo['revokedFileBindings'] as List).cast<String>()) {
+            await tx.update('media_bindings', {'status': 'accepted'},
+                where: 'id=?', whereArgs: [id]);
+            await _audit(tx, id, audit, invocation,
+                event: 'restore', extra: {'action': 'media.library.undo_ingest'});
+          }
+          final linkBefore = (undo['link'] as JsonMap)['before'] as JsonMap?;
+          if (linkBefore == null) {
+            await tx.delete('media_file_episodes',
+                where: 'file_id=? AND episode_id=?',
+                whereArgs: [fileId, episodeId]);
+          } else {
+            await tx.update('media_file_episodes', linkBefore,
+                where: 'file_id=? AND episode_id=?',
+                whereArgs: [fileId, episodeId]);
+          }
+          // After the link: a replaced binding may have held this very link.
+          for (final pruned
+              in (undo['prunedLinks'] as List).cast<JsonMap>()) {
+            await tx.insert('media_file_episodes', pruned,
+                conflictAlgorithm: ConflictAlgorithm.ignore);
+          }
+          if (changed) {
+            final revision = (after['revision'] as int) + 1;
+            await tx.update(
+                'media_entities',
+                {
+                  'revision': revision,
+                  'attributes': jsonEncode(episode['created'] == true
+                      ? {...after['attributes'] as JsonMap, 'removed': true}
+                      : before!['attributes']),
+                },
+                where: 'id=?',
+                whereArgs: [episodeId]);
+            final danmaku = (undo['danmakuBindings'] as List).cast<String>();
+            if (danmaku.isNotEmpty) {
+              await tx.rawUpdate(
+                  'UPDATE danmaku_bindings SET entity_revision=?,revision=revision+1 '
+                  'WHERE entity_id=? AND entity_revision=? AND id IN (${List.filled(danmaku.length, '?').join(',')})',
+                  [revision, episodeId, after['revision'], ...danmaku]);
+            }
+          }
+          if (file['bindingRevisionAfter'] != file['bindingRevisionBefore']) {
+            final bindingRevision = (fileAttrs['bindingRevision'] as int) + 1;
+            await tx.update(
+                'media_entities',
+                {
+                  'attributes': jsonEncode(
+                      {...fileAttrs, 'bindingRevision': bindingRevision})
+                },
+                where: 'id=?',
+                whereArgs: [fileId]);
+            try {
+              await _queueFileProjection(
+                  tx, fileId, fileRow['revision'] as int, bindingRevision,
+                  removed: [
+                    for (final b in revokedRows)
+                      if (b['provider'] == 'dandanplay') b
+                  ]);
+            } on Failure {
+              // Raised before the outbox write; Classic keeps its value.
+            }
+          }
+          results.add({
+            'index': entry['index'],
+            'episodeId': episodeId,
+            'fileId': fileId,
+            'episode': !changed
+                ? 'unchanged'
+                : episode['created'] == true
+                    ? 'removed'
+                    : 'restored',
+            'revokedBindings': created,
+            'restoredFileBindings': undo['revokedFileBindings'],
+          });
+        }
+        final result = <String, Object?>{
+          'undone': true,
+          'ingestRequestId': input['ingestRequestId'],
+          'entries': results,
+          'snapshotsRetained': true,
+          'filesRetained': true,
+        };
+        await tx.update(
+            'media_binding_operations',
+            {
+              'result': jsonEncode({
+                ...receipt,
+                'undone': {'requestId': input['requestId'], 'at': _now}
+              })
+            },
+            where: 'id=?',
+            whereArgs: [ingestKey]);
+        await tx.insert('media_binding_operations',
+            {'id': key, 'fingerprint': fingerprint, 'result': jsonEncode(result)});
+        return result;
+      });
+}

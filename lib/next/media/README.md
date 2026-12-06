@@ -52,6 +52,8 @@ Action id 是 Harness 名称；MCP 名称把点替换为下划线。输入输出
 | `media.library.work` | read | 读取一部 Next 作品的结构与元数据。 |
 | `media.library.search_merged` | read | 有索引的本机 + Mesh 搜索；标题、原名、已有别名、年份与剧集标题；返回 Next workId/episodeId。 |
 | `media.library.import_history` | write | 显式导入并对账 Classic 文件与有效匹配，保留来源事实与冲突，不推断绑定者；不会在启动、历史通知或其他身份写入时自动执行。 |
+| `media.library.ingest_episodes` | write | 把本机文件入库为作品的某一集。作品、目标集（episodeId 或 create）与各来源集 ref 由调用者给出；预览只列事实，带 expectedPlan 后逐条：未索引才索引、不移动文件，逐个 ref 取详情并保存，取到的按 bind_batch 目录路径形态绑定（exact、目录 scope），新建集与正常来源集同形，本地占位集原地转成同一形态，文件 exact 关联；取不到的 ref 只报告。回读路径是否存在与资料缺项。 |
+| `media.library.undo_ingest` | write | 撤回一次入库回执：撤销它建立的绑定、恢复被替换的文件绑定、文件关联与集属性；之后有变化则整体拒绝。 |
 | `media.library.scan` | write | 提交枚举、探测、哈希和文件索引任务，不请求元数据来源。 |
 | `media.metadata.override` | write | GUI 与 Agent 均可编辑；宿主记录 actor/origin。mode=persistent 刷新保留，correction 被新快照替代，clear 清除编辑。省略 mode 保持持久覆盖兼容语义。 |
 | `media.metadata.refresh` | write | 沿用元数据快照刷新任务，不改变身份。 |

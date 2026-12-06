@@ -17,6 +17,7 @@ import 'presentation_store.dart';
 import 'file_identity_merge.dart';
 
 part 'source_catalog_store.dart';
+part 'episode_ingest_store.dart';
 
 String stableMediaId(String prefix, Object value) =>
     '$prefix-${sha256.convert(utf8.encode(jsonEncode(_canonical(value))))}';

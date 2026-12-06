@@ -229,7 +229,7 @@ undo_merge {mergeId,requestId,reason} 同样先预览再携 expectedPlan 提交�
 - **想让用户在 NipaPlay 里看到的，可以用 `ui.present` 和 `ui.shelves.put` 摆给他**：这些文字是给观众看的，用自然的短句，不写 ID，也不写过程。''',
   'media':
       r'''Files, local catalog, identity, metadata and artwork are independent facts. Local-only works use entities.put_batch without fabricated provider IDs. Catalog hierarchy is work → release → episode, with indexed fileIds on episodes. Batches declare atomicity. Changing/removing catalog associations requires a revision/impact preview and retains files, progress, prior facts and source audit. Removed local entities can be restored using undoId. Text and artwork clear reveal source facts and retain edit history; clearing an override is not deleting a disk file.
-整理媒体资料时，TMDB、Bangumi、弹弹play 已收录且能核实的身份与资料都要补齐；电影真人剧不强求动画站点。每个来源都要核对“身份 → 详情获取 → 保存 → 回读”，不能用弹弹play 匹配成功代替 TMDB 刮削。direct `bind_batch` 只绑 ID，随后用 `media.metadata.refresh_batch` 拉取并保存各已核实的作品、季、集 ref，等任务完成；`get/get_batch` 只读不保存，作品刷新不递归刷新各集。
+整理媒体资料时，TMDB、Bangumi、弹弹play 已收录且能核实的身份与资料都要补齐；电影真人剧不强求动画站点。每个来源都要核对“身份 → 详情获取 → 保存 → 回读”，不能用弹弹play 匹配成功代替 TMDB 刮削。direct `bind_batch` 只绑 ID，随后用 `media.metadata.refresh_batch` 拉取并保存各已核实的作品、季、集 ref，等任务完成；`get/get_batch` 只读不保存，作品刷新不递归刷新各集。下载好的文件要成为某作品的一集时，`media.library.ingest_episodes` 一次完成索引、建立或指定该集、exact 关联、绑定你给出的各来源集 ref 并取回保存、回读；作品、哪一集与对应的 ref 由你核实后提供。
 NipaPlay 自己会做一部分：实体有对应 TMDB 身份时取图，把下载完成的文件登记入库，发现并记录视频旁的同名 XML/JSON 弹幕、内嵌字幕轨和匹配的外挂字幕。`media.metadata.ui_facts` 告诉你一部作品现在还差什么。你的工作是：
 `media.metadata.ui_facts` 读的是和界面同一份数据，按作品给出下面每一项有没有、来自哪里；不必截图去猜。
 
@@ -383,7 +383,9 @@ Classic 与 Next 使用各自的播放会话；部分设置、观看记录和进
   'media.library':
       r'''`media.library.search_merged {query,limit?,episodeLimit?}` 只读搜索 X48 本机与认证 Mesh 合并目录的标题、原名、已有别名、年份及剧集标题；空白分词为 AND，忽略大小写，按字面子串匹配。返回 works[]、episodes[{work,episode}]、workTotal/episodeTotal，默认每组最多 12。返回 workId/episodeId 可以直接用于 Next 作品页和 ui.open；海报是本机路径，设备与 playable 是目录最近观察。索引每 5 秒随目录更新，media.library.refresh 可立即刷新；首次搜索建立索引，其后不逐次读全库。离线 Mesh 保留事实并标为不可播放。
 `media.library.status` 立即查询本机观察到的 Mesh 目录状态，不发起网络或等待刷新；reachability、catalogueFreshness、version、lastAttemptAt/lastSuccessAt 与图片阶段分别给出，unknown 不是离线。刷新中也可查询，主动刷新用 refresh。
-原 media.library.search 保留 Classic 观看记录语义与 animeId。不要将这个 animeId 当成合并 workId。''',
+原 media.library.search 保留 Classic 观看记录语义与 animeId。不要将这个 animeId 当成合并 workId。
+`media.library.ingest_episodes` 把本机文件入库为已有作品的一集。由你判断后给出：作品 workId（可为合并 mesh-work ID）、目标集（已有集的 episodeId，包括本地占位集；或 create 新建）、这个文件对应的各来源集 ref（sources）；或 sources 为 [] 并写 localOnly:true，作为本地目录集关联。宿主确定地做：不带 expectedPlan 只列事实，不写不取——文件位置及是否存在、文件现有关联与绑定（relation/scope/source/boundBy）、作品与各季已绑定的来源、目标 release 下各集的编号/localOnly/文件关系/文件是否存在/来源 ref、同号已有的集、各 ref 已绑在哪里，以及宿主不变量会拒绝的 problems。带回 expectedPlan 后逐条独立执行：文件未索引才索引（内容变了重新索引），不移动不改名；逐个 ref 向来源取详情并保存快照，取到的按 bind_batch 目录路径的形态绑定到集（relation exact、目录 scope），取不到的报告错误码与 retryable 或来源的 not_found，不绑定、不另造身份；新建的集与正常来源集同形（ID episode-<首个取到 ref 的哈希>，title/type/number/season/order 取自来源记录）；本地占位集取得来源身份后原地转成同一形态（ID 不变，进度、弹幕、字幕与编辑保留）；文件绑定该集的全部 exact 身份并以 exact 关联，该集其他文件保留；文件已有的显式绑定只有点名 replaceFileBindingIds 或 replaceFileBindings:true 才撤销。不写作品/季身份。之后回读事实：文件路径是否存在、集的身份、标题/简介/截图及其来源、sourceCoverage 与 missing 分组。同 requestId 重放回执并重新回读；`media.library.undo_ingest` 撤回一次回执写下的内容。
+`media.library.readable` 的本机文件已不在磁盘上时，改给同集另一个存在的本机文件（skippedMissing 列出缺失的），没有则给 missing:true、missingPath 和 not_found，不返回不存在的 path。''',
   'media.metadata':
       r'''`media.metadata.search/search_batch` 读取在线候选，每个结果另带 workId。它是本机与认证 Mesh 合并媒体库已接受 exact/contains 作品或发行身份的 Next workId；没有对应身份就是 null，不按同名推断。首次读取可能准备可重建的目录与图片缓存，不接受候选或写绑定。资料、身份与图片能力的其余约定见 nipa describe media。''',
   'media.mesh_files':

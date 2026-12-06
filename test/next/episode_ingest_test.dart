@@ -1,0 +1,467 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:nipa_harness/nipa_harness.dart';
+import 'package:nipaplay/next/media/identity_store.dart';
+import 'package:nipaplay/next/media/metadata_provider.dart';
+
+import 'media_test_support.dart';
+
+/// media.library.ingest_episodes: the agent names the work, the episode and
+/// the refs; the host indexes, binds, fetches, saves and reads back.
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  late MediaFixture f;
+  late String workId, releaseId, normalEpisodeId, normalFileId;
+  const dandanplay2 = {
+    'provider': 'dandanplay',
+    'objectType': 'episode',
+    'externalId': '7102',
+    'scope': 'anime/7001'
+  };
+  const dandanplayAbsent = {
+    'provider': 'dandanplay',
+    'objectType': 'episode',
+    'externalId': '7109',
+    'scope': 'anime/7001'
+  };
+
+  Future<String> downloaded(String name) async {
+    final file = File('${f.media.path}/$name');
+    await file.writeAsString('fixture bytes for $name');
+    return file.path;
+  }
+
+  JsonMap request(String requestId, List<JsonMap> entries) => {
+        'requestId': requestId,
+        'reason': '用户刚下载的这一集，作品与集号已核实',
+        'entries': entries,
+      };
+
+  Future<JsonMap> ingest(String requestId, List<JsonMap> entries) async {
+    final input = request(requestId, entries);
+    final preview = await f.call('media.library.ingest_episodes', input);
+    expect(preview['mode'], 'preview');
+    return f.call('media.library.ingest_episodes',
+        {...input, 'expectedPlan': preview['expectedPlan']});
+  }
+
+  Future<List<Map>> bindings(String entityId) => f.identities.database.rawQuery(
+      'SELECT b.relation,b.scope,b.source,b.bound_by,b.status,o.provider,o.object_type,'
+      'o.external_id,o.scope AS object_scope FROM media_bindings b '
+      'JOIN media_external_objects o ON o.id=b.object_id '
+      "WHERE b.entity_id=? AND b.status='accepted' ORDER BY o.provider",
+      [entityId]);
+
+  // Binding structure without the values that name the particular episode.
+  Map shape(Map b) => {
+        ...b,
+        'scope': {...jsonDecode(b['scope'] as String) as Map}..remove('numbers'),
+        'external_id': null,
+        'object_scope': null,
+      };
+
+  Future<JsonMap> attributes(String id) async =>
+      (await f.identities.entity(id))['attributes'] as JsonMap;
+
+  Future<String?> relation(String fileId, String episodeId) async =>
+      (await f.identities.database.query('media_file_episodes',
+              where: 'file_id=? AND episode_id=?',
+              whereArgs: [fileId, episodeId]))
+          .firstOrNull?['relation'] as String?;
+
+  Future<void> placeholder(String fileId) =>
+      f.call('media.entities.put_batch', {
+        'requestId': 'local-2',
+        'reason': '来源暂时连不上时建的临时本地集',
+        'entries': [
+          {
+            'entityId': 'episode-local-2',
+            'kind': 'episode',
+            'parentId': releaseId,
+            'title': '第2集',
+            'number': '2',
+            'season': 1,
+            'fileIds': [fileId],
+          }
+        ],
+      });
+
+  Map single(JsonMap receipt) => (receipt['entries'] as List).single as Map;
+
+  setUp(() async {
+    f = MediaFixture();
+    await f.open(sources: ['tmdb', 'dandanplay']);
+    f.tmdb.responses['/3/tv/9001/season/1/episode/2'] = {
+      'id': 9202,
+      'name': '第二集',
+      'season_number': 1,
+      'episode_number': 2,
+      'air_date': '2019-06-28',
+      'overview': '第二集简介',
+      'still_path': '/still2.jpg',
+      'credits': {'cast': [], 'crew': []},
+      'external_ids': {'id': 9202},
+    };
+    // The normal path: bind_batch with workRef + releaseRef + episodeRefs.
+    normalFileId = await f.file('ep1.mkv');
+    final bound = await f.call('media.identity.bind_batch', {
+      'requestId': 'normal-ep1',
+      'entries': [tmdbBinding(normalFileId)]
+    });
+    final entry = (bound['entries'] as List).single as Map;
+    workId = entry['workId'] as String;
+    releaseId = entry['releaseId'] as String;
+    normalEpisodeId = (entry['episodeIds'] as List).single as String;
+  });
+  tearDown(() => f.close());
+
+  test('preview lists the release, same-number episodes and the file; writes nothing',
+      () async {
+    final old = await f.file('ep2-old.mkv');
+    await placeholder(old);
+    final path = await downloaded('ep2.mkv');
+    Future<Map> counts() async => (await f.identities.database.rawQuery(
+            'SELECT (SELECT COUNT(*) FROM media_entities) AS e,'
+            '(SELECT COUNT(*) FROM media_bindings) AS b,'
+            '(SELECT COUNT(*) FROM media_file_episodes) AS l,'
+            '(SELECT COUNT(*) FROM media_snapshots) AS s'))
+        .single;
+    final before = await counts();
+    final requests = f.tmdb.requests.length;
+    final preview = await f.call(
+        'media.library.ingest_episodes',
+        request('look', [
+          {
+            'path': path,
+            'workId': workId,
+            'create': {'number': '2'},
+            'sources': [mediaEpisodeRef(2)]
+          }
+        ]));
+    expect(await counts(), before);
+    expect(f.tmdb.requests.length, requests, reason: 'preview fetches nothing');
+    final entry = (preview['entries'] as List).single as Map;
+    expect(entry['problems'], isEmpty);
+    expect(entry['file'],
+        allOf(containsPair('exists', true), containsPair('indexed', false)));
+    final same = (entry['sameNumber'] as List).single as Map;
+    expect(same['episodeId'], 'episode-local-2');
+    expect(same['localOnly'], true);
+    expect(same['files'], [
+      {'fileId': old, 'relation': 'local_catalog'}
+    ]);
+    expect((entry['writes'] as Map)['episode'], 'create');
+    expect((entry['writes'] as Map)['fileRelation'], 'exact');
+    final release = (preview['releases'] as List).single as Map;
+    final episodes = (release['episodes'] as List).cast<Map>();
+    final normal = episodes.singleWhere((e) => e['episodeId'] == normalEpisodeId);
+    expect(normal['localOnly'], false);
+    expect(((normal['sources'] as List).single as Map)['ref'], mediaEpisodeRef(1));
+    final normalFile = (normal['files'] as List).single as Map;
+    expect(normalFile['relation'], 'exact');
+    expect(((normalFile['locations'] as List).single as Map)['exists'], true);
+    final local = episodes.singleWhere((e) => e['episodeId'] == 'episode-local-2');
+    expect(local['localOnly'], true);
+    expect(((local['files'] as List).single as Map)['relation'], 'local_catalog');
+    final work = (preview['works'] as List).single as Map;
+    expect([for (final s in (work['sources'] as List).cast<Map>()) s['ref']],
+        contains(equals(mediaWorkRef)));
+  });
+
+  test('create: a new episode has the same shape as a normal source episode',
+      () async {
+    final path = await downloaded('ep2.mkv');
+    final entry = single(await ingest('ingest-ep2', [
+      {
+        'path': path,
+        'workId': workId,
+        'create': {'number': '2'},
+        'sources': [mediaEpisodeRef(2)]
+      }
+    ]));
+    expect(entry['status'], 'written', reason: jsonEncode(entry));
+    expect(entry['fileIndexing'], 'indexed');
+    final episodeId = entry['episodeId'] as String;
+    final fileId = entry['fileId'] as String;
+    expect(episodeId, stableMediaId('episode', mediaEpisodeRef(2)));
+    final normal = await attributes(normalEpisodeId);
+    final ingested = await attributes(episodeId);
+    expect(ingested.keys.toSet(), normal.keys.toSet());
+    expect(ingested, {
+      'title': '第二集',
+      'type': 'regular',
+      'number': '2',
+      'season': 1,
+      'order': 'aired'
+    });
+    expect(await relation(fileId, episodeId), 'exact');
+    expect(await relation(normalFileId, normalEpisodeId), 'exact');
+    expect((await bindings(episodeId)).map(shape).toList(),
+        (await bindings(normalEpisodeId)).map(shape).toList());
+    expect((await bindings(fileId)).map(shape).toList(),
+        (await bindings(normalFileId)).map(shape).toList());
+    final source = (entry['sources'] as List).single as Map;
+    expect((source['fetch'] as Map)['status'], 'fetched_saved');
+    expect((source['episodeBinding'] as Map)['created'], true);
+    final readback = entry['readback'] as Map;
+    expect((readback['file'] as Map)['pathExists'], true);
+    final episode = readback['episode'] as Map;
+    expect((episode['title'] as Map)['value'], '第二集');
+    expect(((episode['title'] as Map)['source'] as Map)['provider'], 'tmdb');
+    expect(((episode['sourceCoverage'] as List).single as Map)['state'],
+        'detail_fetched');
+    expect((readback['missing'] as Map)['fields'], isEmpty);
+    expect((readback['missing'] as Map)['identities'], isEmpty);
+    // The same requestId replays the receipt with a fresh readback.
+    final replay = await f.call('media.library.ingest_episodes',
+        request('ingest-ep2', [
+          {
+            'path': path,
+            'workId': workId,
+            'create': {'number': '2'},
+            'sources': [mediaEpisodeRef(2)]
+          }
+        ]));
+    expect(replay['replayed'], true);
+    expect(single(replay)['episodeId'], episodeId);
+  });
+
+  test('episodeId: another file of an existing source episode is linked exact',
+      () async {
+    final path = await downloaded('ep1-v2.mkv');
+    final entry = single(await ingest('attach', [
+      {
+        'path': path,
+        'workId': workId,
+        'episodeId': normalEpisodeId,
+        'sources': []
+      }
+    ]));
+    expect(entry['status'], 'written', reason: jsonEncode(entry));
+    expect(entry['episodeId'], normalEpisodeId);
+    expect(entry['episodeCreated'], false);
+    final fileId = entry['fileId'] as String;
+    expect(await relation(fileId, normalEpisodeId), 'exact');
+    expect(await relation(normalFileId, normalEpisodeId), 'exact');
+    expect((await bindings(fileId)).map(shape).toList(),
+        (await bindings(normalFileId)).map(shape).toList());
+    final files = (((entry['readback'] as Map)['episode'] as Map)['files'] as List)
+        .cast<Map>();
+    expect(files.map((e) => e['fileId']).toSet(), {normalFileId, fileId});
+  });
+
+  test(
+      'a local placeholder given sources becomes the normal shape in place; danmaku follows; undo restores it',
+      () async {
+    final fileId = await f.file('ep2.mkv');
+    await placeholder(fileId);
+    final db = f.identities.database;
+    final revision =
+        (await f.identities.entity('episode-local-2'))['revision'] as int;
+    await db.insert('media_external_objects', {
+      'id': 'object-danmaku-fixture',
+      'provider': 'dandanplay',
+      'object_type': 'episode',
+      'external_id': '7999',
+      'scope': 'anime/7999'
+    });
+    await db.insert('danmaku_bindings', {
+      'id': 'danmaku-fixture',
+      'entity_id': 'episode-local-2',
+      'entity_revision': revision,
+      'object_id': 'object-danmaku-fixture',
+      'video': '{}',
+      'status': 'accepted',
+      'enabled': 1,
+      'offset_ms': 0,
+      'alignment': '{}',
+      'evidence': '{}',
+      'bound_by': 'agent',
+      'invocation_id': 'fixture',
+      'revision': 0,
+      'created_at': '2026-12-06T00:00:00Z',
+    });
+    final preview = await f.call(
+        'media.library.ingest_episodes',
+        request('convert', [
+          {
+            'fileId': fileId,
+            'workId': workId,
+            'episodeId': 'episode-local-2',
+            'sources': [mediaEpisodeRef(2)]
+          }
+        ]));
+    expect(((preview['entries'] as List).single as Map)['writes'],
+        containsPair('episode', 'convert_local_catalog'));
+    final entry = single(await ingest('convert', [
+      {
+        'fileId': fileId,
+        'workId': workId,
+        'episodeId': 'episode-local-2',
+        'sources': [mediaEpisodeRef(2)]
+      }
+    ]));
+    expect(entry['status'], 'written', reason: jsonEncode(entry));
+    expect(entry['episodeId'], 'episode-local-2');
+    final converted = await attributes('episode-local-2');
+    expect(converted.keys.toSet(), (await attributes(normalEpisodeId)).keys.toSet());
+    expect(converted['title'], '第二集');
+    expect(converted.containsKey('localOnly'), false);
+    expect(await relation(fileId, 'episode-local-2'), 'exact');
+    expect((await bindings('episode-local-2')).map(shape).toList(),
+        (await bindings(normalEpisodeId)).map(shape).toList());
+    expect((await bindings(fileId)).map(shape).toList(),
+        (await bindings(normalFileId)).map(shape).toList());
+    final after = await f.identities.entity('episode-local-2');
+    expect(after['revision'], revision + 1);
+    Future<Object?> pool() async => (await db.query('danmaku_bindings',
+            where: 'id=?', whereArgs: ['danmaku-fixture']))
+        .single['entity_revision'];
+    expect(await pool(), after['revision']);
+
+    final undone = await f.call('media.library.undo_ingest', {
+      'ingestRequestId': 'convert',
+      'requestId': 'undo-convert',
+      'reason': '撤回测试'
+    });
+    expect(undone['undone'], true, reason: jsonEncode(undone));
+    final restored = await attributes('episode-local-2');
+    expect(restored['localOnly'], true);
+    expect(restored['title'], '第2集');
+    expect(await relation(fileId, 'episode-local-2'), 'local_catalog');
+    expect(await bindings('episode-local-2'), isEmpty);
+    expect(await bindings(fileId), isEmpty);
+    expect(await pool(), (await f.identities.entity('episode-local-2'))['revision']);
+  });
+
+  test(
+      'a ref that cannot be fetched is reported and not bound; other refs proceed; nothing local is made up',
+      () async {
+    f.tmdb.handlers['/3/tv/9001/season/1/episode/2'] = (_) => throw ProviderRetry(
+        'tmdb',
+        DateTime.now().toUtc().add(const Duration(seconds: 30)),
+        'Network unavailable.');
+    final second = await downloaded('ep2.mkv');
+    final third = await downloaded('ep3.mkv');
+    final receipt = await ingest('partial', [
+      {
+        'path': second,
+        'workId': workId,
+        'create': {'number': '2'},
+        'sources': [mediaEpisodeRef(2), dandanplay2]
+      },
+      {
+        'path': third,
+        'workId': workId,
+        'create': {'number': '3'},
+        'sources': [dandanplayAbsent]
+      },
+    ]);
+    final entries = (receipt['entries'] as List).cast<Map>();
+    final written = entries[0];
+    expect(written['status'], 'written', reason: jsonEncode(written));
+    final episodeId = written['episodeId'] as String;
+    expect(episodeId, stableMediaId('episode', dandanplay2));
+    final sources = (written['sources'] as List).cast<Map>();
+    expect((sources[0]['fetch'] as Map)['status'], 'failed');
+    expect(((sources[0]['fetch'] as Map)['error'] as Map)['retryable'], true);
+    expect(sources[0]['episodeBinding'], isNull);
+    expect((sources[1]['fetch'] as Map)['status'], 'fetched_saved');
+    expect((sources[1]['episodeBinding'] as Map)['created'], true);
+    final attrs = await attributes(episodeId);
+    expect(attrs.keys.toSet(), (await attributes(normalEpisodeId)).keys.toSet());
+    expect(attrs.containsKey('localOnly'), false);
+    expect([for (final b in await bindings(episodeId)) b['provider']],
+        ['dandanplay']);
+    expect(await relation(written['fileId'] as String, episodeId), 'exact');
+    expect(
+        ((written['readback'] as Map)['missing'] as Map)['identities'], ['tmdb']);
+
+    final absent = entries[1];
+    expect(absent['status'], 'not_written', reason: jsonEncode(absent));
+    expect(
+        (((absent['sources'] as List).single as Map)['fetch'] as Map)['status'],
+        'not_found');
+    expect(absent['fileIndexing'], 'indexed');
+    final threes = [
+      for (final row in await f.identities.database.query('media_entities',
+          where: "kind='episode' AND parent_id=?", whereArgs: [releaseId]))
+        if ((jsonDecode(row['attributes'] as String) as Map)['number'] == '3') row
+    ];
+    expect(threes, isEmpty);
+  });
+
+  test('a merged mesh-work ID resolves to the local work', () async {
+    f.service.mergedWorkId = (id) async => id == 'mesh-work:merged-1'
+        ? workId
+        : throw const Failure(FailureCode.notFound, 'Unknown merged work.');
+    final path = await downloaded('ep2.mkv');
+    final entries = <JsonMap>[
+      {
+        'path': path,
+        'workId': 'mesh-work:merged-1',
+        'create': {'number': '2'},
+        'sources': [mediaEpisodeRef(2)]
+      }
+    ];
+    final preview =
+        await f.call('media.library.ingest_episodes', request('merged', entries));
+    final planned = (preview['entries'] as List).single as Map;
+    expect(planned['workId'], workId);
+    expect(planned['requestedWorkId'], 'mesh-work:merged-1');
+    expect(planned['releaseId'], releaseId);
+    final entry = single(await ingest('merged', entries));
+    expect(entry['status'], 'written', reason: jsonEncode(entry));
+    expect((await f.identities.entity(entry['episodeId'] as String))['parent_id'],
+        releaseId);
+  });
+
+  test('existing file bindings are facts; replacing them is the caller\'s choice',
+      () async {
+    final fileId = await f.file('ep2.mkv');
+    await f.call('media.identity.bind_batch', {
+      'requestId': 'wrong-episode',
+      'entries': [tmdbBinding(fileId)]
+    });
+    JsonMap entry([JsonMap extra = const {}]) => {
+          'fileId': fileId,
+          'workId': workId,
+          'create': {'number': '2'},
+          'sources': [mediaEpisodeRef(2)],
+          ...extra,
+        };
+    final preview =
+        await f.call('media.library.ingest_episodes', request('keep', [entry()]));
+    final planned = (preview['entries'] as List).single as Map;
+    final codes = [
+      for (final p in (planned['problems'] as List).cast<Map>()) p['code']
+    ];
+    expect(codes,
+        containsAll(['file_has_other_ref_from_provider', 'file_linked_to_other_episode']));
+    final existing =
+        ((planned['file'] as Map)['bindings'] as List).single as Map;
+    expect(existing['ref'], mediaEpisodeRef(1));
+    expect(existing['boundBy'], 'agent');
+    expect(existing['relation'], 'exact');
+    final refused = await f.call('media.library.ingest_episodes',
+        {...request('keep', [entry()]), 'expectedPlan': preview['expectedPlan']});
+    expect(single(refused)['status'], 'not_written');
+    expect(await relation(fileId, normalEpisodeId), 'exact');
+
+    final written = single(await ingest('replace', [
+      entry({
+        'replaceFileBindingIds': [existing['bindingId']]
+      })
+    ]));
+    expect(written['status'], 'written', reason: jsonEncode(written));
+    expect(written['revokedFileBindings'], [existing['bindingId']]);
+    expect(await relation(fileId, written['episodeId'] as String), 'exact');
+    expect(await relation(fileId, normalEpisodeId), isNull);
+    expect([for (final b in await bindings(fileId)) jsonDecode(b['scope'] as String)['numbers']],
+        [
+          ['2']
+        ]);
+  });
+}
