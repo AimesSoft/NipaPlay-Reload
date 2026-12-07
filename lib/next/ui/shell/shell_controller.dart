@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 import 'package:nipaplay/utils/globals.dart' as globals;
 
 import '../../ui_data/ui_data.dart';
+import '../chat/chat_controls.dart';
 import '../conversation/mesh_chat_port.dart';
 import '../conversation/nipa_chat.dart';
 import '../data/search.dart';
@@ -29,7 +30,13 @@ class NextShellController extends ChangeNotifier {
     chat = NipaChat(
         port: services.chat,
         data: services.data,
-        namesGuests: services.chat is! MeshChatPort);
+        namesGuests: services.chat is! MeshChatPort,
+        // `/model`, `/effort`, `/restart`: the model menu's and the store's
+        // own ways. Commands run only where Nipa runs on this device.
+        controls: chatControls(
+            settings: services.settings.host,
+            restart: () =>
+                services.calls.call('store.apply', {}, reportFailure: false)));
     if (services.chat case final MeshChatPort port) {
       port.page = _pageName;
     }

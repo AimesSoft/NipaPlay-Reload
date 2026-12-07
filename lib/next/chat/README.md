@@ -26,6 +26,15 @@ DSH 需要模型路由和可用运行环境；宿主可以下载固定清单的 
 
 运行器的原生子代理和宿主派发的独立任务都可显示为后台工作；它们共享 harness、文件与宿主事实，不是独立工作副本。任务状态、取消、结果回传及恢复由宿主和运行器按各自契约协调。子代理运行、结果到达和后续重试受运行器及宿主状态约束；不要把已派发当成已完成。相关实现见 [followups](../followups/) 和 [chat_host.dart](chat_host.dart)。
 
+## 斜杠命令
+
+斜杠命令是用户直接操作运行器和界面的控制面：命令行和结果只显示在本机对话里，不作为用户消息交给模型，也不替梨花做判断。界面在输入框以 `/` 开头时弹出菜单（[composer.dart](../ui/chat/composer.dart)、[command_menu.dart](../ui/chat/command_menu.dart)），筛选与选择逻辑在 [chat_commands.dart](../ui/conversation/chat_commands.dart)。菜单合并两类命令，同名时宿主命令优先：
+
+- **DSH 命令**：DSH `ctx.commands` 注册的命令（`/compact`、商店插件的命令等），以及 [nipa-app-server.mjs](../../../assets/next/agent/dsh/nipa-app-server.mjs) 注册的 `/context`、`/jobs`。`/context` 读会话日志里最近一次用量样本、`compaction/end` 记录，以及与 compaction-basic 相同的目标路由、`resolveModelInfo` 容量和输出上限，按 `floor(min(容量 × thresholdRatio, 容量 − 输出上限 − headroomTokens))` 算出触发点，读不到的项写「未知」；`/jobs` 只列出、结束属于本会话的 `ctx.jobs` 任务。列表经 `nipa/commands/list`，执行经 `nipa/commands/execute`（60 秒超时）；DSH 的 `commands/change` 转为 `nipa/commandsChanged` → `host/commandsChanged`，界面据此清掉按会话缓存的列表，宿主重启（`host/available`、`host/error`）同样清缓存。
+- **宿主命令**：`/help`、`/new`、`/stop` 由 [nipa_chat.dart](../ui/conversation/nipa_chat.dart) 直接执行，复用界面的新对话和停止；`/model`、`/effort`、`/restart` 经 [chat_controls.dart](../ui/chat/chat_controls.dart) 复用模型菜单的 `applyModelChoice`/`setModel` 和商店的 `store.apply`。
+
+命令只在本机 DSH 宿主（`ChatHostPort`，实现 `SlashCommandPort`）上可用，梨花提问时不可用；Codex 运行器和跨设备对话（`MeshChatPort`，`mesh/chat/*` 没有命令方法）不拦截 `/` 行，原样发给梨花。命令轮次不在运行器历史中：会话被重新读取时只保留末尾的命令记录（例如 `/restart` 的结果），切换会话后不再显示。
+
 ## 权限与诊断
 
 桌面运行器在用户权限下工作，不是隔离沙箱；DSH 使用 `danger-full-access`，Codex 的宿主启动参数也指定该权限和关闭自动审批。它可以操作进程可访问的文件、程序和网络；用户明确授权与宿主强制确认是两层不同的事，不能绕过宿主拒绝。Mesh 加入同账号设备意味着信任设备访问开放能力和可访问文件；远端运行程序另需目标设备授权。具体行为以目标设备的能力与回执为准。

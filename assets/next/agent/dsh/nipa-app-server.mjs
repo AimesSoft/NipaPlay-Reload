@@ -55,6 +55,34 @@ function textOf(content) {
   return (content ?? []).filter((block) => block?.type === 'text').map((block) => block.text).join('\n');
 }
 
+/** The usage the provider reported for one model attempt, as DSH's token meter reads it. */
+function usageOf(event) {
+  if (event?.type !== 'assistant/message' && event?.type !== 'assistant/attempt') return undefined;
+  if (event.type === 'assistant/message' && event.data?.usage) return event.data.usage;
+  const stream = Array.isArray(event.data?.stream) ? event.data.stream : [];
+  for (let index = stream.length - 1; index >= 0; index -= 1) {
+    const record = stream[index];
+    if (record?.type === 'chunk' && record.chunk?.type === 'usage') return record.chunk.usage;
+  }
+  return undefined;
+}
+
+/** Prompt-side size of one request: input plus cache traffic, no output (DSH's `pressureTokens`). */
+const promptTokens = (usage) => usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+const tokens = (n) => Number(n).toLocaleString('en-US');
+function clock(ms) {
+  const at = new Date(ms);
+  const two = (n) => String(n).padStart(2, '0');
+  return `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())} ${two(at.getHours())}:${two(at.getMinutes())}`;
+}
+function lasted(ms) {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (seconds < 60) return `${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} 分 ${seconds % 60} 秒`;
+  return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+}
+
 /** The `[exit code: N]` / `[killed by signal: X]` markers DSH's shell tools append. */
 function exitStatus(text) {
   const signal = /\n?\[killed by signal: ([^\]\n]+)\]$/.exec(text);
@@ -942,6 +970,158 @@ export function apply(ctx, config = {}) {
     } finally {
       runningCommands.delete(threadId);
     }
+  }
+
+  // ---- Commands the person runs in the conversation ----
+  // DSH's command plane: neither the line nor what it shows reaches the
+  // model. Each reads facts from the conversation's own log and DSH's
+  // services; what they do not say is shown as unknown, never estimated.
+
+  /** `/context`: the latest request's size, the window, where automatic compaction starts, compactions so far. */
+  async function contextText(agent) {
+    const id = String(agent.session.id);
+    const { events } = await readEvents(id);
+    let sample, sampleAt = -1, sampleTime, route, window, header, compactedAt = -1, compactedTime;
+    let compactions = 0;
+    events.forEach((event, at) => {
+      const data = event?.data ?? {};
+      switch (event?.type) {
+        case 'assistant/message':
+        case 'assistant/attempt': {
+          const usage = usageOf(event);
+          if (usage && Number.isFinite(usage.inputTokens)) {
+            sample = usage;
+            sampleAt = at;
+            sampleTime = event.time;
+          }
+          break;
+        }
+        case 'request/context':
+          route = { provider: String(data.provider), model: String(data.model) };
+          window = Number.isInteger(data.contextWindow) ? data.contextWindow : undefined;
+          break;
+        case 'request/header':
+          header = data.header;
+          break;
+        case 'compaction/end':
+          if (!data.error) {
+            compactions += 1;
+            compactedAt = at;
+            compactedTime = event.time;
+          }
+          break;
+        default:
+          break;
+      }
+    });
+    // As DSH's compaction reads them: the latest request's route and output
+    // cap, the window its adapter declares now. Before any request, the
+    // route and cap the next one takes.
+    header = agent.session.requestHeader?.() ?? header;
+    const target = header?.config?.provider && header?.config?.model
+      ? { provider: String(header.config.provider), model: String(header.config.model) }
+      : route ?? selections.get(agent)?.current ?? { provider, model };
+    let info;
+    try {
+      info = await ctx.llm.resolveModelInfo(target.provider, target.model);
+    } catch {
+      info = undefined;
+    }
+    window = info?.context?.contextWindow ?? window;
+    const reserve = (header ? header.config?.maxTokens : agentOptions.maxTokens) ?? info?.defaultMaxTokens ?? 0;
+    const lines = ['**上下文**（本对话）'];
+    if (sample) {
+      const used = promptTokens(sample);
+      const share = window ? `，容量的 ${Math.round((used / window) * 100)}%` : '';
+      lines.push(`- 最近一次请求：${tokens(used)} token${share}（${clock(sampleTime)}，服务商报告）`);
+    } else {
+      lines.push('- 最近一次请求：未知（还没有服务商报告用量的请求）');
+    }
+    lines.push(`- 上下文容量：${window ? `${tokens(window)} token` : '未知'}`);
+    const policy = ctx.get('compaction')?.config;
+    const exact = (policy?.modelPolicies ?? []).find((entry) => entry.provider === target.provider && entry.model === target.model);
+    const ratio = exact?.thresholdRatio ?? policy?.thresholdRatio;
+    const headroom = exact?.headroomTokens ?? policy?.headroomTokens;
+    if (policy?.auto === false) {
+      lines.push('- 自动压缩：已关闭，只在 /compact 时压缩');
+    } else if (typeof ratio !== 'number' || typeof headroom !== 'number') {
+      lines.push('- 自动压缩触发点：未知（压缩配置读不到）');
+    } else if (!window) {
+      lines.push('- 自动压缩触发点：未知（上下文容量未知）');
+    } else if (window - reserve - headroom <= 0) {
+      lines.push(`- 自动压缩触发点：无。容量 ${tokens(window)} 扣除输出上限 ${tokens(reserve)} 和压缩预留 ${tokens(headroom)} 后没有余量，自动压缩不会主动运行`);
+    } else {
+      const trigger = Math.floor(Math.min(window * ratio, window - reserve - headroom));
+      lines.push(`- 自动压缩触发点：${tokens(trigger)} token = min(${tokens(window)} × ${ratio}, ${tokens(window)} − ${tokens(reserve)} − ${tokens(headroom)})`);
+    }
+    lines.push(compactions
+      ? `- 已压缩：${compactions} 次，最近一次 ${clock(compactedTime)}`
+      : '- 已压缩：0 次');
+    if (compactedAt > sampleAt && sampleAt >= 0) lines.push('- 最近一次压缩在最近一次请求之后，下一次请求的上下文会比上面的数字小');
+    return lines.join('\n');
+  }
+
+  /** `/jobs`: this conversation's running background jobs; `/jobs kill <id>` ends one. */
+  function jobsResult(agent, rawInput) {
+    const registry = ctx.get('jobs');
+    if (!registry) return { kind: 'error', text: '后台任务服务没有加载。' };
+    const owner = agent.session.id;
+    const mine = () => registry.list(owner).filter((job) => job.owner !== undefined && String(job.owner) === String(owner));
+    const words = rawInput.trim().split(/\s+/).filter(Boolean);
+    if (words.length === 0) {
+      const running = mine().filter((job) => job.status === 'running' || job.status === 'stopping');
+      if (!running.length) return { kind: 'success', text: '本对话没有正在运行的后台任务。' };
+      const now = Date.now();
+      const shown = (text) => redactions.text(String(text)).replace(/\s+/g, ' ').trim().slice(0, 160);
+      return {
+        kind: 'success',
+        text: [
+          `本对话正在运行的后台任务（${running.length}）：`,
+          ...running.map((job) => [
+            `- \`${job.id}\` ${job.status === 'stopping' ? '正在停止' : '运行中'}`,
+            shown(job.label),
+            `已运行 ${lasted(now - job.startedAt)}`,
+            ...(job.progress ? [shown(job.progress)] : []),
+          ].filter(Boolean).join(' · ')),
+          '',
+          '用 `/jobs kill <id>` 结束其中一个。',
+        ].join('\n'),
+      };
+    }
+    if (words[0] === 'kill' && words.length === 2) {
+      const job = mine().find((entry) => String(entry.id) === words[1]);
+      if (!job) return { kind: 'error', text: `本对话没有这个后台任务：${words[1]}` };
+      return {
+        kind: 'success',
+        text: registry.kill(job.id, owner) === 'already-finished' ? `\`${job.id}\` 已经结束。` : `已请求结束 \`${job.id}\`。`,
+      };
+    }
+    return { kind: 'error', text: '用法：/jobs，或 /jobs kill <id>' };
+  }
+
+  if (ctx.commands) {
+    ctx.effect(() => {
+      const registered = [
+        ctx.commands.register({
+          name: 'context',
+          description: '本对话的上下文用量、容量、自动压缩触发点和压缩次数',
+          handler: async ({ agent, rawInput }) => rawInput.trim()
+            ? { kind: 'error', text: '用法：/context' }
+            : { kind: 'success', text: await contextText(agent) },
+        }),
+        ctx.commands.register({
+          name: 'jobs',
+          description: '本对话正在运行的后台任务；kill <id> 结束其中一个',
+          input: { hint: '[kill <id>]' },
+          handler: ({ agent, rawInput }) => jobsResult(agent, rawInput),
+        }),
+      ];
+      return () => {
+        for (const dispose of registered) dispose();
+      };
+    }, 'nipa-app-server.commands');
+    // A plugin added or took away a command: the conversation's menu reads them again.
+    ctx.on('commands/change', () => notify('nipa/commandsChanged', {}));
   }
 
   const handlers = {

@@ -504,6 +504,46 @@ trust_level = "trusted"
       expect(command['aggregatedOutput'], contains('waited'));
     });
 
+    test('/context and /jobs answer on DSH\'s command plane, never as a turn', () async {
+      await open([
+        _Rule(when: ['JOBS_QX'], unless: ['call_'], calls: [_bash('sleep 30; echo never')]),
+        _Rule(when: ['JOBS_QX'], text: 'JOB_ENDED'),
+      ]);
+      final host = await lab.start();
+      await host.getMainSession();
+      final thread = host.mainThreadId!;
+      final listed = (await host.dshCommands(thread))['commands'] as List;
+      expect([for (final c in listed) c['name']], containsAll(['compact', 'context', 'jobs']));
+      final fresh = await host.runDshCommand(thread, '/context');
+      expect(fresh['kind'], 'success', reason: '${fresh['text']}');
+      expect(fresh['text'], contains('- 最近一次请求：未知'));
+      expect(fresh['text'], contains('- 已压缩：0 次'));
+
+      await host.startTurn('JOBS_QX');
+      await lab.next((e) => e['method'] == 'item/started' && e['params']['item']['type'] == 'commandExecution');
+      var jobs = '';
+      for (var i = 0; i < 50 && !jobs.contains('`bash-'); i++) {
+        jobs = (await host.runDshCommand(thread, '/jobs'))['text'] as String;
+        if (!jobs.contains('`bash-')) await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      expect(jobs, contains('本对话正在运行的后台任务（1）'));
+      final id = RegExp(r'`(bash-[0-9a-f]+)`').firstMatch(jobs)![1]!;
+      expect((await host.runDshCommand(thread, '/jobs kill $id'))['text'], '已请求结束 `$id`。');
+      final ended = await lab.next((e) => e['method'] == 'turn/completed');
+      expect(ended['params']['turn']['status'], 'completed');
+      expect((await host.runDshCommand(thread, '/jobs'))['text'], '本对话没有正在运行的后台任务。');
+      final after = await host.runDshCommand(thread, '/context');
+      expect(after['text'], matches(RegExp(r'- 最近一次请求：\d[\d,]* token')));
+      expect(after['text'], contains('- 自动压缩触发点：'));
+      // The lines and what they showed never reached the model.
+      expect(fake.requests, hasLength(2));
+      for (final request in fake.requests) {
+        expect(jsonEncode(request['input']), isNot(contains('/context')));
+        expect(jsonEncode(request['input']), isNot(contains('/jobs')));
+      }
+      expect([for (final t in (await host.readThread(thread))['turns'] as List) t['status']], ['completed']);
+    });
+
     test('a restarted host resumes the thread with its history, memory and AGENTS.md', () async {
       await open([
         _Rule(when: ['TURN_ONE_QX'], unless: ['TURN_TWO_QX'], text: 'ANSWER_ONE'),
