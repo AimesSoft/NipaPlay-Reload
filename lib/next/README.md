@@ -7,7 +7,7 @@ Classic 下载页使用 `core.downloads`，`NextRuntime` 把
 `core.capabilities` 注册到 Harness。Labs 只启停 Agent 端点，销毁
 `NextRuntime` 也不关闭 Core。应用宿主结束 Core 生命周期时调用 `core.close()`。
 
-只读公开状态通过 `state.describe` / `state.query` 提供，契约与边界见 [state/README.md](state/README.md)。Agent 用 `nipa list` 读取当前全部能力。
+只读公开状态通过 `state.describe` / `state.query` 提供，契约与边界见 [state/README.md](state/README.md)。Agent 用 `nipa list` 浏览当前全部能力族，`nipa describe FAMILY` 列出族内动作。
 
 `app.capabilities` 返回当前宿主功能、provider/source 前置、设置键和逐 Action 的
 远程范围；`nipa describe app` 是此族说明。GUI 和纯 Dart 宿主共用在线 provider
