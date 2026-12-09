@@ -4,12 +4,15 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nipaplay/player_abstraction/media_kit_player_adapter.dart';
 import 'package:nipaplay/player_abstraction/player_abstraction.dart';
+import 'package:nipaplay/security/credential_store.dart';
 import 'package:nipaplay/services/webdav_service.dart';
 import 'package:nipaplay/services/dandanplay_remote_service.dart';
 import 'package:nipaplay/utils/subtitle_manager.dart';
 import 'package:nipaplay/utils/storage_service.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'security/memory_vault.dart';
 
 class _Player extends Fake implements MediaKitPlayerAdapter {
   final selected = <String>[];
@@ -52,6 +55,8 @@ void main() {
       PathProviderPlatform.instance = _Paths(directory.path);
       final oldStorage = StorageService.debugAppStorageDirectoryOverride;
       StorageService.debugAppStorageDirectoryOverride = directory;
+      final oldCredentials = CredentialStore.instance;
+      CredentialStore.instance = CredentialStore(MemoryVault(), desktop: true);
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final downloaded = <String>[];
       server.listen((request) async {
@@ -80,6 +85,7 @@ void main() {
       });
       addTearDown(() async {
         await DandanplayRemoteService.instance.disconnect();
+        CredentialStore.instance = oldCredentials;
         await server.close(force: true);
         PathProviderPlatform.instance = oldPaths;
         StorageService.debugAppStorageDirectoryOverride = oldStorage;
