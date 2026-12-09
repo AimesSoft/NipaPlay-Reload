@@ -973,6 +973,24 @@ class NipaSectionState extends State<NipaSection> {
         ]),
       );
 
+  /// Whether the vault holds a key for the provider and address now in the
+  /// form. Keys are kept per provider and address, as the host saves them:
+  /// an edit of either needs the key entered again, or a saved service's.
+  bool _keySavedFor(UiModelSetup s) {
+    final provider = _savedProvider(_provider);
+    final url = _savedUrl(_url);
+    bool same(String? otherProvider, String? otherUrl) =>
+        otherProvider != null &&
+        _savedProvider(otherProvider) == provider &&
+        otherUrl != null &&
+        _savedUrl(otherUrl) == url;
+    if (same(s.provider, s.baseUrl)) return s.hasKey;
+    return _services?.any((service) =>
+            service.hasKey &&
+            same(service.choice.provider, service.choice.baseUrl)) ??
+        false;
+  }
+
   Widget _modelCard(UiModelSetup s) {
     final dsh = s.runtime == UiAgentRuntimeKind.dsh;
     final here = dsh || s.source == UiModelSource.nipaplay;
@@ -1065,7 +1083,14 @@ class NipaSectionState extends State<NipaSection> {
                         LiveTextField(
                             value: _key,
                             obscure: true,
-                            hint: s.hasKey ? '已保存' : null,
+                            hint: _keySavedFor(s)
+                                ? '已保存'
+                                : s.hasKey
+                                    // Keys are kept per provider and
+                                    // address; the one saved does not follow
+                                    // an edit of either (#1178).
+                                    ? '这个提供方和地址还没有密钥'
+                                    : null,
                             width: 300,
                             onChanged: (v) => _edit(() => _key = v))),
                     if (dsh) ...[
@@ -1129,6 +1154,12 @@ class NipaSectionState extends State<NipaSection> {
               ],
               if (here) PillButton(
                   label: '测试连接', busy: _checking, onTap: _dirty ? null : _test),
+              // The check reads the saved setup, not the form (#1178).
+              if (here && _dirty && _check == null) ...[
+                const SizedBox(width: 12),
+                Text('保存后再测试连接',
+                    style: NextText.sans(12.5, color: NextColors.p4)),
+              ],
               if (_check case final check?) ...[
                 const SizedBox(width: 12),
                 StateDot(check.ok ? NextColors.mint : NextColors.accent),
@@ -1701,6 +1732,14 @@ class _ServiceRow extends StatelessWidget {
 }
 
 /// Adding a service, or changing one not in use.
+/// The provider name and address as the host saves them, which is what
+/// its keys are kept under.
+String _savedProvider(String provider) =>
+    provider.trim().isEmpty ? '自定义' : provider.trim();
+
+String? _savedUrl(String url) =>
+    Uri.tryParse(url.trim())?.toString().replaceFirst(RegExp(r'/$'), '');
+
 class _ServiceSheet extends StatefulWidget {
   const _ServiceSheet(
       {required this.service,
@@ -1727,6 +1766,25 @@ class _ServiceSheetState extends State<_ServiceSheet> {
   late String _reasoning =
       widget.service?.choice.reasoning ?? defaultReasoningEffort;
   late Map<String, Object?>? _compat = widget.service?.choice.compat;
+
+  /// Whether the service's saved key is still the one for the provider and
+  /// address in the form; it does not follow an edit of either (#1178).
+  /// Only the key's hint listens: typing does not rebuild the sheet.
+  late final _keyApplies = ValueNotifier(_whereKept());
+
+  bool _whereKept() => switch (widget.service) {
+        final service? => service.hasKey &&
+            _savedProvider(service.choice.provider ?? '') ==
+                _savedProvider(_provider) &&
+            _savedUrl(service.choice.baseUrl ?? '') == _savedUrl(_url),
+        null => false,
+      };
+
+  @override
+  void dispose() {
+    _keyApplies.dispose();
+    super.dispose();
+  }
   bool _saving = false;
   String? _error;
 
@@ -1791,6 +1849,7 @@ class _ServiceSheetState extends State<_ServiceSheet> {
                               _api = t.api;
                               _reasoning = t.reasoning;
                               _compat = t.compat;
+                              _keyApplies.value = _whereKept();
                             })),
                 ]),
               ],
@@ -1801,7 +1860,10 @@ class _ServiceSheetState extends State<_ServiceSheet> {
                       value: _provider,
                       hint: 'DeepSeek、智谱、中转…',
                       width: 340,
-                      onChanged: (v) => _provider = v)),
+                      onChanged: (v) {
+                        _provider = v;
+                        _keyApplies.value = _whereKept();
+                      })),
               _field(
                   '地址',
                   LiveTextField(
@@ -1809,7 +1871,10 @@ class _ServiceSheetState extends State<_ServiceSheet> {
                       value: _url,
                       hint: 'https://',
                       width: 340,
-                      onChanged: (v) => _url = v)),
+                      onChanged: (v) {
+                        _url = v;
+                        _keyApplies.value = _whereKept();
+                      })),
               _field(
                   '模型',
                   LiveTextField(
@@ -1819,12 +1884,18 @@ class _ServiceSheetState extends State<_ServiceSheet> {
                       onChanged: (v) => _model = v)),
               _field(
                   'API key',
-                  LiveTextField(
-                      value: _key,
-                      obscure: true,
-                      hint: widget.service?.hasKey == true ? '已保存' : null,
-                      width: 340,
-                      onChanged: (v) => _key = v)),
+                  ValueListenableBuilder<bool>(
+                      valueListenable: _keyApplies,
+                      builder: (context, applies, _) => LiveTextField(
+                          value: _key,
+                          obscure: true,
+                          hint: applies
+                              ? '已保存'
+                              : widget.service?.hasKey == true
+                                  ? '这个提供方和地址还没有密钥'
+                                  : null,
+                          width: 340,
+                          onChanged: (v) => _key = v))),
               if (widget.dsh)
                 _field(
                     '接口',
