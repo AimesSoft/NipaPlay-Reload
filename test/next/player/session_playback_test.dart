@@ -2,7 +2,9 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart' show MaterialApp;
-import 'package:flutter/rendering.dart' show RenderCustomPaint;
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
+import 'package:flutter/rendering.dart' show RenderCustomPaint, RendererBinding;
+import 'package:flutter/services.dart' show SystemMouseCursors;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nipa_harness/nipa_harness.dart';
@@ -10,7 +12,7 @@ import 'package:nipaplay/models/playable_item.dart';
 import 'package:nipaplay/next/capabilities/playback_controls_capability.dart';
 import 'package:nipaplay/next/player/kernel/driver.dart';
 import 'package:nipaplay/next/player/next_playback.dart'
-    show OverlayFrame, VideoStageHost;
+    show OverlayFrame, StageControlsVisibility, VideoStageHost;
 import 'package:nipaplay/next/player/ports/session_playback.dart';
 import 'package:nipaplay/next/player/ports/session_ports.dart';
 import 'package:nipaplay/next/ui/player/timeline.dart';
@@ -203,6 +205,27 @@ void main() {
     expect(rebuilt, 0);
   });
 
+  testWidgets('the pointer over the picture hides with the controls',
+      (tester) async {
+    final host = _ControlledStageHost();
+    await tester.pumpWidget(MaterialApp(home: NextVideoStage(host: host)));
+    final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await gesture.addPointer(
+        location: tester.getCenter(find.byType(NextVideoStage)));
+    addTearDown(gesture.removePointer);
+    await tester.pump();
+    final tracker = RendererBinding.instance.mouseTracker;
+    expect(tracker.debugDeviceActiveCursor(1), isNot(SystemMouseCursors.none));
+
+    host.controlsShown.value = false;
+    await tester.pump();
+    expect(tracker.debugDeviceActiveCursor(1), SystemMouseCursors.none);
+
+    host.controlsShown.value = true;
+    await tester.pump();
+    expect(tracker.debugDeviceActiveCursor(1), isNot(SystemMouseCursors.none));
+  });
+
   testWidgets('the stage draws the surface; a click plays or pauses',
       (tester) async {
     final host = _StageHost();
@@ -282,4 +305,10 @@ final class _StageHost implements VideoStageHost {
   void pointerMoved() {}
   @override
   bool key(KeyEvent event) => false;
+}
+
+final class _ControlledStageHost extends _StageHost
+    implements StageControlsVisibility {
+  @override
+  final ValueNotifier<bool> controlsShown = ValueNotifier(true);
 }

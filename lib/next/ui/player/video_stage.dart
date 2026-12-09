@@ -17,8 +17,10 @@ import '../../player/kernel/driver.dart' show PlatformVideoSurface, WidgetSurfac
 /// and centred on black, with the subtitle file NipaPlay draws over it
 /// ([NextSubtitleLayer]), under the controls. A click plays or pauses, a
 /// double click goes full screen, the pointer moving brings the controls
-/// up, and the player's keys go to [host]. It reads the surface only,
-/// never the kernel (I3), and rebuilds only when the surface changes.
+/// up, and the player's keys go to [host]. The mouse pointer hides while
+/// the controls are hidden. It reads the surface only, never the kernel
+/// (I3), and rebuilds only when the surface changes (the pointer region
+/// alone also when the controls come and go).
 class NextVideoStage extends StatefulWidget {
   const NextVideoStage(
       {super.key, required this.host, this.overlays = const []});
@@ -64,9 +66,8 @@ class _NextVideoStageState extends State<NextVideoStage> {
     }
     final scene = ColoredBox(
       color: const Color(0xFF000000),
-      child: MouseRegion(
-        onHover: (_) => widget.host.pointerMoved(),
-        child: GestureDetector(
+      child: _pointerRegion(
+        GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: widget.host.togglePlay,
           onDoubleTap: () => unawaited(widget.host.toggleFullscreen()),
@@ -140,6 +141,24 @@ class _NextVideoStageState extends State<NextVideoStage> {
   }
 
   /// A picture the layer draws, laid out as the aspect setting says.
+  /// The picture's pointer region: moving brings the controls up, and the
+  /// pointer itself leaves and comes back with them (#1159).
+  Widget _pointerRegion(Widget child) {
+    final host = widget.host;
+    if (host is! StageControlsVisibility) {
+      return MouseRegion(onHover: (_) => host.pointerMoved(), child: child);
+    }
+    return ValueListenableBuilder<bool>(
+      valueListenable: (host as StageControlsVisibility).controlsShown,
+      child: child,
+      builder: (context, shown, child) => MouseRegion(
+        cursor: shown ? MouseCursor.defer : SystemMouseCursors.none,
+        onHover: (_) => host.pointerMoved(),
+        child: child,
+      ),
+    );
+  }
+
   Widget _fitted(SessionPlayback? session, double aspect, int width,
       int height, Widget picture) {
     if (session == null) {

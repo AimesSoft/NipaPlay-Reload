@@ -59,7 +59,8 @@ typedef LocalOperationsFactory = Capability Function(SettingsRegistry settings,
 /// its transport, the volume, the speed or full screen change, and, only
 /// while the controls show, when the clock jumps and once a second as it
 /// runs. With the controls hidden nothing over the video is rebuilt.
-final class SessionPlayback implements NextPlayback, VideoStageHost {
+final class SessionPlayback
+    implements NextPlayback, VideoStageHost, StageControlsVisibility {
   SessionPlayback(this.host,
       {LocalOperationsFactory? localOperations,
       NextSourceResolver? sourceResolver,
@@ -502,6 +503,9 @@ final class SessionPlayback implements NextPlayback, VideoStageHost {
   bool get hasVideo => _transport.value.hasVideo;
   @override
   bool get showControls => _controls.value;
+
+  @override
+  ValueListenable<bool> get controlsShown => _controls;
   @override
   String? get path => _media.value.path;
   @override
