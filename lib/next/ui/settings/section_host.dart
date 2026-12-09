@@ -835,8 +835,9 @@ class NipaSectionState extends State<NipaSection> {
         baseUrl: _url.trim().isEmpty ? null : _url.trim(),
         model: _modelName.trim().isEmpty ? null : _modelName.trim(),
       ));
-    } catch (_) {
-      if (mounted) setState(() => _error = '没能保存');
+    } catch (error) {
+      debugPrint('[NextUi] model source save failed: $error');
+      if (mounted) setState(() => _error = '没能保存：${_saveFailure(error)}');
     }
     await _loadModel();
   }
@@ -861,8 +862,9 @@ class NipaSectionState extends State<NipaSection> {
       ));
       _dirty = false;
       saved = true;
-    } catch (_) {
-      if (mounted) setState(() => _error = '没能保存');
+    } catch (error) {
+      debugPrint('[NextUi] model save failed: $error');
+      if (mounted) setState(() => _error = '没能保存：${_saveFailure(error)}');
     }
     if (mounted) setState(() => _saving = false);
     await _loadModel();
@@ -1865,3 +1867,11 @@ class _ServiceSheetState extends State<_ServiceSheet> {
             ]),
       );
 }
+
+/// Why a save failed, as the person can act on it: the validation message
+/// itself rather than its exception type.
+String _saveFailure(Object error) => switch (error) {
+      FormatException(:final message) => message,
+      StateError(:final message) => message,
+      _ => rawFailureText(error),
+    };
