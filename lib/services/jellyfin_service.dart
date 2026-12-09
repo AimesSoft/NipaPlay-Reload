@@ -456,13 +456,20 @@ class JellyfinService extends MediaServerServiceBase
               includeItemTypes = 'Movie,Episode,Video';
             }
 
-            final countResponse = await _makeAuthenticatedRequest(
-                '/Items?parentId=$libraryId&IncludeItemTypes=$includeItemTypes&Recursive=true&Limit=0&Fields=ParentId');
-
+            // 计数失败只影响这个数字，不能让整份媒体库列表都加载不出来
+            // （#1091）。用 Limit=1 而不是 0：有的服务端把 0 当成不限量。
             int itemCount = 0;
-            if (countResponse.statusCode == 200) {
-              final countData = json.decode(countResponse.body);
-              itemCount = countData['TotalRecordCount'] ?? 0;
+            try {
+              final countResponse = await _makeAuthenticatedRequest(
+                  '/Items?parentId=$libraryId&IncludeItemTypes=$includeItemTypes&Recursive=true&Limit=1&Fields=ParentId');
+              if (countResponse.statusCode == 200) {
+                final countData = json.decode(countResponse.body);
+                itemCount =
+                    (countData['TotalRecordCount'] as num?)?.toInt() ?? 0;
+              }
+            } catch (e) {
+              DebugLogService()
+                  .addLog('JellyfinService: 获取媒体库 $libraryId 的数量失败: $e');
             }
 
             tempLibraries.add(JellyfinLibrary(
