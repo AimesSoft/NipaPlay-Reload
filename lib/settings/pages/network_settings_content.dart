@@ -40,6 +40,8 @@ class _NetworkSettingsContentState extends State<NetworkSettingsContent> {
   final _connectivity = ServerConnectivityService.instance;
 
   String _currentServer = '';
+  // The saved custom address, offered even while an official server is used.
+  String _savedCustomServer = '';
   String _currentBangumiServer = '';
   DandanplayServerMode _currentMode = DandanplayServerMode.auto;
   ServerRoutingSnapshot? _routing;
@@ -227,9 +229,12 @@ class _NetworkSettingsContentState extends State<NetworkSettingsContent> {
     final mode = await NetworkSettings.getDandanplayServerMode();
     final server = await NipaplayServerRouter.instance.effectiveServer();
     if (!mounted) return;
+    final savedCustom = await NetworkSettings.getCustomServer();
+    if (!mounted) return;
     setState(() {
       _currentMode = mode;
       _currentServer = server;
+      _savedCustomServer = savedCustom;
       _routing = NipaplayServerRouter.instance.snapshot;
     });
   }
@@ -240,9 +245,12 @@ class _NetworkSettingsContentState extends State<NetworkSettingsContent> {
     final server = await NipaplayServerRouter.instance.effectiveServer();
     final bangumiServer = await NetworkSettings.getBangumiServer();
     if (!mounted) return;
+    final savedCustom = await NetworkSettings.getCustomServer();
+    if (!mounted) return;
     setState(() {
       _currentMode = mode;
       _currentServer = server;
+      _savedCustomServer = savedCustom;
       _currentBangumiServer = bangumiServer;
       _routing = NipaplayServerRouter.instance.snapshot;
       _isLoading = false;
@@ -261,9 +269,12 @@ class _NetworkSettingsContentState extends State<NetworkSettingsContent> {
     final mode = await NetworkSettings.getDandanplayServerMode();
     final server = await NipaplayServerRouter.instance.effectiveServer();
     if (!mounted) return;
+    final savedCustom = await NetworkSettings.getCustomServer();
+    if (!mounted) return;
     setState(() {
       _currentMode = mode;
       _currentServer = server;
+      _savedCustomServer = savedCustom;
     });
     AdaptiveSnackBar.show(
       context,
@@ -806,13 +817,15 @@ class _NetworkSettingsContentState extends State<NetworkSettingsContent> {
       ),
     ];
 
-    if (_currentMode == DandanplayServerMode.custom &&
-        _currentServer.isNotEmpty) {
+    final inCustom = _currentMode == DandanplayServerMode.custom;
+    final custom =
+        inCustom && _currentServer.isNotEmpty ? _currentServer : _savedCustomServer;
+    if (custom.isNotEmpty) {
       items.add(
         DropdownMenuItemData(
-          title: context.l10n.customServerWithValue(_currentServer),
-          value: _currentServer,
-          isSelected: true,
+          title: context.l10n.customServerWithValue(custom),
+          value: custom,
+          isSelected: inCustom,
         ),
       );
     }

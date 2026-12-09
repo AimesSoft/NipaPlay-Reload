@@ -6,7 +6,13 @@ const int _timelinePreviewDefaultWidth = 320;
 /// Timeline preview uses an extra background player to capture frames. Keep it
 /// on MDK only: enabling the MDK preference must not start another libmpv
 /// instance after the playback kernel is switched to MediaKit.
+///
+/// Not on Windows: there the second fvp player has no render target (fvp
+/// renders only players mounted in the widget tree), its snapshot never
+/// returns, and turning the preview on left the whole window not responding
+/// (#967). A preview that works there needs another way to grab frames.
 bool supportsTimelinePreviewForKernel(PlayerKernelType kernel) {
+  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) return false;
   return kernel == PlayerKernelType.mdk;
 }
 

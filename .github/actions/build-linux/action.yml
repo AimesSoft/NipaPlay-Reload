@@ -430,7 +430,7 @@ runs:
         echo "Running linuxdeployqt..."
         export LD_LIBRARY_PATH="${APPDIR}/lib:${LD_LIBRARY_PATH}"
         # Exclude host-sensitive libraries (GLib/GIO + GPU stack); rely on host to provide compatible versions
-        export LINUXDEPLOYQT_EXCLUDE_LIBS="libgio-2.0.so*;libglib-2.0.so*;libgobject-2.0.so*;libgmodule-2.0.so*;libgthread-2.0.so*;libgdk_pixbuf-2.0.so*;librsvg-2.so*;libEGL.so*;libGL.so*;libGLESv2.so*;libGLX.so*;libOpenGL.so*;libGLdispatch.so*;libgbm.so*;libdrm.so*;libvulkan.so*"
+        export LINUXDEPLOYQT_EXCLUDE_LIBS="libgio-2.0.so*;libglib-2.0.so*;libgobject-2.0.so*;libgmodule-2.0.so*;libgthread-2.0.so*;libgdk_pixbuf-2.0.so*;librsvg-2.so*;libEGL.so*;libGL.so*;libGLESv2.so*;libGLX.so*;libOpenGL.so*;libGLdispatch.so*;libgbm.so*;libdrm.so*;libvulkan.so*;libva.so*;libva-drm.so*;libva-x11.so*;libva-wayland.so*"
         chmod +x "${APPDIR}/${APP_NAME}"
         
         ./linuxdeployqt "${APPDIR}/${APP_NAME}" -unsupported-allow-new-glibc -appimage -bundle-non-qt-libs
@@ -452,7 +452,9 @@ runs:
           -name "libGLdispatch.so*" -o \
           -name "libgbm.so*" -o \
           -name "libdrm.so*" -o \
-          -name "libvulkan.so*" \
+          -name "libvulkan.so*" -o \
+          -name "libva.so*" -o \
+          -name "libva-*.so*" \
         \) -print -delete
         # Remove bundled module directories so the host system provides matching modules
         find "${APPDIR}" -type d \( -path "*/gio/modules" -o -path "*/gdk-pixbuf-2.0" \) -prune -print -exec rm -rf {} + || true
