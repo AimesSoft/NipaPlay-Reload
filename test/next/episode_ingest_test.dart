@@ -72,7 +72,7 @@ void main() {
               whereArgs: [fileId, episodeId]))
           .firstOrNull?['relation'] as String?;
 
-  Future<void> placeholder(String fileId) =>
+  Future<void> placeholder(String fileId, {List<String> also = const []}) =>
       f.call('media.entities.put_batch', {
         'requestId': 'local-2',
         'reason': '来源暂时连不上时建的临时本地集',
@@ -84,7 +84,7 @@ void main() {
             'title': '第2集',
             'number': '2',
             'season': 1,
-            'fileIds': [fileId],
+            'fileIds': [fileId, ...also],
           }
         ],
       });
@@ -802,8 +802,8 @@ void main() {
     expect(await bindings(stableMediaId('episode', mediaEpisodeRef(2))), isEmpty);
   });
 
-  test('a release moved to another work while refs are fetched is not written',
-      () async {
+  // Merges the work into another one; its release moves there.
+  Future<void> mergeIntoOtherWork() async {
     await f.call('media.entities.put_batch', {
       'requestId': 'other-work',
       'reason': '另一部作品',
@@ -811,6 +811,23 @@ void main() {
         {'entityId': 'work-other', 'kind': 'work', 'title': '另一部'}
       ]
     });
+    final merge = {
+      'sourceWorkId': workId,
+      'targetWorkId': 'work-other',
+      'mappings': <JsonMap>[],
+      'metadataPolicy': 'prefer_target',
+      'requestId': 'merge',
+      'reason': '同一部作品',
+    };
+    final mergePreview = await f.call('media.management.merge_work', merge);
+    expect(mergePreview['canCommit'], true, reason: jsonEncode(mergePreview));
+    await f.call('media.management.merge_work',
+        {...merge, 'expectedPlan': mergePreview['expectedPlan']});
+    expect((await f.identities.entity(releaseId))['parent_id'], 'work-other');
+  }
+
+  test('a release moved to another work while refs are fetched is not written',
+      () async {
     final input = request('moved', [
       {
         'path': await downloaded('ep2.mkv'),
@@ -826,19 +843,7 @@ void main() {
     final running = f.call('media.library.ingest_episodes',
         {...input, 'expectedPlan': preview['expectedPlan']});
     await f.tmdb.entered!.future;
-    final merge = {
-      'sourceWorkId': workId,
-      'targetWorkId': 'work-other',
-      'mappings': <JsonMap>[],
-      'metadataPolicy': 'prefer_target',
-      'requestId': 'merge',
-      'reason': '同一部作品',
-    };
-    final mergePreview = await f.call('media.management.merge_work', merge);
-    expect(mergePreview['canCommit'], true, reason: jsonEncode(mergePreview));
-    await f.call('media.management.merge_work',
-        {...merge, 'expectedPlan': mergePreview['expectedPlan']});
-    expect((await f.identities.entity(releaseId))['parent_id'], 'work-other');
+    await mergeIntoOtherWork();
     f.tmdb.release!.complete();
     final entry = single(await running);
     expect(entry['status'], 'failed', reason: jsonEncode(entry));
@@ -1212,6 +1217,42 @@ void main() {
         reason: jsonEncode(f.classic.rows[locator]));
   });
 
+  test('a film\'s TMDB movie ref is the ref of its episode', () async {
+    const film = {
+      'provider': 'tmdb',
+      'objectType': 'movie',
+      'externalId': '9301',
+      'scope': ''
+    };
+    final first = await f.file('film.mkv');
+    final bound = await f.call('media.identity.bind_batch', {
+      'requestId': 'film',
+      'entries': [
+        {
+          'kind': 'file',
+          'entityId': first,
+          'workRef': film,
+          'episodeRefs': [film],
+          'reason': '电影本身'
+        }
+      ]
+    });
+    final filmEntry = (bound['entries'] as List).single as Map;
+    final entries = [
+      <String, Object?>{
+        'path': await downloaded('film-4k.mkv'),
+        'workId': filmEntry['workId'],
+        'episodeId': (filmEntry['episodeIds'] as List).single,
+        'sources': [film]
+      }
+    ];
+    final preview = await f.call(
+        'media.library.ingest_episodes', request('film-4k', entries));
+    expect(problemCodes(preview), isEmpty);
+    final entry = single(await ingest('film-4k', entries));
+    expect(entry['status'], 'written', reason: jsonEncode(entry));
+  });
+
   test('resending the same input while it is being written may be retried',
       () async {
     final input = request('resent', [
@@ -1240,5 +1281,120 @@ void main() {
     final replay = await f.call(
         'media.library.ingest_episodes', {...input, 'expectedPlan': plan});
     expect(replay['replayed'], true);
+  });
+
+  test('a release moved to another work while the file is indexed is not written',
+      () async {
+    final input = request('moved-indexing', [
+      {
+        'path': await downloaded('ep2.mkv'),
+        'workId': workId,
+        'create': {'number': '2'},
+        'sources': [mediaEpisodeRef(2)]
+      }
+    ]);
+    final preview = await f.call('media.library.ingest_episodes', input);
+    var merged = false;
+    // The commit indexes the new file; the merge lands while it is probed.
+    f.durationProbe = (path) async {
+      if (!merged) {
+        merged = true;
+        await mergeIntoOtherWork();
+      }
+      return 1440000;
+    };
+    final entry = single(await f.call('media.library.ingest_episodes',
+        {...input, 'expectedPlan': preview['expectedPlan']}));
+    expect(merged, true);
+    expect(entry['status'], 'failed', reason: jsonEncode(entry));
+    expect((entry['error'] as Map)['code'], 'conflict');
+  });
+
+  test('undo refuses when another file\'s exact link rests on an identity it adds',
+      () async {
+    final first = await f.file('ep2.mkv');
+    final second = await f.file('ep2-v2.mkv');
+    await placeholder(first, also: [second]);
+    final converted = single(await ingest('convert-two', [
+      {
+        'fileId': first,
+        'workId': workId,
+        'episodeId': 'episode-local-2',
+        'sources': [mediaEpisodeRef(2)]
+      }
+    ]));
+    expect(converted['status'], 'written', reason: jsonEncode(converted));
+    expect(await relation(second, 'episode-local-2'), 'local_catalog');
+    // The second file is then linked exact through the identity it added.
+    final promoted = single(await ingest('promote-second', [
+      {
+        'fileId': second,
+        'workId': workId,
+        'episodeId': 'episode-local-2',
+        'sources': []
+      }
+    ]));
+    expect(promoted['status'], 'written', reason: jsonEncode(promoted));
+    expect(await relation(second, 'episode-local-2'), 'exact');
+    final failure = await refusedUndo('convert-two', 'undo-convert-two');
+    expect(failure.code, FailureCode.conflict);
+    expect(await relation(second, 'episode-local-2'), 'exact');
+    expect([for (final b in await bindings('episode-local-2')) b['provider']],
+        ['tmdb']);
+  });
+
+  test('undo of an identity added to an episode leaves a later local link alone',
+      () async {
+    const dandanplay1 = {
+      'provider': 'dandanplay',
+      'objectType': 'episode',
+      'externalId': '7101',
+      'scope': 'anime/7001'
+    };
+    final added = single(await ingest('add-dandanplay', [
+      {
+        'path': await downloaded('ep1-v2.mkv'),
+        'workId': workId,
+        'episodeId': normalEpisodeId,
+        'sources': [dandanplay1]
+      }
+    ]));
+    expect(added['status'], 'written', reason: jsonEncode(added));
+    final local = single(await ingest('later-local', [
+      {
+        'path': await downloaded('ep1-sp.mkv'),
+        'workId': workId,
+        'episodeId': normalEpisodeId,
+        'sources': [],
+        'localOnly': true
+      }
+    ]));
+    expect(local['relation'], 'local_catalog');
+    final undone = await undoIngest('add-dandanplay', 'undo-add-dandanplay');
+    expect(undone['undone'], true, reason: jsonEncode(undone));
+    expect([for (final b in await bindings(normalEpisodeId)) b['provider']],
+        ['tmdb']);
+    expect(await relation(local['fileId'] as String, normalEpisodeId),
+        'local_catalog');
+  });
+
+  test('a local catalogue create gets the season the preview shows', () async {
+    final entries = [
+      <String, Object?>{
+        'path': await downloaded('ep3.mkv'),
+        'workId': workId,
+        'create': {'number': '3'},
+        'sources': [],
+        'localOnly': true
+      }
+    ];
+    final preview = await f.call(
+        'media.library.ingest_episodes', request('local-3', entries));
+    final season = (((preview['entries'] as List).single as Map)['target']
+        as Map)['season'];
+    expect(season, 1);
+    final entry = single(await ingest('local-3', entries));
+    expect(entry['status'], 'written', reason: jsonEncode(entry));
+    expect((await attributes(entry['episodeId'] as String))['season'], season);
   });
 }

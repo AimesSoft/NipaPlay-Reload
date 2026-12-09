@@ -47,9 +47,10 @@ const _ingestDescription =
     'releases with their seasons and source objects, every '
     'episode of the target release (number, localOnly, file relations, file locations and existence, bound refs), episodes '
     'with the same number, where each ref is already bound, and the writes below with problems the host invariants would '
-    'refuse (one season, one release; sources are episode refs; no removed release). One entry per file, named by path or '
-    'fileId. With the returned expectedPlan each entry, independently: requires the file\'s size and modifiedAt unchanged '
-    'since the preview, up to its write; indexes the file only if it is not indexed; a file whose content changed since it was '
+    'refuse (one season, one release; sources are episode refs, a TMDB movie ref for a film; no removed release). One entry '
+    'per file, named by path or fileId. With the returned expectedPlan each entry, independently: requires up to its write '
+    'the file\'s size and modifiedAt unchanged since the preview and the release (and an existing episode) still in the '
+    'previewed work; indexes the file only if it is not indexed; a file whose content changed since it was '
     'indexed is re-indexed in the transaction of the entry\'s write, which revokes the explicit bindings of the old content '
     'and the links they held, as a scan does (listed as contentChange; undo keeps them revoked), and is not re-indexed when '
     'the entry writes nothing; never moves or renames it; fetches every given ref and saves the '
@@ -145,9 +146,10 @@ final class EpisodeIngestCapability implements Capability {
                     'restore the file link and the episode\'s previous attributes (a local catalogue episode becomes local '
                     'again; an episode or season it created becomes a removed tombstone, shown again when the same node is '
                     'created again), with every danmaku pool of the episode following its revision. Refuses the whole undo '
-                    'when any of those changed afterwards, or when files, identities or episodes were added afterwards to an '
-                    'episode or season it would remove or revert (addedSince lists them; undo those first). Bindings a content '
-                    'change revoked stay revoked. Snapshots and files remain; requestId is idempotent per origin.',
+                    'when any of those changed afterwards, or when other content depends on what it would remove: a file '
+                    'linked (not as local catalogue) through an episode identity it revokes, or files, identities or episodes '
+                    'attached to an episode or season it removes (dependents lists them; undo or move those first). Content '
+                    'it leaves intact does not block it. Bindings a content change revoked stay revoked. Snapshots and files remain; requestId is idempotent per origin.',
                 effect: Effect.write,
                 input: ObjectSchema({
                   'ingestRequestId': _text,
@@ -660,9 +662,13 @@ final class EpisodeIngest {
                 'fetchedAt': snapshot!['fetched_at'],
               },
       });
-      if (_builtIn.contains(ref.provider) && ref.objectType != 'episode') {
+      // The refs the catalogue path takes for an episode: a provider's
+      // episode, or a TMDB film for the film's own episode.
+      if (_builtIn.contains(ref.provider) &&
+          ref.objectType != 'episode' &&
+          !(ref.provider == 'tmdb' && ref.objectType == 'movie')) {
         problem('ref_not_episode',
-            'sources are the episode refs of this file; a ${ref.objectType} ref names a series, season or film, not an episode. A season ref goes in create.release.sources.',
+            'sources are the episode refs of this file (a TMDB movie ref for a film); a ${ref.objectType} ref names a series or season. A season ref goes in create.release.sources.',
             {'ref': ref.toJson()});
       }
       if (!providers.add(ref.provider)) {
