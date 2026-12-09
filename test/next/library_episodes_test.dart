@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nipa_harness/nipa_harness.dart';
 import 'package:nipaplay/next/media/metadata_provider.dart';
+import 'package:nipaplay/next/mesh/library_capability.dart';
 
 import 'media_test_support.dart';
 
@@ -176,5 +177,45 @@ void main() {
     expect(elsewhere['releases'], isEmpty);
     expect(((elsewhere['devices'] as List).single as Map)['workId'],
         'work-on-other');
+  });
+
+  test('readable: a missing file gives way to another file of the episode with its own range',
+      () async {
+    final db = f.identities.database;
+    final cut = await f.file('ep1-cut.mkv');
+    // ep1.mkv carries the episode as a range; the other file is the episode.
+    await db.update('media_file_episodes', {'start_ms': 60000, 'end_ms': 1500000},
+        where: 'file_id=? AND episode_id=?', whereArgs: [fileId, episodeId]);
+    await db.insert('media_file_episodes', {
+      'file_id': cut,
+      'episode_id': episodeId,
+      'relation': 'exact',
+      'ordinal': 0,
+      'start_ms': null,
+      'end_ms': null,
+    });
+    final missing = (await f.identities.locations(fileId)).single['locator'] as String;
+    final present = (await f.identities.locations(cut)).single['locator'] as String;
+    await File(missing).delete();
+    final result = await readableOnDisk(
+        db, 'fixture-device', () async => episodeId, 'mesh-episode:ep1', {
+      'episodeId': 'mesh-episode:ep1',
+      'path': missing,
+      'fileId': fileId,
+      'startMs': 60000,
+      'endMs': 1500000,
+      'sample': 'sample-of-the-missing-file',
+      'facts': {'video': 'the missing file\'s streams'},
+      'local': true,
+    });
+    expect(result['path'], present);
+    expect(result['fileId'], cut);
+    expect(result['startMs'], 0);
+    expect(result['endMs'], isNull);
+    expect(result.containsKey('facts'), false);
+    expect(result.containsKey('sample'), false);
+    expect(result['skippedMissing'], [
+      {'path': missing, 'fileId': fileId}
+    ]);
   });
 }
