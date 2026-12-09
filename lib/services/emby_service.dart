@@ -539,14 +539,21 @@ class EmbyService extends MediaServerServiceBase
               includeItemTypes = 'Movie,Episode,Video';
             }
 
-            // 获取该库的项目数量
-            final countResponse = await _makeAuthenticatedRequest(
-                '/emby/Users/$_userId/Items?parentId=$libraryId&IncludeItemTypes=$includeItemTypes&Recursive=true&Limit=0&Fields=ParentId');
-
+            // 获取该库的项目数量。计数失败只影响这个数字，不能让整份媒体库
+            // 列表都加载不出来（#1091）。用 Limit=1 而不是 0：有的服务端把 0
+            // 当成不限量，每个计数请求都返回整个库的条目。
             int itemCount = 0;
-            if (countResponse.statusCode == 200) {
-              final countData = json.decode(countResponse.body);
-              itemCount = countData['TotalRecordCount'] ?? 0;
+            try {
+              final countResponse = await _makeAuthenticatedRequest(
+                  '/emby/Users/$_userId/Items?parentId=$libraryId&IncludeItemTypes=$includeItemTypes&Recursive=true&Limit=1&Fields=ParentId');
+              if (countResponse.statusCode == 200) {
+                final countData = json.decode(countResponse.body);
+                itemCount =
+                    (countData['TotalRecordCount'] as num?)?.toInt() ?? 0;
+              }
+            } catch (e) {
+              DebugLogService()
+                  .addLog('EmbyService: 获取媒体库 $libraryId 的数量失败: $e');
             }
 
             tempLibraries.add(EmbyLibrary(
