@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:nipaplay/utils/media_source_utils.dart';
 
 class FileAssociationService {
   static const MethodChannel _channel =
@@ -146,8 +147,20 @@ class FileAssociationService {
     return supportedExtensions.contains(extension);
   }
 
+  /// 其他应用通过 VIEW 传入的串流链接
+  static bool isNetworkUrl(String value) {
+    final uri = Uri.tryParse(value.trim());
+    return uri != null &&
+        const {'http', 'https', 'rtsp'}.contains(uri.scheme.toLowerCase()) &&
+        uri.host.isNotEmpty;
+  }
+
   /// 验证文件路径是否有效
   static Future<bool> validateFilePath(String filePath) async {
+    // content:// 保留给 SAF 播放，串流链接交给播放器校验。
+    if (MediaSourceUtils.isContentUri(filePath) || isNetworkUrl(filePath)) {
+      return true;
+    }
     try {
       final file = File(filePath);
       return await file.exists() && isSupportedVideoFile(filePath);

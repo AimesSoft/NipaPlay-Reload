@@ -790,6 +790,13 @@ class MainActivity: FlutterFragmentActivity() {
             return mediaSource
         }
 
+        if (uri.scheme?.lowercase() in setOf("http", "https", "rtsp")) {
+            val url = uri.toString()
+            Log.d("MainActivity", "File association URL: $url")
+            lastDeliveredOpenUri = url
+            return url
+        }
+
         val filePath = getPathFromUri(this@MainActivity, uri)
         if (filePath != null) {
             Log.d("MainActivity", "File association: $filePath")
