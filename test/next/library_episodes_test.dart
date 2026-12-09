@@ -133,8 +133,8 @@ void main() {
 
   test('a merged mesh-work ID reads this device\'s work and lists the owners',
       () async {
-    f.service.mergedWorkId = (id) async => id == 'mesh-work:here'
-        ? workId
+    f.service.mergedWorkIds = (id) async => id == 'mesh-work:here'
+        ? [workId]
         : throw const Failure(FailureCode.invalidInput, 'not on this device');
     f.service.mergedTargets = (ids) async => {
           'entries': [

@@ -34,16 +34,36 @@ final class MediaService {
   String? Function()? currentPath;
   Future<List<String?>> Function(List<ExternalRef>)? searchWorkIds;
 
-  /// Resolves a merged library ID (`mesh-work:…`) to this device's work;
-  /// installed by the Mesh library.
-  Future<String> Function(String workId)? mergedWorkId;
+  /// Resolves a merged library ID (`mesh-work:…`) to this device's works,
+  /// at least one; installed by the Mesh library.
+  Future<List<String>> Function(String workId)? mergedWorkIds;
 
   /// [workId] itself, or this device's work when it is a merged library ID.
-  Future<String> localWorkId(String workId) async {
-    final resolve = mergedWorkId;
+  /// A merged work holding several works here reads as the first of them;
+  /// writes go through [writableWorkId].
+  Future<String> localWorkId(String workId) async =>
+      (await _localWorkIds(workId)).first;
+
+  /// Like [localWorkId], but a merged ID that holds several works on this
+  /// device is refused: which of them a write changes is for the caller to
+  /// say, by one of the IDs in `details.workIds`.
+  Future<String> writableWorkId(String workId) async {
+    final ids = await _localWorkIds(workId);
+    if (ids.length > 1) {
+      throw Failure(
+          FailureCode.invalidInput,
+          'This merged work holds ${ids.length} works on this device; '
+          'name one of them (details.workIds, also listed by media.management.targets).',
+          details: {'workIds': ids});
+    }
+    return ids.single;
+  }
+
+  Future<List<String>> _localWorkIds(String workId) async {
+    final resolve = mergedWorkIds;
     return resolve != null && workId.startsWith('mesh-work:')
         ? await resolve(workId)
-        : workId;
+        : [workId];
   }
 
   /// The owner devices' works behind merged library work IDs

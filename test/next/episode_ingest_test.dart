@@ -394,8 +394,8 @@ void main() {
   });
 
   test('a merged mesh-work ID resolves to the local work', () async {
-    f.service.mergedWorkId = (id) async => id == 'mesh-work:merged-1'
-        ? workId
+    f.service.mergedWorkIds = (id) async => id == 'mesh-work:merged-1'
+        ? [workId]
         : throw const Failure(FailureCode.notFound, 'Unknown merged work.');
     final path = await downloaded('ep2.mkv');
     final entries = <JsonMap>[

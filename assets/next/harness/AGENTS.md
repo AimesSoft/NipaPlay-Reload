@@ -64,7 +64,7 @@ Jackett/Prowlarr API Key、PT RSS passkey 等经用户授权用本机 `secrets.s
 
 ```bash
 ./nipa status
-./nipa list
+./nipa list                          # 能力族与各族动作数；--actions 逐项列出
 ./nipa describe playback             # 能力族说明，包括内核控制
 ./nipa describe playback.kernel      # 单动作输入、输出和副作用
 ./nipa describe download

@@ -82,6 +82,69 @@ class OutputConstraints(unittest.TestCase):
             'availabilityReason': 'Disabled.', 'requiredHostSetup': ['Enable it.'],
             'lifecycle': 'legacyRecovery', 'replacement': ['c.run']})
 
+    def test_list_counts_families_and_names_what_needs_attention(self):
+        summary = self.cli['catalog_summary']({'actions': [
+            {'id': 'download.add', 'effect': 'write', 'title': 'Add', 'available': True,
+             'availabilityReason': None, 'requiredHostSetup': []},
+            {'id': 'download.delete', 'effect': 'destructive', 'title': 'Delete'},
+            {'id': 'download.read', 'effect': 'read', 'title': 'Read'},
+            {'id': 'mesh.devices', 'effect': 'read', 'title': 'Devices', 'available': False,
+             'availabilityReason': 'Mesh is off.', 'requiredHostSetup': ['Turn on Mesh.']},
+        ]})
+        families = self.cli['family_summary'](summary)
+        self.assertEqual(families['total'], 4)
+        self.assertEqual(families['families'], [
+            {'family': 'download', 'actions': 3, 'write': 1, 'destructive': 1, 'read': 1},
+            {'family': 'mesh', 'actions': 1, 'read': 1, 'attention': [
+                {'id': 'mesh.devices', 'available': False, 'availabilityReason': 'Mesh is off.',
+                 'requiredHostSetup': ['Turn on Mesh.']}]},
+        ])
+        self.assertIn('describe FAMILY', families['next'])
+
+    def test_family_list_of_a_large_catalog_stays_small(self):
+        actions = [{'id': f'family{f}.a_fairly_long_action_name_{a}', 'effect': 'write',
+                    'title': '一个相当长的动作标题，说明它做什么' * 2}
+                   for f in range(60) for a in range(8)]
+        summary = self.cli['catalog_summary']({'actions': actions})
+        budget = self.cli['OUTPUT_BUDGET_BYTES']
+        self.assertGreater(len(self.cli['compact'](summary).encode()), budget)
+        families = self.cli['family_summary'](summary)
+        self.assertLess(len(self.cli['compact'](families).encode()), budget // 4)
+
+    def run_list(self, *flags):
+        main = self.cli['main']
+        names = main.__globals__
+        catalog = {'actions': [
+            {'id': 'download.add', 'effect': 'write', 'title': 'Add'},
+            {'id': 'download.read', 'effect': 'read', 'title': 'Read'},
+        ]}
+
+        class Client:
+            token = 'synthetic-token'
+            device = None
+
+            def catalog(self, full=True):
+                return catalog if full else names['catalog_summary'](catalog)
+
+        saved = names['Client'], names['sys'].argv
+        names['Client'], names['sys'].argv = Client, ['nipa', 'list', *flags]
+        try:
+            stream = io.StringIO()
+            with contextlib.redirect_stdout(stream):
+                self.assertEqual(main(), 0)
+        finally:
+            names['Client'], names['sys'].argv = saved
+        return json.loads(stream.getvalue())
+
+    def test_list_defaults_to_families_and_actions_flag_lists_each(self):
+        self.assertEqual(self.run_list()['families'],
+                         [{'family': 'download', 'actions': 2, 'write': 1, 'read': 1}])
+        self.assertEqual([a['id'] for a in self.run_list('--actions')['actions']],
+                         ['download.add', 'download.read'])
+        full = self.run_list('--full')
+        self.assertNotIn('families', full)
+        self.assertEqual(len(full['actions']), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
