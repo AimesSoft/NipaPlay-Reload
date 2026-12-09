@@ -22,6 +22,11 @@ final class ChatUnavailable implements Exception {
   String toString() => message;
 }
 
+/// The runner no longer has the conversation [error] was about
+/// ([ChatRpcError.threadMissing]); another one can still begin.
+bool isMissingThread(Object error) =>
+    error is ChatRpcError && error.threadMissing;
+
 /// What the interface needs from a chat host. The production port wraps
 /// `NextRuntime.chat` (X23); development experiments may script one.
 abstract interface class ChatPort {

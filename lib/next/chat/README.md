@@ -12,7 +12,7 @@ DSH 需要模型路由和可用运行环境；宿主可以下载固定清单的 
 
 ## 会话、历史和记忆
 
-`harness_sessions` 保存每个 harness 的主会话及当前会话指针，并按运行器区分；Codex 与 DSH 的线程不能互相续接。各运行器负责自己的对话历史和上下文压缩，宿主另存有限的过程事实及可展示的消息；压缩后的模型上下文不等于个人记忆或完整历史。切换运行器后原运行器的会话保留，已绑定其线程的后续等待对应宿主可用。
+`harness_sessions` 保存每个 harness 的主会话及当前会话指针，并按运行器区分；Codex 与 DSH 的线程不能互相续接。各运行器负责自己的对话历史和上下文压缩，宿主另存有限的过程事实及可展示的消息；压缩后的模型上下文不等于个人记忆或完整历史。切换运行器后原运行器的会话保留，已绑定其线程的后续等待对应宿主可用。运行器明确报告某个线程已不存在时（如 Codex 重启后找不到尚未写出 rollout 的线程：`no rollout found for thread id`），宿主不再续接它：主会话由新建的线程取代并改写指针，只尝试一次；界面把没发出的话在主会话或新对话里再发一次。
 
 个人 Git harness 的 `memory/preferences.md` 和 `memory/MEMORY.md` 是常驻偏好和索引，其他文件按需读取。用户可在设置中查看、修改；`memory.list/read/edit/delete` 具有路径、版本和大小约束。写入会记录来源，旧 Git 历史与对话历史不会因为删除一条记忆自动消失。不要把密钥写入记忆。Codex 通过 seed 的 session hook 注入；DSH 的 `nipa-memory` 插件在开始、恢复、压缩及有关变化后重建上下文。记忆是历史观察，使用前应核对实时状态。实现见 [chat_host.dart](chat_host.dart)、[nipa-memory.mjs](../../../assets/next/agent/dsh/nipa-memory.mjs) 和 [memory](../memory/)。
 
