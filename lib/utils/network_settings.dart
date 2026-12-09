@@ -189,10 +189,11 @@ class NetworkSettings {
     final prefs = await SharedPreferences.getInstance();
     final normalized = _normalizeServerUrl(serverUrl);
     final mode = _modeForUrl(normalized);
+    // An official server leaves the custom address saved, as
+    // setDandanplayServerMode does: the settings keep offering it, and it is
+    // read only in custom mode (#252).
     if (mode == DandanplayServerMode.custom) {
       await prefs.setString(_dandanplayServerKey, normalized);
-    } else {
-      await prefs.remove(_dandanplayServerKey);
     }
     await prefs.setString(_dandanplayModeKey, _modeToken(mode));
     await clearAutoRegion(prefs);
