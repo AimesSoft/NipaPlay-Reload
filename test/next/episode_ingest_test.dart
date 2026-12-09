@@ -645,6 +645,13 @@ void main() {
     return (outcome as Failed).failure;
   }
 
+  List<String> problemCodes(JsonMap preview) => [
+        for (final p in (((preview['entries'] as List).single as Map)['problems']
+                as List)
+            .cast<Map>())
+          p['code'] as String
+      ];
+
   test('an entry written before the ingest stops keeps its undo record',
       () async {
     // The second entry's fetch ends the call the way a stopped host would.
@@ -917,5 +924,238 @@ void main() {
     final failure = await refusedUndo('season-2', 'undo-season-2');
     expect(failure.code, FailureCode.conflict);
     expect((await attributes(release))['removed'], isNot(true));
+  });
+
+  test('undo moves every danmaku pool on the episode, including later ones',
+      () async {
+    final fileId = await f.file('ep2.mkv');
+    await placeholder(fileId);
+    final db = f.identities.database;
+    final entry = single(await ingest('convert-pools', [
+      {
+        'fileId': fileId,
+        'workId': workId,
+        'episodeId': 'episode-local-2',
+        'sources': [mediaEpisodeRef(2)]
+      }
+    ]));
+    expect(entry['status'], 'written', reason: jsonEncode(entry));
+    final revision =
+        (await f.identities.entity('episode-local-2'))['revision'] as int;
+    await db.insert('media_external_objects', {
+      'id': 'object-danmaku-later',
+      'provider': 'dandanplay',
+      'object_type': 'episode',
+      'external_id': '7998',
+      'scope': 'anime/7998'
+    });
+    // A pool bound after the ingest, on the episode's current revision.
+    await db.insert('danmaku_bindings', {
+      'id': 'danmaku-later',
+      'entity_id': 'episode-local-2',
+      'entity_revision': revision,
+      'object_id': 'object-danmaku-later',
+      'video': '{}',
+      'status': 'accepted',
+      'enabled': 1,
+      'offset_ms': 0,
+      'alignment': '{}',
+      'evidence': '{}',
+      'bound_by': 'agent',
+      'invocation_id': 'fixture',
+      'revision': 0,
+      'created_at': '2026-12-07T00:00:00Z',
+    });
+    await undoIngest('convert-pools', 'undo-convert-pools');
+    final after = (await f.identities.entity('episode-local-2'))['revision'];
+    expect(after, revision + 1);
+    expect(
+        (await db.query('danmaku_bindings',
+                where: 'id=?', whereArgs: ['danmaku-later']))
+            .single['entity_revision'],
+        after);
+  });
+
+  test('one file named by path in one entry and by fileId in another is refused',
+      () async {
+    final fileId = await f.file('ep2.mkv');
+    final outcome = await invoke(
+        'media.library.ingest_episodes',
+        request('twice', [
+          {
+            'path': '${f.media.path}/ep2.mkv',
+            'workId': workId,
+            'create': {'number': '2'},
+            'sources': [mediaEpisodeRef(2)]
+          },
+          {
+            'fileId': fileId,
+            'workId': workId,
+            'episodeId': normalEpisodeId,
+            'sources': []
+          },
+        ]));
+    expect(outcome, isA<Failed>(), reason: jsonEncode(outcome.toEnvelope()));
+    expect((outcome as Failed).failure.code, FailureCode.invalidInput);
+  });
+
+  const season2 = {
+    'provider': 'tmdb',
+    'objectType': 'season',
+    'externalId': '9102',
+    'scope': 'tv/9001/season/2'
+  };
+
+  // Season 2 (a TMDB season with one episode) created by an ingest that was
+  // then undone; returns its release ID.
+  Future<String> undoneSeason() async {
+    final work = Map<String, Object?>.from(f.tmdb.responses['/3/tv/9001'] as Map);
+    f.tmdb.responses['/3/tv/9001'] = {
+      ...work,
+      'seasons': [
+        ...(work['seasons'] as List),
+        {'id': 9102, 'name': '第 2 季', 'season_number': 2, 'episode_count': 1}
+      ],
+    };
+    f.tmdb.responses['/3/tv/9001/season/2'] = {
+      'id': 9102,
+      'name': '第 2 季',
+      'season_number': 2,
+      'air_date': '2020-01-01',
+      'episodes': [
+        {'id': 9211, 'name': '第二季第一集', 'season_number': 2, 'episode_number': 1}
+      ],
+      'aggregate_credits': {'cast': [], 'crew': []},
+      'external_ids': {'id': 9102},
+    };
+    final written = single(await ingest('season-2', [
+      {
+        'path': await downloaded('s2e01.mkv'),
+        'workId': workId,
+        'create': {
+          'number': '1',
+          'release': {
+            'season': 2,
+            'sources': [season2]
+          }
+        },
+        'sources': [dandanplay2]
+      }
+    ]));
+    final release = written['releaseId'] as String;
+    expect(release, stableMediaId('release', season2));
+    await undoIngest('season-2', 'undo-season-2');
+    expect((await attributes(release))['removed'], true);
+    return release;
+  }
+
+  test('create.releaseId naming a removed season is a listed problem',
+      () async {
+    final release = await undoneSeason();
+    final again = await f.call(
+        'media.library.ingest_episodes',
+        request('into-removed', [
+          {
+            'path': await downloaded('s2e01-v2.mkv'),
+            'workId': workId,
+            'create': {'number': '1', 'releaseId': release},
+            'sources': [dandanplay2]
+          }
+        ]));
+    expect(problemCodes(again), contains('release_removed'));
+  });
+
+  test('a season an undone ingest created shows again when bind_batch creates it',
+      () async {
+    final release = await undoneSeason();
+    final file = await f.file('s2e01-tmdb.mkv');
+    final bound = await f.call('media.identity.bind_batch', {
+      'requestId': 'season-2-catalogue',
+      'entries': [
+        {
+          ...tmdbBinding(file),
+          'releaseRef': season2,
+          'episodeRefs': [
+            {
+              'provider': 'tmdb',
+              'objectType': 'episode',
+              'externalId': '9211',
+              'scope': 'tv/9001/season/2/episode/1'
+            }
+          ],
+        }
+      ]
+    });
+    final entry = (bound['entries'] as List).single as Map;
+    expect(entry['releaseId'], release);
+    expect((await attributes(release))['removed'], isNot(true));
+  });
+
+  test('an episode an undone ingest created shows again when bind_batch binds it',
+      () async {
+    final written = single(await ingest('ep2', [
+      {
+        'path': await downloaded('ep2.mkv'),
+        'workId': workId,
+        'create': {'number': '2'},
+        'sources': [mediaEpisodeRef(2)]
+      }
+    ]));
+    final episodeId = written['episodeId'] as String;
+    await undoIngest('ep2', 'undo-ep2');
+    expect((await attributes(episodeId))['removed'], true);
+    final file = await f.file('ep2-tmdb.mkv');
+    final bound = await f.call('media.identity.bind_batch', {
+      'requestId': 'ep2-catalogue',
+      'entries': [
+        tmdbBinding(file, episodes: [2])
+      ]
+    });
+    expect(((bound['entries'] as List).single as Map)['episodeIds'], [episodeId]);
+    expect((await attributes(episodeId))['removed'], isNot(true));
+    expect(await relation(file, episodeId), 'exact');
+  });
+
+  test('a series or season ref in sources is a listed problem', () async {
+    final preview = await f.call(
+        'media.library.ingest_episodes',
+        request('series-ref', [
+          {
+            'path': await downloaded('ep2.mkv'),
+            'workId': workId,
+            'create': {'number': '2'},
+            'sources': [mediaWorkRef]
+          }
+        ]));
+    expect(problemCodes(preview), contains('ref_not_episode'));
+  });
+
+  test('a release whose season is its TMDB identity\'s gives it to a new episode',
+      () async {
+    // A release stored without its own season attribute.
+    final row = await f.identities.entity(releaseId);
+    await f.identities.database.update(
+        'media_entities',
+        {
+          'attributes': jsonEncode(
+              {...row['attributes'] as JsonMap}..remove('season'))
+        },
+        where: 'id=?',
+        whereArgs: [releaseId]);
+    final input = [
+      <String, Object?>{
+        'path': await downloaded('ep2.mkv'),
+        'workId': workId,
+        'create': {'number': '2'},
+        'sources': [mediaEpisodeRef(2)]
+      }
+    ];
+    final preview = await f.call(
+        'media.library.ingest_episodes', request('inferred-season', input));
+    expect(((((preview['entries'] as List).single as Map)['target']) as Map)['season'],
+        1);
+    final entry = single(await ingest('inferred-season', input));
+    expect(entry['status'], 'written', reason: jsonEncode(entry));
+    expect((await attributes(entry['episodeId'] as String))['season'], 1);
   });
 }

@@ -47,8 +47,8 @@ const _ingestDescription =
     'releases with their seasons and source objects, every '
     'episode of the target release (number, localOnly, file relations, file locations and existence, bound refs), episodes '
     'with the same number, where each ref is already bound, and the writes below with problems the host invariants would '
-    'refuse (one season, one release). With the returned expectedPlan each entry, independently: requires the file\'s size '
-    'and modifiedAt unchanged '
+    'refuse (one season, one release; sources are episode refs; no removed release). One entry per file, named by path or '
+    'fileId. With the returned expectedPlan each entry, independently: requires the file\'s size and modifiedAt unchanged '
     'since the preview, up to its write; indexes the file only if it is not indexed; a file whose content changed since it was '
     'indexed is re-indexed in the transaction of the entry\'s write, which revokes the explicit bindings of the old content '
     'and the links they held, as a scan does (listed as contentChange; undo keeps them revoked), and is not re-indexed when '
@@ -142,8 +142,8 @@ final class EpisodeIngestCapability implements Capability {
                     'Revert the written entries of one media.library.ingest_episodes receipt (same calling origin): revoke the '
                     'bindings it created on episodes and files, restore file bindings it replaced and the links they held, '
                     'restore the file link and the episode\'s previous attributes (a local catalogue episode becomes local '
-                    'again; an episode or season it created becomes a removed tombstone), with danmaku pools following the '
-                    'episode revision. Refuses the whole undo '
+                    'again; an episode or season it created becomes a removed tombstone, shown again when the same node is '
+                    'created again), with every danmaku pool of the episode following its revision. Refuses the whole undo '
                     'when any of those changed afterwards, or when files, identities or episodes were added afterwards to an '
                     'episode or season it would remove or revert (addedSince lists them; undo those first). Bindings a content '
                     'change revoked stay revoked. Snapshots and files remain; requestId is idempotent per origin.',
@@ -226,6 +226,24 @@ final class EpisodeIngest {
         plans.add(await _planEntry(i, entries[i], request));
       } on Failure catch (error) {
         plans.add({'index': i, 'error': error.toJson()});
+      }
+    }
+    // One file is one entry, however each entry names it.
+    final files = <String, int>{};
+    for (final plan in plans) {
+      if (plan['error'] != null) continue;
+      final file = plan['file'] as JsonMap;
+      for (final name in {
+        if (file['fileId'] case final String id) 'file:$id',
+        if (file['canonicalPath'] ?? file['path'] case final String path)
+          'path:$path',
+      }) {
+        final other = files[name];
+        if (other != null && other != plan['index']) {
+          throw Failure(FailureCode.invalidInput,
+              'Entries $other and ${plan['index']} name the same file; one entry per file.');
+        }
+        files[name] = plan['index'] as int;
       }
     }
     final creates = <String>{};
@@ -454,6 +472,10 @@ final class EpisodeIngest {
           throw const Failure(FailureCode.invalidInput,
               'create.releaseId must be a release of the work.');
         }
+        if ((row['attributes'] as JsonMap)['removed'] == true) {
+          problem('release_removed',
+              'The release is a removed tombstone; choose a release the work shows, or create.release for its season.');
+        }
         releaseId = id;
       } else if (wanted != null) {
         // A season the caller decided to add; created only on commit.
@@ -546,7 +568,12 @@ final class EpisodeIngest {
             : 'episode-<hash of the first fetched ref>; another ID results when that ref is not fetched.',
       };
     }
+    // The release's season as the work lists it: its own, else its TMDB
+    // season identity's.
     final releaseSeason = newRelease?['season'] ??
+        (await store.workReleases(_db, workId))
+            .where((r) => r['releaseId'] == releaseId)
+            .firstOrNull?['season'] ??
         ((await store.entity(releaseId))['attributes'] as JsonMap)['season'];
 
     // Facts: same number in this release.
@@ -627,6 +654,11 @@ final class EpisodeIngest {
                 'fetchedAt': snapshot!['fetched_at'],
               },
       });
+      if (_builtIn.contains(ref.provider) && ref.objectType != 'episode') {
+        problem('ref_not_episode',
+            'sources are the episode refs of this file; a ${ref.objectType} ref names a series, season or film, not an episode. A season ref goes in create.release.sources.',
+            {'ref': ref.toJson()});
+      }
       if (!providers.add(ref.provider)) {
         problem('several_refs_from_one_provider',
             'An episode holds one identity per provider.', {'provider': ref.provider});

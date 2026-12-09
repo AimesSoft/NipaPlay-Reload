@@ -714,18 +714,21 @@ extension EpisodeIngestStore on IdentityStore {
                 {
                   'revision': revision,
                   'attributes': jsonEncode(episode['created'] == true
-                      ? {...after['attributes'] as JsonMap, 'removed': true}
+                      ? {
+                          ...after['attributes'] as JsonMap,
+                          'removed': true,
+                          'removedBy': undoneIngestRemoval
+                        }
                       : before!['attributes']),
                 },
                 where: 'id=?',
                 whereArgs: [episodeId]);
-            final danmaku = (undo['danmakuBindings'] as List).cast<String>();
-            if (danmaku.isNotEmpty) {
-              await tx.rawUpdate(
-                  'UPDATE danmaku_bindings SET entity_revision=?,revision=revision+1 '
-                  'WHERE entity_id=? AND entity_revision=? AND id IN (${List.filled(danmaku.length, '?').join(',')})',
-                  [revision, episodeId, after['revision'], ...danmaku]);
-            }
+            // Every pool on the episode follows it, including pools bound
+            // since the ingest.
+            await tx.rawUpdate(
+                'UPDATE danmaku_bindings SET entity_revision=?,revision=revision+1 '
+                'WHERE entity_id=? AND entity_revision=?',
+                [revision, episodeId, after['revision']]);
           }
           if (release != null) {
             final row = (await tx.query('media_entities',
@@ -735,8 +738,11 @@ extension EpisodeIngestStore on IdentityStore {
                 'media_entities',
                 {
                   'revision': (row['revision'] as int) + 1,
-                  'attributes': jsonEncode(
-                      {...decodeMediaJson(row['attributes']), 'removed': true}),
+                  'attributes': jsonEncode({
+                    ...decodeMediaJson(row['attributes']),
+                    'removed': true,
+                    'removedBy': undoneIngestRemoval
+                  }),
                 },
                 where: 'id=?',
                 whereArgs: [release['id']]);

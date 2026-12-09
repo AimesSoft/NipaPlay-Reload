@@ -51,6 +51,10 @@ bool isLocationOnlyMediaProbe(JsonMap probe) =>
 bool probeContentChanged(JsonMap stored, JsonMap fresh) =>
     ['size', 'modifiedAt', 'headMd5'].any((key) => stored[key] != fresh[key]);
 
+/// Marks the tombstone `media.library.undo_ingest` leaves of an episode or
+/// season the ingest created: created again, it is that node again.
+const undoneIngestRemoval = 'media.library.undo_ingest';
+
 final class IdentityStore {
   IdentityStore(this.database, this.ownerDeviceId);
   final Database database;
@@ -735,6 +739,13 @@ final class IdentityStore {
       MetadataRecord record, String? parent) async {
     if (parent != null) parent = await canonicalFileId(tx, parent);
     final id = stableMediaId(kind, record.ref.toJson());
+    final attributes = {
+      'title': record.title,
+      'type': record.episodeType,
+      'number': record.number,
+      'season': record.season,
+      'order': record.order
+    };
     await tx.insert(
         'media_entities',
         {
@@ -742,19 +753,25 @@ final class IdentityStore {
           'kind': kind,
           'parent_id': parent,
           'revision': 0,
-          'attributes': jsonEncode({
-            'title': record.title,
-            'type': record.episodeType,
-            'number': record.number,
-            'season': record.season,
-            'order': record.order
-          })
+          'attributes': jsonEncode(attributes)
         },
         conflictAlgorithm: ConflictAlgorithm.ignore);
     final existing = await entity(id, db: tx);
     if (existing['parent_id'] != parent) {
       throw const Failure(FailureCode.conflict,
           'External object already belongs to another local release.');
+    }
+    // An undone ingest made this node; made again here, it is shown again.
+    final attrs = existing['attributes'] as JsonMap;
+    if (attrs['removed'] == true && attrs['removedBy'] == undoneIngestRemoval) {
+      final revision = existing['revision'] as int;
+      await tx.update('media_entities',
+          {'revision': revision + 1, 'attributes': jsonEncode(attributes)},
+          where: 'id=?', whereArgs: [existing['id']]);
+      await tx.rawUpdate(
+          'UPDATE danmaku_bindings SET entity_revision=?,revision=revision+1 '
+          'WHERE entity_id=? AND entity_revision=?',
+          [revision + 1, existing['id'], revision]);
     }
     return existing['id'] as String;
   }
