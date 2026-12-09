@@ -175,6 +175,7 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
   final _nextModels = <String, UiModelChoice>{};
   String? _codexLoginId;
   String? _codexLoginState;
+  String? _codexLoginError;
   final _accountRequests = <int>{};
   File get _rolloutFile =>
       File('${endpoint.seedRepository.parent.path}/chat-rollouts.json');
@@ -248,6 +249,10 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
   String? model, provider;
   ChatMessage? thread;
   Map<String, String> launchEnvironment = {};
+
+  /// The Codex executable this host started, as given: a bare name is the
+  /// one on PATH.
+  String? launchExecutable;
   TurnProcessStore? _processes;
   TurnProcessStore get processes => _processes ??= TurnProcessStore.forHarness(
       endpoint.seedRepository.parent, repository.path);
@@ -300,6 +305,7 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
     if (!executable.toLowerCase().endsWith('.exe')) {
       throw ArgumentError('Windows chat requires the native Codex .exe path.');
     }
+    launchExecutable = executable;
     launchEnvironment = {
       for (final key in [
         'PATH',
@@ -609,6 +615,13 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
           '${baseInstructions != null ? '-c "\$8" ' : ''}'
           '${_launch?.providerOverride != null ? '-c "\$9" ' : ''}'
           r'-c "shell_environment_policy.set.NIPAPLAY_CHAT=\"$1\""';
+      final executable = codexExecutable ??
+          _launch?.executable ??
+          (labRoot != null
+              ? Platform.environment['NIPAPLAY_CODEX_EXECUTABLE']
+              : null) ??
+          'codex';
+      launchExecutable = executable;
       _process = await Process.start(
           shell,
           [
@@ -619,12 +632,7 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
             sessionId,
             clean['CODEX_HOME'] ?? '',
             clean['TMPDIR'] ?? '',
-            codexExecutable ??
-                _launch?.executable ??
-                (labRoot != null
-                    ? Platform.environment['NIPAPLAY_CODEX_EXECUTABLE']
-                    : null) ??
-                'codex',
+            executable,
             await _trustOverride(),
             'model=${jsonEncode(_launch?.model)}',
             'model_provider=${jsonEncode(_launch?.provider)}',
@@ -743,6 +751,7 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
   Future<void> _stopTransport() async {
     _codexLoginId = null;
     _codexLoginState = null;
+    _codexLoginError = null;
     _dshWebUri = null;
     _restarting = true;
     _clock?.cancel();
