@@ -53,8 +53,8 @@ Action id 是 Harness 名称；MCP 名称把点替换为下划线。输入输出
 | `media.library.search_merged` | read | 有索引的本机 + Mesh 搜索；标题、原名、已有别名、年份与剧集标题；返回 Next workId/episodeId。 |
 | `media.library.import_history` | write | 显式导入并对账 Classic 文件与有效匹配，保留来源事实与冲突，不推断绑定者；不会在启动、历史通知或其他身份写入时自动执行。 |
 | `media.library.episodes` | read | 一部作品（本地或合并 mesh-work ID）在本机的 work → release → episode → 文件与来源：编号、标题、localOnly，文件的设备、路径、是否存在与 relation，来源 ref、快照是否已保存、最近一次获取错误；合并 ID 另列各拥有者设备。只列事实。 |
-| `media.library.ingest_episodes` | write | 把本机文件入库为作品的某一集。作品、目标集（episodeId 或 create）与各来源集 ref 由调用者给出；预览只列事实，带 expectedPlan 后逐条：未索引才索引、不移动文件，逐个 ref 取详情并保存，取到的按 bind_batch 目录路径形态绑定（exact、目录 scope 记来源编号），新建集与正常来源集同形，本地占位集原地转成同一形态，文件 exact 关联；季号集号用我们的（已有集的、create 给的、占位集原来的），与来源不一致时列在 numberingDifferences；作品没有的季只在 create.release 明确要求时新建。取不到的 ref 只报告。回读路径是否存在与资料缺项。 |
-| `media.library.undo_ingest` | write | 撤回一次入库回执：撤销它建立的绑定、恢复被替换的文件绑定、文件关联与集属性；之后有变化则整体拒绝。 |
+| `media.library.ingest_episodes` | write | 把本机文件入库为作品的某一集。作品、目标集（episodeId 或 create）与各来源集 ref 由调用者给出；预览只列事实，带 expectedPlan 后逐条：未索引才索引、不移动文件，逐个 ref 取详情并保存，取到的按 bind_batch 目录路径形态绑定（exact、目录 scope 记来源编号），新建集与正常来源集同形，本地占位集原地转成同一形态，文件 exact 关联；季号集号用我们的（已有集的、create 给的、占位集原来的），与来源不一致时列在 numberingDifferences；作品没有的季只在 create.release 明确要求时新建。取不到的 ref 只报告。文件须保持预览时的大小与修改时间；内容变了的文件只在这一条写入的事务里重新索引（旧内容的显式绑定随之撤销，列在 contentChange）。每条的撤回记录与它的写入同一事务记进回执，中途停下的入库重放为 interrupted；同一 requestId 换输入则拒绝。回读路径是否存在与资料缺项。 |
+| `media.library.undo_ingest` | write | 撤回一次入库回执：撤销它建立的绑定、恢复被替换的文件绑定、文件关联与集属性；之后有变化，或它要删除、还原的集与季又挂上了文件、身份或集，则整体拒绝。 |
 | `media.library.scan` | write | 提交枚举、探测、哈希和文件索引任务，不请求元数据来源。 |
 | `media.metadata.override` | write | GUI 与 Agent 均可编辑；宿主记录 actor/origin。mode=persistent 刷新保留，correction 被新快照替代，clear 清除编辑。省略 mode 保持持久覆盖兼容语义。 |
 | `media.metadata.refresh` | write | 沿用元数据快照刷新任务，不改变身份。 |

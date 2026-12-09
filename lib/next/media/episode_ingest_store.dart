@@ -23,11 +23,16 @@ JsonMap ingestAttributes(MetadataRecord record) => {
     };
 
 /// Writes of `media.library.ingest_episodes` / `undo_ingest`. Each entry is
-/// one transaction; the shapes are the catalogue path's, not put_batch's.
+/// one transaction, which also records its undo in the ingest's receipt; the
+/// shapes are the catalogue path's, not put_batch's.
 extension EpisodeIngestStore on IdentityStore {
-  /// What must not change between the planning reads and the write.
+  /// What must not change between the planning reads and the write: the
+  /// target episode (for a new one, the release's episodes), the release
+  /// row (its work and season), and the file's content, links and bindings.
   Future<String> ingestGuard(DatabaseExecutor db,
-      {String? episodeId, String? releaseId, required String fileId}) async {
+      {String? episodeId,
+      required String releaseId,
+      required String fileId}) async {
     final episodes = episodeId != null
         ? await db.query('media_entities',
             columns: ['id', 'revision', 'attributes', 'parent_id'],
@@ -40,8 +45,19 @@ extension EpisodeIngestStore on IdentityStore {
             orderBy: 'id');
     final ids = [for (final e in episodes) e['id']];
     final marks = List.filled(ids.length, '?').join(',');
+    final file = await entity(fileId, db: db);
+    final probe = (file['attributes'] as JsonMap)['probe'] as JsonMap? ?? const {};
     return stableMediaId('ingest-guard', [
       episodes,
+      await db.query('media_entities',
+          columns: ['parent_id', 'revision', 'attributes'],
+          where: 'id=?',
+          whereArgs: [releaseId]),
+      [
+        file['revision'],
+        (file['attributes'] as JsonMap)['bindingRevision'],
+        for (final k in ['size', 'modifiedAt', 'headMd5']) probe[k],
+      ],
       if (ids.isNotEmpty)
         await db.rawQuery(
             'SELECT id,status FROM media_bindings WHERE entity_id IN ($marks) ORDER BY id',
@@ -58,21 +74,55 @@ extension EpisodeIngestStore on IdentityStore {
     ]);
   }
 
+  /// Records the receipt of an ingest about to write, before its first
+  /// entry: the entries then add their undo records to it as they commit.
+  /// Returns the receipt already stored under [key] instead, when there is
+  /// one; a different input under [key] is a conflict.
+  Future<JsonMap?> beginEpisodeIngest(
+          String key, String fingerprint, Object? requestId) =>
+      _transaction((tx) async {
+        final saved = await operation(key, fingerprint, db: tx);
+        if (saved != null) return saved;
+        await tx.insert('media_binding_operations', {
+          'id': key,
+          'fingerprint': fingerprint,
+          'result': jsonEncode({
+            'mode': 'committing',
+            'requestId': requestId,
+            'startedAt': _now,
+            'atomic': false,
+            'entries': const [],
+          })
+        });
+        return null;
+      });
+
   Future<JsonMap> writeEpisodeIngest(
           JsonMap entry, Invocation invocation, String requestKey) =>
-      _transaction((tx) async {
+      _filesChanged((changed) => _transaction((tx) async {
         final fileId = entry['fileId'] as String;
         final create = entry['create'] as JsonMap?;
         var episodeId = entry['episodeId'] as String;
         var releaseId = entry['releaseId'] as String;
         final guard = await ingestGuard(tx,
             episodeId: create == null ? episodeId : null,
-            releaseId: create == null ? null : releaseId,
+            releaseId: releaseId,
             fileId: fileId);
         if (guard != entry['guard']) {
           throw const Failure(FailureCode.conflict,
               'The episode, its release or the file changed while this entry was prepared; preview again with a new requestId.');
         }
+        // The file's content changed since it was indexed: re-indexed here,
+        // so its old identities are revoked only together with this write.
+        JsonMap? contentChange;
+        if (entry['reindex'] case final JsonMap reindex) {
+          contentChange =
+              await _contentChanged(tx, fileId, reindex['probe'] as JsonMap);
+          changed.add({'fileId': fileId, 'path': reindex['path']});
+        }
+        final contentRevoked =
+            (contentChange?['revokedFileBindings'] as List? ?? const [])
+                .cast<String>();
         final localOnly = entry['localOnly'] == true;
         final actor = invocation.origin == 'gui' ? 'user' : 'agent';
         final audit = <String, Object?>{
@@ -292,6 +342,8 @@ extension EpisodeIngestStore on IdentityStore {
         final revoked = <JsonMap>[];
         for (final id
             in (entry['revokeFileBindings'] as List? ?? const []).cast<String>()) {
+          // Already revoked with the old content; listed there, not here.
+          if (contentRevoked.contains(id)) continue;
           final rows = await tx.rawQuery(
               'SELECT b.*,o.provider,o.external_id,o.scope AS object_scope FROM media_bindings b '
               'JOIN media_external_objects o ON o.id=b.object_id '
@@ -432,6 +484,88 @@ extension EpisodeIngestStore on IdentityStore {
         final finalEpisode = (await tx
                 .query('media_entities', where: 'id=?', whereArgs: [episodeId]))
             .single;
+        final undo = {
+          'at': now,
+          'episode': {
+            'id': episodeId,
+            'created': create != null,
+            'before': before,
+            'after': {
+              'revision': finalEpisode['revision'],
+              'attributes': decodeMediaJson(finalEpisode['attributes']),
+            },
+            // What the episode holds now: anything added later is content
+            // that undo must not hide or strip.
+            'files': [
+              for (final l in await tx.query('media_file_episodes',
+                  columns: ['file_id'],
+                  where: 'episode_id=?',
+                  whereArgs: [episodeId],
+                  orderBy: 'file_id'))
+                l['file_id']
+            ],
+            'bindings': [
+              for (final b in await tx.query('media_bindings',
+                  columns: ['id'],
+                  where: "entity_id=? AND status='accepted'",
+                  whereArgs: [episodeId],
+                  orderBy: 'id'))
+                b['id']
+            ],
+          },
+          'episodeBindings': [
+            for (final b in episodeBindings.values)
+              if (b['created'] == true) b['bindingId']
+          ],
+          'fileBindings': added,
+          'revokedFileBindings': [for (final b in revoked) b['id']],
+          'prunedLinks': pruned,
+          'link': {'before': linkBefore, 'after': linkAfter},
+          'danmakuBindings': danmaku,
+          if (wanted != null)
+            'release': {
+              'id': releaseId,
+              'created': true,
+              'bindings': [
+                for (final b in releaseBindings.values) b['bindingId']
+              ],
+            },
+          'file': {
+            'id': fileId,
+            'bindingRevisionBefore': bindingRevisionBefore,
+            'bindingRevisionAfter': bindingRevision,
+          },
+          // Facts only: a content change is not reverted by undo.
+          if (contentChange != null) 'contentChange': contentChange,
+        };
+        // The undo record commits with the entry it reverts.
+        final receipt = (await tx.query('media_binding_operations',
+                where: 'id=?', whereArgs: [requestKey]))
+            .firstOrNull;
+        if (receipt == null) {
+          throw const Failure(FailureCode.internal,
+              'The ingest receipt was not recorded before its entries.');
+        }
+        final recorded = decodeMediaJson(receipt['result']);
+        await tx.update(
+            'media_binding_operations',
+            {
+              'result': jsonEncode({
+                ...recorded,
+                'entries': [
+                  ...(recorded['entries'] as List),
+                  {
+                    'index': entry['index'],
+                    'status': 'written',
+                    'episodeId': episodeId,
+                    'fileId': fileId,
+                    'undo': undo,
+                  }
+                ],
+              })
+            },
+            where: 'id=?',
+            whereArgs: [requestKey]);
         return {
           'episodeId': episodeId,
           'releaseId': releaseId,
@@ -450,42 +584,10 @@ extension EpisodeIngestStore on IdentityStore {
             'after': decodeMediaJson(finalEpisode['attributes']),
           },
           if (projection != null) 'classicProjection': projection,
-          'undo': {
-            'at': now,
-            'episode': {
-              'id': episodeId,
-              'created': create != null,
-              'before': before,
-              'after': {
-                'revision': finalEpisode['revision'],
-                'attributes': decodeMediaJson(finalEpisode['attributes']),
-              },
-            },
-            'episodeBindings': [
-              for (final b in episodeBindings.values)
-                if (b['created'] == true) b['bindingId']
-            ],
-            'fileBindings': added,
-            'revokedFileBindings': [for (final b in revoked) b['id']],
-            'prunedLinks': pruned,
-            'link': {'before': linkBefore, 'after': linkAfter},
-            'danmakuBindings': danmaku,
-            if (wanted != null)
-              'release': {
-                'id': releaseId,
-                'created': true,
-                'bindings': [
-                  for (final b in releaseBindings.values) b['bindingId']
-                ],
-              },
-            'file': {
-              'id': fileId,
-              'bindingRevisionBefore': bindingRevisionBefore,
-              'bindingRevisionAfter': bindingRevision,
-            },
-          },
+          if (contentChange != null) 'contentChange': contentChange,
+          'undo': undo,
         };
-      });
+      }), via: 'episode_ingest');
 
   /// Reverts the written entries of one ingest receipt in one transaction,
   /// refusing when anything they wrote has changed since.
@@ -556,6 +658,19 @@ extension EpisodeIngestStore on IdentityStore {
               fileAttrs['bindingRevision'] != file['bindingRevisionAfter']) {
             throw Failure(FailureCode.conflict,
                 'Entry ${entry['index']} changed after the ingest (episode, its identities, the file link or file bindings); nothing was undone.');
+          }
+          // Content added since depends on what this entry made: a removed
+          // episode or season would hide it, a reverted episode would lose
+          // the identities it was attached through.
+          if (changed ||
+              (undo['episodeBindings'] as List).isNotEmpty ||
+              release != null) {
+            final later = await _addedSinceIngest(tx, undo, fileId);
+            if (later.isNotEmpty) {
+              throw Failure(FailureCode.conflict,
+                  'Entry ${entry['index']}: files, identities or episodes were added after the ingest to the episode or season it would revert; undo or move those first. Nothing was undone.',
+                  details: {'index': entry['index'], 'addedSince': later});
+            }
           }
           final revokedRows = <JsonMap>[];
           for (final id in created) {
@@ -682,4 +797,71 @@ extension EpisodeIngestStore on IdentityStore {
             {'id': key, 'fingerprint': fingerprint, 'result': jsonEncode(result)});
         return result;
       });
+
+  /// What was attached after an ingest entry to the episode it wrote and the
+  /// season it created: other files, identities and episodes.
+  Future<List<JsonMap>> _addedSinceIngest(
+      DatabaseExecutor tx, JsonMap undo, String fileId) async {
+    final episode = undo['episode'] as JsonMap;
+    final episodeId = episode['id'] as String;
+    final created = episode['created'] == true;
+    final later = <JsonMap>[];
+    // Receipts recorded before the episode's files and identities were kept
+    // know only what the entry itself wrote on an episode it created.
+    final files = (episode['files'] as List?)?.toSet() ??
+        (created ? {fileId} : null);
+    if (files != null) {
+      final added = [
+        for (final l in await tx.query('media_file_episodes',
+            columns: ['file_id'],
+            where: 'episode_id=?',
+            whereArgs: [episodeId],
+            orderBy: 'file_id'))
+          if (!files.contains(l['file_id'])) l['file_id']
+      ];
+      if (added.isNotEmpty) later.add({'episodeId': episodeId, 'files': added});
+    }
+    final identities = (episode['bindings'] as List?)?.toSet() ??
+        (created ? (undo['episodeBindings'] as List).toSet() : null);
+    if (identities != null) {
+      final added = [
+        for (final b in await tx.query('media_bindings',
+            columns: ['id'],
+            where: "entity_id=? AND status='accepted'",
+            whereArgs: [episodeId],
+            orderBy: 'id'))
+          if (!identities.contains(b['id'])) b['id']
+      ];
+      if (added.isNotEmpty) {
+        later.add({'episodeId': episodeId, 'bindings': added});
+      }
+    }
+    if (undo['release'] case final JsonMap release) {
+      final releaseId = release['id'] as String;
+      final episodes = [
+        for (final e in await tx.query('media_entities',
+            columns: ['id', 'attributes'],
+            where: "kind='episode' AND parent_id=? AND id!=?",
+            whereArgs: [releaseId, episodeId],
+            orderBy: 'id'))
+          if (decodeMediaJson(e['attributes'])['removed'] != true) e['id']
+      ];
+      if (episodes.isNotEmpty) {
+        later.add({'releaseId': releaseId, 'episodes': episodes});
+      }
+      final own = (release['bindings'] as List).toSet();
+      final bindings = [
+        for (final b in await tx.query('media_bindings',
+            columns: ['id'],
+            where: "entity_id=? AND status='accepted'",
+            whereArgs: [releaseId],
+            orderBy: 'id'))
+          if (!own.contains(b['id'])) b['id']
+      ];
+      if (bindings.isNotEmpty) {
+        later.add({'releaseId': releaseId, 'bindings': bindings});
+      }
+    }
+    return later;
+  }
 }

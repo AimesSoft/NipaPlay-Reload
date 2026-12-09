@@ -42,12 +42,17 @@ const _ingestDescription =
     '(ours / the source\'s / ref) — the split-cour case where Dandanplay says 13 and we say season 2 episode 1. '
     'Without releaseId, create goes to the release holding create.season (or the only release); a season the work does not '
     'have is created only when you ask with create.release {season, title?, sources?}. '
-    'Without expectedPlan nothing is written: the preview lists facts — the file (path existence, locations, current links and '
-    'bindings with relation/scope/source/boundBy), the work and its releases with their seasons and source objects, every '
+    'Without expectedPlan nothing is written: the preview lists facts — the file (path existence, size and modifiedAt, '
+    'changedSinceIndexed, locations, current links and bindings with relation/scope/source/boundBy), the work and its '
+    'releases with their seasons and source objects, every '
     'episode of the target release (number, localOnly, file relations, file locations and existence, bound refs), episodes '
     'with the same number, where each ref is already bound, and the writes below with problems the host invariants would '
-    'refuse (one season, one release). With the returned expectedPlan each entry, independently: indexes the file only if it '
-    'is not indexed (re-indexes when its content changed); never moves or renames it; fetches every given ref and saves the '
+    'refuse (one season, one release). With the returned expectedPlan each entry, independently: requires the file\'s size '
+    'and modifiedAt unchanged '
+    'since the preview, up to its write; indexes the file only if it is not indexed; a file whose content changed since it was '
+    'indexed is re-indexed in the transaction of the entry\'s write, which revokes the explicit bindings of the old content '
+    'and the links they held, as a scan does (listed as contentChange; undo keeps them revoked), and is not re-indexed when '
+    'the entry writes nothing; never moves or renames it; fetches every given ref and saves the '
     'snapshot; binds each fetched ref to the episode as bind_batch\'s catalogue path does (relation exact, catalogue scope '
     'carrying the source\'s numbering); creates a new episode in that path\'s shape (ID episode-<hash of the first fetched '
     'ref>; title/type/order from the record, season/number ours); turns a local catalogue episode that now has source '
@@ -58,8 +63,10 @@ const _ingestDescription =
     'replaceFileBindingIds or set replaceFileBindings:true (explicit bindings only). Work identities are not written. '
     'Returns per entry and per ref what was written, then reads back facts: file locations and whether each path exists, '
     'the episode\'s identities, title/overview/still with their sources, sourceCoverage and ui_facts-style missing groups. '
-    'requestId is per calling origin; the same input replays the receipt with a fresh readback. media.library.undo_ingest '
-    'reverts a receipt, including a season it created.';
+    'requestId is per calling origin; the same input replays the receipt with a fresh readback, other input under it is '
+    'refused. Each entry records its undo in the receipt in the transaction of its write: an ingest that stopped midway '
+    'replays with interrupted:true and the entries it wrote. media.library.undo_ingest reverts a receipt, including a season '
+    'it created.';
 
 final class EpisodeIngestCapability implements Capability {
   EpisodeIngestCapability(MediaService service)
@@ -135,9 +142,11 @@ final class EpisodeIngestCapability implements Capability {
                     'Revert the written entries of one media.library.ingest_episodes receipt (same calling origin): revoke the '
                     'bindings it created on episodes and files, restore file bindings it replaced and the links they held, '
                     'restore the file link and the episode\'s previous attributes (a local catalogue episode becomes local '
-                    'again; an episode it created becomes a removed tombstone), with danmaku pools following the episode '
-                    'revision. Refuses the whole undo when any of those changed afterwards. Snapshots and files remain; '
-                    'requestId is idempotent per origin.',
+                    'again; an episode or season it created becomes a removed tombstone), with danmaku pools following the '
+                    'episode revision. Refuses the whole undo '
+                    'when any of those changed afterwards, or when files, identities or episodes were added afterwards to an '
+                    'episode or season it would remove or revert (addedSince lists them; undo those first). Bindings a content '
+                    'change revoked stay revoked. Snapshots and files remain; requestId is idempotent per origin.',
                 effect: Effect.write,
                 input: ObjectSchema({
                   'ingestRequestId': _text,
@@ -165,6 +174,32 @@ final class EpisodeIngest {
   static String operationKey(String origin, Object? requestId) =>
       stableMediaId('media.library.ingest_episodes', [origin, requestId]);
 
+  /// Ingests writing their entries in this process, by database and key.
+  static final _committing = <String>{};
+  String _running(String key) => '${_db.path}\u0000$key';
+
+  /// A stored receipt: complete, or the entries written before the ingest
+  /// stopped. One still being written is not replayed.
+  Future<JsonMap> _replay(String key, JsonMap saved) async {
+    final stopped = saved['mode'] == 'committing';
+    if (stopped && _committing.contains(_running(key))) {
+      throw const Failure(FailureCode.conflict,
+          'An ingest with this requestId is being written now; replay the same input after it returns.');
+    }
+    return _public({
+      ...saved,
+      'replayed': true,
+      if (stopped) ...{
+        'interrupted': true,
+        'note':
+            'The ingest stopped before every entry was processed. entries lists the ones written, each with its undo record; '
+            'media.library.undo_ingest reverts them. Ingest the remaining files with a new requestId.',
+      },
+      'entries':
+          await _withReadback((saved['entries'] as List).cast<JsonMap>()),
+    });
+  }
+
   Future<JsonMap> run(JsonMap input, Invocation invocation) async {
     _facts = LibraryFacts(store);
     final request = {...input}..remove('expectedPlan');
@@ -184,14 +219,7 @@ final class EpisodeIngest {
     final key = operationKey(invocation.origin, request['requestId']);
     final fingerprint = stableMediaId('input', request);
     final saved = await store.operation(key, fingerprint);
-    if (saved != null) {
-      return _public({
-        ...saved,
-        'replayed': true,
-        'entries': await _withReadback(
-            (saved['entries'] as List).cast<JsonMap>()),
-      });
-    }
+    if (saved != null) return _replay(key, saved);
     final plans = <JsonMap>[];
     for (var i = 0; i < entries.length; i++) {
       try {
@@ -255,46 +283,72 @@ final class EpisodeIngest {
           'The ingest preview is stale (the file, episodes or bindings changed); preview again.');
     }
     final language = request['language'] as String? ?? 'zh-CN';
-    final results = <JsonMap>[];
-    for (final plan in plans) {
-      final index = plan['index'];
-      if (plan['error'] != null || (plan['problems'] as List).isNotEmpty) {
-        results.add({
-          'index': index,
-          'status': 'not_written',
-          if (plan['error'] != null) 'error': plan['error'],
-          if (plan['problems'] != null) 'problems': plan['problems'],
-        });
-        continue;
-      }
-      try {
-        results.add(await _commitEntry(plan, request, key, invocation, language));
-      } on Failure catch (error) {
-        results.add({'index': index, 'status': 'failed', 'error': error.toJson()});
-      } on DatabaseException catch (error) {
-        results.add({
-          'index': index,
-          'status': 'failed',
-          'error': Failure(FailureCode.internal, error.toString()).toJson()
-        });
-      }
+    final running = _running(key);
+    if (!_committing.add(running)) {
+      throw const Failure(FailureCode.conflict,
+          'An ingest with this requestId is being written now; replay the same input after it returns.');
     }
+    final JsonMap? stored;
+    final results = <JsonMap>[];
     final receipt = <String, Object?>{
       'mode': 'committed',
       'requestId': request['requestId'],
-      'committedAt': DateTime.now().toUtc().toIso8601String(),
       'atomic': false,
       'entries': results,
     };
-    await _db.insert('media_binding_operations',
-        {'id': key, 'fingerprint': fingerprint, 'result': jsonEncode(receipt)},
-        conflictAlgorithm: ConflictAlgorithm.ignore);
+    try {
+      // The receipt exists before the first entry writes; each entry adds
+      // its undo record in its own transaction.
+      stored = await store.beginEpisodeIngest(
+          key, fingerprint, request['requestId']);
+      if (stored == null) {
+        for (final plan in plans) {
+          results.add(
+              await _commitPlan(plan, request, key, invocation, language));
+        }
+        receipt['committedAt'] = DateTime.now().toUtc().toIso8601String();
+        await _db.update(
+            'media_binding_operations', {'result': jsonEncode(receipt)},
+            where: 'id=?', whereArgs: [key]);
+      }
+    } finally {
+      _committing.remove(running);
+    }
+    if (stored != null) return _replay(key, stored);
     _facts = LibraryFacts(store);
     return _public({...receipt, 'entries': await _withReadback(results)});
   }
 
+  Future<JsonMap> _commitPlan(JsonMap plan, JsonMap request, String key,
+      Invocation invocation, String language) async {
+    final index = plan['index'];
+    if (plan['error'] != null || (plan['problems'] as List).isNotEmpty) {
+      return {
+        'index': index,
+        'status': 'not_written',
+        if (plan['error'] != null) 'error': plan['error'],
+        if (plan['problems'] != null) 'problems': plan['problems'],
+      };
+    }
+    try {
+      return await _commitEntry(plan, request, key, invocation, language);
+    } on Failure catch (error) {
+      return {'index': index, 'status': 'failed', 'error': error.toJson()};
+    } on DatabaseException catch (error) {
+      return {
+        'index': index,
+        'status': 'failed',
+        'error': Failure(FailureCode.internal, error.toString()).toJson()
+      };
+    }
+  }
+
   Future<JsonMap> undo(JsonMap input, Invocation invocation) async {
     final ingestKey = operationKey(invocation.origin, input['ingestRequestId']);
+    if (_committing.contains(_running(ingestKey))) {
+      throw const Failure(FailureCode.conflict,
+          'This ingest is still writing its entries; undo it after it returns.');
+    }
     final key = stableMediaId(
         'media.library.undo_ingest', [invocation.origin, input['requestId']]);
     final result = await service.mutate(() => store.undoEpisodeIngest(
@@ -733,6 +787,7 @@ final class EpisodeIngest {
         if (authorization != null) 'authorizationError': authorization,
         'fileId': fileId,
         'indexed': fileId != null,
+        ...await _content(exists ? path : null, fileId),
         ...await _facts.fileState(fileId),
       };
     }
@@ -746,12 +801,36 @@ final class EpisodeIngest {
       for (final l in (state['locations'] as List).cast<JsonMap>())
         if (l['exists'] == true) l
     ];
+    final path = here.firstOrNull?['locator'] as String?;
     return {
       'fileId': id,
       'indexed': true,
-      'path': here.firstOrNull?['locator'],
+      'path': path,
       'exists': here.isNotEmpty,
+      ...await _content(path, id),
       ...state,
+    };
+  }
+
+  /// The file's size and modification time as it is now, which the commit
+  /// requires unchanged, and whether they differ from what was indexed (the
+  /// commit then re-indexes it).
+  Future<JsonMap> _content(String? path, String? fileId) async {
+    if (path == null) return const {};
+    final stat = await File(path).stat();
+    if (stat.type == FileSystemEntityType.notFound) return const {};
+    final size = stat.size;
+    final modifiedAt = stat.modified.toUtc().toIso8601String();
+    final probe = fileId == null
+        ? null
+        : ((await store.entity(fileId))['attributes'] as JsonMap)['probe']
+            as JsonMap?;
+    return {
+      'size': size,
+      'modifiedAt': modifiedAt,
+      if (probe != null && !isLocationOnlyMediaProbe(probe))
+        'changedSinceIndexed':
+            probe['size'] != size || probe['modifiedAt'] != modifiedAt,
     };
   }
 
@@ -765,21 +844,40 @@ final class EpisodeIngest {
     final target = plan['target'] as JsonMap;
     final localOnly = entry['localOnly'] == true;
 
-    // 1. The file: indexed only when it is not; re-indexed when it changed.
+    // 1. The file: indexed only when it is not. It must be the file the
+    // preview saw: same size and modification time.
+    final locator = file['canonicalPath'] as String? ?? file['path'] as String;
+    void unchanged(JsonMap probe) {
+      if (probe['size'] != file['size'] ||
+          probe['modifiedAt'] != file['modifiedAt']) {
+        throw const Failure(FailureCode.conflict,
+            'The file changed after the preview (size or modification time); preview again with a new requestId.');
+      }
+    }
+
     var fileId = file['fileId'] as String?;
     var indexing = 'already_indexed';
+    // A changed file is re-indexed in the transaction that writes the entry,
+    // so its old identities are revoked only together with that write.
+    JsonMap? reindex;
     if (fileId == null) {
-      fileId = await service.index(file['canonicalPath'] as String,
-          via: 'episode_ingest');
+      fileId = await service.index(locator, via: 'episode_ingest');
       indexing = 'indexed';
+      unchanged(((await store.entity(fileId))['attributes'] as JsonMap)['probe']
+          as JsonMap);
     } else {
       final row = await store.entity(fileId);
       final stored = (row['attributes'] as JsonMap)['probe'] as JsonMap? ?? const {};
-      final locator = file['canonicalPath'] as String? ?? file['path'] as String;
       final fresh = await service.probe(locator, includeDuration: false);
-      if (isLocationOnlyMediaProbe(stored) ||
-          ['size', 'modifiedAt', 'headMd5'].any((k) => fresh[k] != stored[k])) {
+      unchanged(fresh);
+      if (isLocationOnlyMediaProbe(stored)) {
+        // Never probed: nothing of its content is recorded to change.
         fileId = await service.index(locator, via: 'episode_ingest');
+        indexing = 'indexed';
+      } else if (probeContentChanged(stored, fresh)) {
+        final probe = await service.probe(locator);
+        unchanged(probe);
+        reindex = {'probe': probe, 'path': locator};
         indexing = 'reindexed_changed_content';
       }
     }
@@ -788,7 +886,7 @@ final class EpisodeIngest {
     var episodeId = (plan['writes'] as JsonMap)['episodeId'] as String;
     final guard = await store.ingestGuard(_db,
         episodeId: create ? null : episodeId,
-        releaseId: create ? releaseId : null,
+        releaseId: releaseId,
         fileId: fileId);
 
     // 2. Each given ref from its provider; failures are facts, not fallbacks.
@@ -865,9 +963,10 @@ final class EpisodeIngest {
         'index': index,
         'status': 'not_written',
         'fileId': fileId,
-        'fileIndexing': indexing,
+        'fileIndexing': reindex != null ? 'changed_content_not_reindexed' : indexing,
         'why':
-            'No given ref returned a record and the episode has no source identity, so there is no identity to bind; nothing but file indexing was written.',
+            'No given ref returned a record and the episode has no source identity, so there is no identity to bind. '
+            'Nothing was written but indexing a file that was not indexed; a changed file keeps its bindings and links until it is re-indexed.',
         'sources': sourceResults(),
       };
     }
@@ -894,7 +993,15 @@ final class EpisodeIngest {
         }
       }
     }
-    final written = await service.mutate(() => store.writeEpisodeIngest({
+    final written = await service.mutate(() async {
+      // Replaced while the refs were fetched: not the previewed file.
+      final now = await File(locator).stat();
+      unchanged({
+        'size': now.size,
+        'modifiedAt': now.modified.toUtc().toIso8601String()
+      });
+      return store.writeEpisodeIngest({
+          'index': index,
           'fileId': fileId,
           'episodeId': episodeId,
           'releaseId': releaseId,
@@ -916,9 +1023,11 @@ final class EpisodeIngest {
           'records': [for (final r in records) r.toJson()],
           'storedRecords': storedRecords,
           'revokeFileBindings': (plan['writes'] as JsonMap)['revokeFileBindings'],
+          if (reindex != null) 'reindex': reindex,
           'reason': entry['reason'] ?? request['reason'],
           'evidence': entry['evidence'],
-        }, invocation, key));
+        }, invocation, key);
+    });
     // Our season and number against each source's numbering: facts only;
     // the source's stays in its binding and changes nothing here.
     final ours = (written['attributes'] as Map)['after'] as Map;
@@ -976,6 +1085,8 @@ final class EpisodeIngest {
       'sources': sourceResults(written),
       'fileBindings': written['fileBindings'],
       'revokedFileBindings': written['revokedFileBindings'],
+      if (written['contentChange'] != null)
+        'contentChange': written['contentChange'],
       'attributes': written['attributes'],
       if (numbering.isNotEmpty) 'numberingDifferences': numbering,
       if (written['classicProjection'] != null || delivery != null)

@@ -47,6 +47,10 @@ JsonMap _identityOnlyMetadataReceipt(JsonMap ref) => {
 bool isLocationOnlyMediaProbe(JsonMap probe) =>
     probe.keys.every((key) => key == 'legacy');
 
+/// Whether [fresh] read other content than the [stored] probe recorded.
+bool probeContentChanged(JsonMap stored, JsonMap fresh) =>
+    ['size', 'modifiedAt', 'headMd5'].any((key) => stored[key] != fresh[key]);
+
 final class IdentityStore {
   IdentityStore(this.database, this.ownerDeviceId);
   final Database database;
@@ -226,43 +230,9 @@ final class IdentityStore {
                     },
                     where: 'id = ?',
                     whereArgs: [fileId]);
-              } else if ([
-                'size',
-                'modifiedAt',
-                'headMd5'
-              ].any((key) => (attrs['probe'] as JsonMap)[key] != probe[key])) {
-                final dandanplay = await tx.rawQuery(
-                    'SELECT b.relation,o.external_id,o.scope AS object_scope FROM media_bindings b JOIN media_external_objects o ON o.id=b.object_id WHERE b.entity_id = ? AND b.status = ? AND o.provider = ? AND b.source!=\'classic_match\'',
-                    [fileId, 'accepted', 'dandanplay']);
-                final bindingRevision = (attrs['bindingRevision'] as int) + 1;
-                await tx.update(
-                    'media_entities',
-                    {
-                      'revision': (file['revision'] as int) + 1,
-                      'attributes': jsonEncode({
-                        ...attrs,
-                        'probe': probe,
-                        'bindingRevision': bindingRevision
-                      })
-                    },
-                    where: 'id = ?',
-                    whereArgs: [fileId]);
-                final revoked = await tx.query('media_bindings', columns: ['id'],
-                    where: "entity_id=? AND status='accepted' AND source!='classic_match'",
-                    whereArgs: [fileId]);
-                await tx.update('media_bindings', {'status': 'revoked'},
-                    where:
-                        'entity_id = ? AND status = ? AND source!=\'classic_match\'',
-                    whereArgs: [fileId, 'accepted']);
-                for (final binding in revoked) {
-                  await _audit(tx, binding['id'] as String,
-                      {'reason': 'File content changed after indexing.'},
-                      Invocation(origin: 'application'), event: 'unbind');
-                }
-                await _pruneFileLinks(tx, fileId);
-                await _queueFileProjection(
-                    tx, fileId, (file['revision'] as int) + 1, bindingRevision,
-                    removed: dandanplay);
+              } else if (probeContentChanged(
+                  attrs['probe'] as JsonMap, probe)) {
+                await _contentChanged(tx, fileId, probe);
               }
               await tx.update(
                   'media_entities',
@@ -298,6 +268,58 @@ final class IdentityStore {
             added.add({'fileId': id, 'path': locator});
             return id;
           }), via: via);
+
+  /// The file at its location now has other content than its stored probe
+  /// records: the probe and revisions change, and the explicit identities
+  /// the old content held are revoked with the links they supported.
+  /// Returns the revoked binding IDs and the removed links.
+  Future<JsonMap> _contentChanged(
+      DatabaseExecutor tx, String fileId, JsonMap probe) async {
+    final file = await entity(fileId, db: tx);
+    final attrs = file['attributes'] as JsonMap;
+    final dandanplay = await tx.rawQuery(
+        'SELECT b.relation,o.external_id,o.scope AS object_scope FROM media_bindings b JOIN media_external_objects o ON o.id=b.object_id WHERE b.entity_id = ? AND b.status = ? AND o.provider = ? AND b.source!=\'classic_match\'',
+        [fileId, 'accepted', 'dandanplay']);
+    final bindingRevision = (attrs['bindingRevision'] as int) + 1;
+    await tx.update(
+        'media_entities',
+        {
+          'revision': (file['revision'] as int) + 1,
+          'attributes': jsonEncode(
+              {...attrs, 'probe': probe, 'bindingRevision': bindingRevision})
+        },
+        where: 'id = ?',
+        whereArgs: [fileId]);
+    final revoked = await tx.query('media_bindings', columns: ['id'],
+        where: "entity_id=? AND status='accepted' AND source!='classic_match'",
+        whereArgs: [fileId]);
+    await tx.update('media_bindings', {'status': 'revoked'},
+        where: 'entity_id = ? AND status = ? AND source!=\'classic_match\'',
+        whereArgs: [fileId, 'accepted']);
+    for (final binding in revoked) {
+      await _audit(tx, binding['id'] as String,
+          {'reason': 'File content changed after indexing.'},
+          Invocation(origin: 'application'), event: 'unbind');
+    }
+    final links = await tx.query('media_file_episodes',
+        where: 'file_id=?', whereArgs: [fileId], orderBy: 'episode_id');
+    await _pruneFileLinks(tx, fileId);
+    final kept = {
+      for (final l in await tx.query('media_file_episodes',
+          columns: ['episode_id'], where: 'file_id=?', whereArgs: [fileId]))
+        l['episode_id']
+    };
+    await _queueFileProjection(
+        tx, fileId, (file['revision'] as int) + 1, bindingRevision,
+        removed: dandanplay);
+    return {
+      'revokedFileBindings': [for (final b in revoked) b['id']],
+      'prunedLinks': [
+        for (final l in links)
+          if (!kept.contains(l['episode_id'])) l
+      ],
+    };
+  }
 
   /// Keeps the streams [probe] read of a file scanned before streams were
   /// kept, when it is still the file that was scanned (same size, time and

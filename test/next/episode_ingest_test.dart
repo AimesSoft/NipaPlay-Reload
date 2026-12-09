@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -622,5 +623,299 @@ void main() {
     });
     expect((await attributes(release))['removed'], true);
     expect(await bindings(release), isEmpty);
+  });
+
+  Future<Outcome<JsonEncodable>> invoke(String id, JsonMap input) =>
+      f.harness.invokeJson(id, input, Invocation(origin: 'mcp'));
+
+  Future<JsonMap> undoIngest(String ingestRequestId, String requestId) =>
+      f.call('media.library.undo_ingest', {
+        'ingestRequestId': ingestRequestId,
+        'requestId': requestId,
+        'reason': '撤回测试'
+      });
+
+  Future<Failure> refusedUndo(String ingestRequestId, String requestId) async {
+    final outcome = await invoke('media.library.undo_ingest', {
+      'ingestRequestId': ingestRequestId,
+      'requestId': requestId,
+      'reason': '撤回测试'
+    });
+    expect(outcome, isA<Failed>(), reason: jsonEncode(outcome.toEnvelope()));
+    return (outcome as Failed).failure;
+  }
+
+  test('an entry written before the ingest stops keeps its undo record',
+      () async {
+    // The second entry's fetch ends the call the way a stopped host would.
+    f.dandanplay.handlers['/api/v2/bangumi/7001'] =
+        (_) => throw StateError('host stopped');
+    final input = request('stopped', [
+      {
+        'path': await downloaded('ep2.mkv'),
+        'workId': workId,
+        'create': {'number': '2'},
+        'sources': [mediaEpisodeRef(2)]
+      },
+      {
+        'path': await downloaded('ep3.mkv'),
+        'workId': workId,
+        'create': {'number': '3'},
+        'sources': [dandanplay2]
+      },
+    ]);
+    final preview = await f.call('media.library.ingest_episodes', input);
+    final stopped = await invoke('media.library.ingest_episodes',
+        {...input, 'expectedPlan': preview['expectedPlan']});
+    expect(stopped, isA<Failed>(), reason: jsonEncode(stopped.toEnvelope()));
+    final episodeId = stableMediaId('episode', mediaEpisodeRef(2));
+    expect((await attributes(episodeId))['removed'], isNot(true));
+    final undone = await undoIngest('stopped', 'undo-stopped');
+    expect(undone['undone'], true, reason: jsonEncode(undone));
+    expect((await attributes(episodeId))['removed'], true);
+    expect(await bindings(episodeId), isEmpty);
+    final replay = await f.call('media.library.ingest_episodes', input);
+    expect(replay['interrupted'], true, reason: jsonEncode(replay));
+    expect([for (final e in (replay['entries'] as List).cast<Map>()) e['status']],
+        ['written']);
+  });
+
+  test('another commit under a requestId being committed is refused, not dropped',
+      () async {
+    final first = request('shared-id', [
+      {
+        'path': await downloaded('ep2.mkv'),
+        'workId': workId,
+        'create': {'number': '2'},
+        'sources': [mediaEpisodeRef(2)]
+      }
+    ]);
+    final second = request('shared-id', [
+      {
+        'path': await downloaded('ep3.mkv'),
+        'workId': workId,
+        'create': {'number': '3'},
+        'sources': [dandanplay2]
+      }
+    ]);
+    final firstPlan = (await f.call('media.library.ingest_episodes', first))[
+        'expectedPlan'];
+    final secondPlan = (await f.call('media.library.ingest_episodes', second))[
+        'expectedPlan'];
+    f.tmdb
+      ..entered = Completer()
+      ..release = Completer();
+    final running = invoke('media.library.ingest_episodes',
+        {...first, 'expectedPlan': firstPlan});
+    await f.tmdb.entered!.future;
+    final refused = await invoke('media.library.ingest_episodes',
+        {...second, 'expectedPlan': secondPlan});
+    f.tmdb.release!.complete();
+    final committed = await running;
+    expect(committed, isA<Completed>(),
+        reason: jsonEncode(committed.toEnvelope()));
+    expect(refused, isA<Failed>(), reason: jsonEncode(refused.toEnvelope()));
+    expect((refused as Failed).failure.code, FailureCode.conflict);
+    expect(await bindings(stableMediaId('episode', dandanplay2)), isEmpty);
+    final undone = await undoIngest('shared-id', 'undo-shared');
+    expect([for (final e in (undone['entries'] as List).cast<Map>()) e['episode']],
+        ['removed']);
+  });
+
+  // A file bound to episode 1 whose download was then replaced at the same
+  // path; the entry names that binding to be replaced.
+  Future<(String, String, JsonMap)> changedFile() async {
+    final path = '${f.media.path}/ep2.mkv';
+    final fileId = await f.file('ep2.mkv');
+    await f.call('media.identity.bind_batch', {
+      'requestId': 'wrong-episode',
+      'entries': [tmdbBinding(fileId)]
+    });
+    final existing = (await f.identities.database.query('media_bindings',
+            where: "entity_id=? AND status='accepted'", whereArgs: [fileId]))
+        .single['id'] as String;
+    await File(path).writeAsString('the second, complete download of ep2');
+    return (
+      fileId,
+      existing,
+      <String, Object?>{
+        'path': path,
+        'workId': workId,
+        'create': {'number': '2'},
+        'sources': [mediaEpisodeRef(2)],
+        'replaceFileBindingIds': [existing],
+      }
+    );
+  }
+
+  test('a changed file whose entry writes nothing keeps its bindings and links',
+      () async {
+    final (fileId, _, entry) = await changedFile();
+    f.tmdb.handlers['/3/tv/9001/season/1/episode/2'] = (_) => throw ProviderRetry(
+        'tmdb',
+        DateTime.now().toUtc().add(const Duration(seconds: 30)),
+        'Network unavailable.');
+    final failed = single(await ingest('changed-offline', [entry]));
+    expect(failed['status'], 'not_written', reason: jsonEncode(failed));
+    expect(await relation(fileId, normalEpisodeId), 'exact');
+    expect([for (final b in await bindings(fileId)) b['status']], ['accepted']);
+  });
+
+  test('a changed file is re-indexed in the transaction of the entry\'s write',
+      () async {
+    final (fileId, existing, entry) = await changedFile();
+    final written = single(await ingest('changed', [entry]));
+    expect(written['status'], 'written', reason: jsonEncode(written));
+    expect(written['fileIndexing'], 'reindexed_changed_content');
+    expect((written['contentChange'] as Map)['revokedFileBindings'], [existing]);
+    expect(await relation(fileId, normalEpisodeId), isNull);
+    expect(await relation(fileId, written['episodeId'] as String), 'exact');
+    final undone = await undoIngest('changed', 'undo-changed');
+    expect(undone['undone'], true, reason: jsonEncode(undone));
+    // The old content's binding stays revoked, as a scan would leave it.
+    expect(await bindings(fileId), isEmpty);
+  });
+
+  test('a file replaced after the preview is not bound', () async {
+    final path = await downloaded('ep2.mkv');
+    final input = request('replaced', [
+      {
+        'path': path,
+        'workId': workId,
+        'create': {'number': '2'},
+        'sources': [mediaEpisodeRef(2)]
+      }
+    ]);
+    final preview = await f.call('media.library.ingest_episodes', input);
+    await File(path).writeAsString('another file now sits at this path');
+    final outcome = await invoke('media.library.ingest_episodes',
+        {...input, 'expectedPlan': preview['expectedPlan']});
+    expect(outcome, isA<Failed>(), reason: jsonEncode(outcome.toEnvelope()));
+    expect((outcome as Failed).failure.code, FailureCode.conflict);
+    expect(await bindings(stableMediaId('episode', mediaEpisodeRef(2))), isEmpty);
+  });
+
+  test('a release moved to another work while refs are fetched is not written',
+      () async {
+    await f.call('media.entities.put_batch', {
+      'requestId': 'other-work',
+      'reason': '另一部作品',
+      'entries': [
+        {'entityId': 'work-other', 'kind': 'work', 'title': '另一部'}
+      ]
+    });
+    final input = request('moved', [
+      {
+        'path': await downloaded('ep2.mkv'),
+        'workId': workId,
+        'create': {'number': '2'},
+        'sources': [mediaEpisodeRef(2)]
+      }
+    ]);
+    final preview = await f.call('media.library.ingest_episodes', input);
+    f.tmdb
+      ..entered = Completer()
+      ..release = Completer();
+    final running = f.call('media.library.ingest_episodes',
+        {...input, 'expectedPlan': preview['expectedPlan']});
+    await f.tmdb.entered!.future;
+    final merge = {
+      'sourceWorkId': workId,
+      'targetWorkId': 'work-other',
+      'mappings': <JsonMap>[],
+      'metadataPolicy': 'prefer_target',
+      'requestId': 'merge',
+      'reason': '同一部作品',
+    };
+    final mergePreview = await f.call('media.management.merge_work', merge);
+    expect(mergePreview['canCommit'], true, reason: jsonEncode(mergePreview));
+    await f.call('media.management.merge_work',
+        {...merge, 'expectedPlan': mergePreview['expectedPlan']});
+    expect((await f.identities.entity(releaseId))['parent_id'], 'work-other');
+    f.tmdb.release!.complete();
+    final entry = single(await running);
+    expect(entry['status'], 'failed', reason: jsonEncode(entry));
+    expect((entry['error'] as Map)['code'], 'conflict');
+  });
+
+  test('undo refuses when another file was attached to the episode it created',
+      () async {
+    final first = single(await ingest('first', [
+      {
+        'path': await downloaded('ep2.mkv'),
+        'workId': workId,
+        'create': {'number': '2'},
+        'sources': [mediaEpisodeRef(2)]
+      }
+    ]));
+    final episodeId = first['episodeId'] as String;
+    final later = single(await ingest('later-file', [
+      {
+        'path': await downloaded('ep2-v2.mkv'),
+        'workId': workId,
+        'episodeId': episodeId,
+        'sources': []
+      }
+    ]));
+    expect(later['status'], 'written', reason: jsonEncode(later));
+    final failure = await refusedUndo('first', 'undo-first');
+    expect(failure.code, FailureCode.conflict);
+    expect((await attributes(episodeId))['removed'], isNot(true));
+    // Undoing the later ingest first leaves nothing that depends on it.
+    await undoIngest('later-file', 'undo-later');
+    expect((await undoIngest('first', 'undo-first-again'))['undone'], true);
+    expect((await attributes(episodeId))['removed'], true);
+  });
+
+  test('undo refuses when an episode was added to the season it created',
+      () async {
+    f.tmdb.responses['/3/tv/9001/season/2'] = {
+      'id': 9102,
+      'name': '第 2 季',
+      'season_number': 2,
+      'air_date': '2020-01-01',
+      'episodes': [],
+      'aggregate_credits': {'cast': [], 'crew': []},
+      'external_ids': {'id': 9102},
+    };
+    final written = single(await ingest('season-2', [
+      {
+        'path': await downloaded('s2e01.mkv'),
+        'workId': workId,
+        'create': {
+          'number': '1',
+          'season': 2,
+          'release': {
+            'season': 2,
+            'sources': [
+              {
+                'provider': 'tmdb',
+                'objectType': 'season',
+                'externalId': '9102',
+                'scope': 'tv/9001/season/2'
+              }
+            ]
+          }
+        },
+        'sources': [dandanplay2]
+      }
+    ]));
+    expect(written['status'], 'written', reason: jsonEncode(written));
+    final release = written['releaseId'] as String;
+    final local = single(await ingest('season-2-local', [
+      {
+        'path': await downloaded('s2e02.mkv'),
+        'workId': workId,
+        'create': {'number': '2', 'season': 2},
+        'sources': [],
+        'localOnly': true
+      }
+    ]));
+    expect(local['status'], 'written', reason: jsonEncode(local));
+    expect((await f.identities.entity(local['episodeId'] as String))['parent_id'],
+        release);
+    final failure = await refusedUndo('season-2', 'undo-season-2');
+    expect(failure.code, FailureCode.conflict);
+    expect((await attributes(release))['removed'], isNot(true));
   });
 }
