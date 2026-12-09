@@ -93,7 +93,7 @@ class RemoteProxyDiagnostics {
           log('response id=$id status=${response.statusCode} '
               'headersMs=${watch.elapsedMilliseconds}');
           return response.change(
-              body: response.read().transform(
+              body: response.read().cast<List<int>>().transform(
             StreamTransformer<List<int>, List<int>>.fromHandlers(
               handleError: (error, stack, sink) {
                 log('body-error id=$id ${errorSummary(error)}');
