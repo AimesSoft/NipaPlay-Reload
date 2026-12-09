@@ -18,6 +18,11 @@ class EmbyProvider extends ChangeNotifier {
   String? _errorMessage;
   List<EmbyMediaItem> _mediaItems = [];
   List<EmbyMovieInfo> _movieItems = [];
+
+  /// The server and user [_mediaItems] and [_movieItems] came from: a
+  /// reconnect to the same ones keeps them until a reload replaces them.
+  (String?, String?)? _itemsOwner;
+  (String?, String?) get _owner => (_embyService.serverUrl, _embyService.userId);
   Map<String, EmbyMediaItemDetail> _mediaDetailsCache = {};
   Map<String, EmbyMovieInfo> _movieDetailsCache = {};
   Timer? _notifyTimer;
@@ -181,8 +186,14 @@ class EmbyProvider extends ChangeNotifier {
     _isLoading = false;
     _mediaDetailsCache.clear();
     _movieDetailsCache.clear();
-    _mediaItems = [];
-    _movieItems = [];
+    // Only another server or user, or a disconnect, empties the lists: a
+    // reconnect or validation of the same one (a refresh, a network blip)
+    // keeps them on screen until the reload replaces them (#1184).
+    if (!isConnected || _owner != _itemsOwner) {
+      _mediaItems = [];
+      _movieItems = [];
+      _itemsOwner = isConnected ? _owner : null;
+    }
 
     print('EmbyProvider: 连接状态变化 - isConnected: $isConnected');
     
@@ -222,11 +233,12 @@ class EmbyProvider extends ChangeNotifier {
       );
       if (!current()) return;
       _mediaItems = items;
+      _itemsOwner = _owner;
     } catch (e) {
       if (!current()) return;
+      // A failed refresh keeps what was loaded; the error says why.
       _hasError = true;
       _errorMessage = e.toString();
-      _mediaItems = [];
     } finally {
       if (current()) {
         _isLoading = false;
@@ -249,11 +261,11 @@ class EmbyProvider extends ChangeNotifier {
       final items = await _embyService.getLatestMovies(isCurrent: current);
       if (!current()) return;
       _movieItems = items;
+      _itemsOwner = _owner;
     } catch (e) {
       if (!current()) return;
       _hasError = true;
       _errorMessage = e.toString();
-      _movieItems = [];
     } finally {
       if (current()) {
         _notifyCoalesced();
@@ -314,6 +326,7 @@ class EmbyProvider extends ChangeNotifier {
     await _embyService.disconnect();
     _mediaItems = [];
     _movieItems = [];
+    _itemsOwner = null;
     _mediaDetailsCache = {};
     _movieDetailsCache = {};
   _resetReady();
