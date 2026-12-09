@@ -6,6 +6,25 @@ class MediaServerRequestSuperseded extends StateError {
   MediaServerRequestSuperseded() : super('Media server request superseded');
 }
 
+/// Every selected library failed to load: a refresh that reached nothing,
+/// which must not read as an empty library and replace what is shown (#1184).
+class MediaServerLibrariesUnavailable implements Exception {
+  MediaServerLibrariesUnavailable(this.failed, this.cause);
+  final int failed;
+  final Object cause;
+
+  /// Throws when [attempted] libraries were asked and none of them loaded.
+  /// Some failing still returns what the others loaded.
+  static void check(int attempted, List<Object> failures) {
+    if (attempted > 0 && failures.length >= attempted) {
+      throw MediaServerLibrariesUnavailable(failures.length, failures.last);
+    }
+  }
+
+  @override
+  String toString() => '媒体库暂时无法加载（$failed 个媒体库的请求都失败了）：$cause';
+}
+
 class MediaServerPage<T> {
   const MediaServerPage(this.items, this.ids, this.total);
   final List<T> items;

@@ -730,8 +730,10 @@ class EmbyService extends MediaServerServiceBase
     print(
         'EmbyService: 获取媒体项 - sortBy: $defaultSortBy, sortOrder: $defaultSortOrder');
 
+    final libraries = List<String>.of(_selectedLibraryIds);
+    final failures = <Object>[];
     try {
-      for (final libraryId in List<String>.of(_selectedLibraryIds)) {
+      for (final libraryId in libraries) {
         if (session != (_serverUrl, _userId, _accessToken) ||
             !(isCurrent?.call() ?? true)) {
           return [];
@@ -777,14 +779,19 @@ class EmbyService extends MediaServerServiceBase
 
             allItems.addAll(await _loadItemPages(fullPath, _decodeEmbyMediaPage,
                 isCurrent: isCurrent));
+          } else {
+            failures.add('HTTP ${libraryResponse.statusCode}');
           }
         } on MediaServerRequestSuperseded {
           return [];
         } catch (e, stackTrace) {
+          failures.add(e);
           print('Error fetching Emby items for library $libraryId: $e');
           print('Stack trace: $stackTrace');
         }
       }
+
+      MediaServerLibrariesUnavailable.check(libraries.length, failures);
 
       // 如果服务器端排序失败或需要客户端排序，则进行本地排序
       // 注意：当使用自定义排序时，我们依赖服务器端的排序结果
@@ -811,6 +818,8 @@ class EmbyService extends MediaServerServiceBase
       return allItems;
     } on MediaServerRequestSuperseded {
       return [];
+    } on MediaServerLibrariesUnavailable {
+      rethrow;
     } catch (e, stackTrace) {
       print('Error getting latest media items from Emby: $e');
       print('Stack trace: $stackTrace');
@@ -827,9 +836,11 @@ class EmbyService extends MediaServerServiceBase
     }
 
     List<EmbyMovieInfo> allMovies = [];
+    final libraries = List<String>.of(_selectedLibraryIds);
+    final failures = <Object>[];
 
     // 从每个选中的媒体库获取最新电影
-    for (String libraryId in List<String>.of(_selectedLibraryIds)) {
+    for (String libraryId in libraries) {
       if (session != (_serverUrl, _userId, _accessToken) ||
           !(isCurrent?.call() ?? true)) {
         return [];
@@ -842,10 +853,12 @@ class EmbyService extends MediaServerServiceBase
       } on MediaServerRequestSuperseded {
         return [];
       } catch (e, stackTrace) {
+        failures.add(e);
         print('Error fetching movies for library $libraryId: $e');
         print('Stack trace: $stackTrace');
       }
     }
+    MediaServerLibrariesUnavailable.check(libraries.length, failures);
 
     // 按最近添加日期排序
     allMovies.sort((a, b) => b.dateAdded.compareTo(a.dateAdded));
