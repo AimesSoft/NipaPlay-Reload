@@ -24,4 +24,13 @@ final class SessionStore {
       ON CONFLICT(repository) DO UPDATE SET current_thread=excluded.current_thread''',
         [repository, id, id]);
   }
+
+  /// Makes [id] both the main and the current thread, in place of a main
+  /// thread the runner no longer has.
+  Future<void> replaceMain(String repository, String id) async {
+    await database.rawInsert('''INSERT INTO harness_sessions
+      (repository,main_thread,current_thread) VALUES (?,?,?)
+      ON CONFLICT(repository) DO UPDATE SET main_thread=excluded.main_thread,
+      current_thread=excluded.current_thread''', [repository, id, id]);
+  }
 }

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:nipaplay/services/debug_log_service.dart';
 
 import '../../ui_data/ui_data.dart';
 import '../../util/slicer.dart';
@@ -310,6 +311,15 @@ class NipaChat extends ChangeNotifier {
     rawError.value = ChatFailureEvent(message, turnId: turnId);
   }
 
+  /// What is said when the runner has lost the conversation shown
+  /// ([isMissingThread]) instead of its own words.
+  static const _goneOnOpen = '这段对话的记录找不到了，说点什么就会开始新的对话。';
+  static const _goneOnStart = '这段对话的记录找不到了，新的对话也没能开始。请稍后再试，或从会话菜单新建对话。';
+
+  /// A failure that belongs in the log file above debug level.
+  static void _warn(String message) =>
+      DebugLogService().addWarning(message, tag: 'NextUi');
+
   /// Bumps whenever another session is shown; late results are dropped.
   int _generation = 0;
   final _buffer = <ChatEvent>[];
@@ -362,11 +372,12 @@ class NipaChat extends ChangeNotifier {
       turns = [...parsed, ...kept];
       _elsewhere.removeWhere((_, turn) => turn.threadId == id);
     } catch (error) {
-      debugPrint('[NextUi] thread did not open: $error');
+      _warn('[NextUi] thread did not open: $error');
       if (generation != _generation) return;
       loading = false;
-      trouble = '这段对话没打开，再试一次？';
-      reportError(rawFailureText(error));
+      final gone = isMissingThread(error);
+      trouble = gone ? _goneOnOpen : '这段对话没打开，再试一次？';
+      reportError(gone ? _goneOnOpen : rawFailureText(error));
       _notify();
       return;
     }
@@ -859,6 +870,7 @@ class NipaChat extends ChangeNotifier {
     final generation = _generation;
     final input = _pendingInput ?? '';
     _cancelQueued = false;
+    var renewed = false;
     try {
       while (!_disposed && generation == _generation && !_cancelQueued) {
         final target = await _target();
@@ -876,9 +888,24 @@ class NipaChat extends ChangeNotifier {
           turn.startedAt = DateTime.now();
           _notify();
         }
-        final response = port.busyOn(target)
-            ? null
-            : await port.startTurn(target, _pendingInput ?? input);
+        final ChatEvent? response;
+        try {
+          response = port.busyOn(target)
+              ? null
+              : await port.startTurn(target, _pendingInput ?? input);
+        } catch (error) {
+          if (renewed || !isMissingThread(error)) rethrow;
+          // The runner lost this conversation. Say it once more where it
+          // can begin: the main one, which the host starts anew in its
+          // place, or else a new conversation.
+          _warn('[NextUi] thread $target is gone, starting anew: $error');
+          renewed = true;
+          final wasMain = main == target;
+          if (wasMain) main = null;
+          fresh = !wasMain;
+          thread = null;
+          continue;
+        }
         if (response == null) {
           // Another device began a turn here meanwhile. This sentence steers it.
           await port.steer(_pendingInput ?? input, threadId: target);
@@ -898,8 +925,9 @@ class NipaChat extends ChangeNotifier {
       // Nipa is somewhere that cannot be reached now: the conversation says so.
       _fail(turn, error.message);
     } catch (error) {
-      debugPrint('[NextUi] turn did not start: $error');
-      _fail(turn, rawFailureText(error));
+      _warn('[NextUi] turn did not start: $error');
+      _fail(turn,
+          isMissingThread(error) ? _goneOnStart : rawFailureText(error));
     } finally {
       if (identical(_pending, turn) && turn.id != null) _pending = null;
     }

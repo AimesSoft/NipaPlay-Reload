@@ -51,6 +51,21 @@ final class _UnreadableLine implements Exception {
 final class ChatRpcError implements Exception {
   ChatRpcError(this.error);
   final ChatMessage error;
+
+  /// The runner has nothing under the thread id asked for, and resuming it
+  /// again cannot succeed: Codex forgets a thread whose rollout it had not
+  /// written yet when its app-server restarts, and DSH reports a thread it
+  /// has no record of. A new thread can still be started in its place.
+  bool get threadMissing {
+    final message = error['message'];
+    return error['code'] == -32600 &&
+        message is String &&
+        (message.startsWith('no rollout found for thread id') ||
+            message.startsWith('thread not found') ||
+            message.startsWith('failed to resolve rollout path') &&
+                message.endsWith('file does not exist'));
+  }
+
   @override
   String toString() => jsonEncode(error);
 }
@@ -728,14 +743,21 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
     await _startServer();
     // Resume the foreground with new defaults rather than rollout's old model.
     if (threadId case final id?) {
-      final response = await _request('thread/resume', {
-        ..._common,
-        'threadId': id,
-        'config': await _projectHookConfig(),
-      });
-      thread = _public(Map<String, dynamic>.from(response['thread'] as Map));
-      model = response['model'] as String;
-      provider = response['modelProvider'] as String;
+      try {
+        final response = await _request('thread/resume', {
+          ..._common,
+          'threadId': id,
+          'config': await _projectHookConfig(),
+        });
+        thread = _public(Map<String, dynamic>.from(response['thread'] as Map));
+        model = response['model'] as String;
+        provider = response['modelProvider'] as String;
+      } on ChatRpcError catch (error) {
+        // The new server never had it. Turns on other threads go ahead; the
+        // next foreground turn selects one that exists ([_mainSession]).
+        if (!error.threadMissing) rethrow;
+        _forgetMissing(id, error);
+      }
     }
     _events.add({'method': 'host/modelChanged', 'params': header});
   }
@@ -1243,15 +1265,20 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
     if (busyFor(id)) throw StateError('Use steer for an active turn');
     await _applyModel();
     if (modelLaunch != null && !_loaded.contains(id)) {
-      await _request('thread/resume', {
-        ..._common,
-        'threadId': id,
-        'config': {
-          ...await _projectHookConfig(),
-          if (threadOrigins[id] case final String origin)
-            'shell_environment_policy.set.NIPAPLAY_CHAT': _chatFor(origin),
-        }
-      });
+      try {
+        await _request('thread/resume', {
+          ..._common,
+          'threadId': id,
+          'config': {
+            ...await _projectHookConfig(),
+            if (threadOrigins[id] case final String origin)
+              'shell_environment_policy.set.NIPAPLAY_CHAT': _chatFor(origin),
+          }
+        });
+      } on ChatRpcError catch (error) {
+        if (error.threadMissing) _forgetMissing(id, error);
+        rethrow;
+      }
     }
     final live = livenessFor(id);
     live.starting(DateTime.now());
@@ -1284,15 +1311,38 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
     final id = mainThreadId ?? await sessions?.main(_sessionKey);
     if (id == null) return _select('thread/start', _common);
     mainThreadId = id;
-    if (threadId == id) {
-      return {
-        'thread': _public(await readThread(id, withProcess: false)),
-        'model': model,
-        'modelProvider': provider,
-        ...header
-      };
+    try {
+      if (threadId == id) {
+        return {
+          'thread': _public(await readThread(id, withProcess: false)),
+          'model': model,
+          'modelProvider': provider,
+          ...header
+        };
+      }
+      return await _select('thread/resume', {..._common, 'threadId': id});
+    } on ChatRpcError catch (error) {
+      if (!error.threadMissing) rethrow;
+      // Nothing of it can be resumed, now or later: a new main conversation
+      // takes its place, once. A failure to start one is reported as it is.
+      _forgetMissing(id, error);
+      final started = await _select('thread/start', _common, main: true);
+      await sessions?.replaceMain(_sessionKey, threadId!);
+      mainThreadId = threadId;
+      return started;
     }
-    return _select('thread/resume', {..._common, 'threadId': id});
+  }
+
+  /// [id] is gone from the runner ([ChatRpcError.threadMissing]); it stops
+  /// being the conversation selected here.
+  void _forgetMissing(String id, ChatRpcError error) {
+    stderr.writeln('[NextChat] WARN thread $id is gone from the runner: '
+        '${redactHarnessText('$error')}');
+    _freshThreads.remove(id);
+    if (threadId == id) {
+      threadId = null;
+      thread = null;
+    }
   }
 
   Future<ChatMessage> newConversation() => startThread();
@@ -1318,7 +1368,8 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
 
   Future<ChatMessage> resumeThread(String id) =>
       _control(() => _select('thread/resume', {..._common, 'threadId': id}));
-  Future<ChatMessage> _select(String method, ChatMessage params) async {
+  Future<ChatMessage> _select(String method, ChatMessage params,
+      {bool main = false}) async {
     final selectedId = params['threadId'] as String?;
     final origin = selectedId == null ? null : threadOrigins[selectedId];
     final response = await _request(method, {
@@ -1336,10 +1387,11 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
     await memory?.rememberThread(threadId!);
     if (method == 'thread/start') {
       // Codex lazily writes an empty rollout. Naming materializes it without
-      // inventing a user message or opening a model turn.
+      // inventing a user message or opening a model turn (Codex 0.144). A
+      // runner that still loses it on restart reports the thread missing.
       await _request('thread/name/set', {
         'threadId': threadId,
-        'name': await sessions?.main(_sessionKey) == null
+        'name': main || await sessions?.main(_sessionKey) == null
             ? 'NipaPlay 主会话'
             : 'NipaPlay 对话',
       });
