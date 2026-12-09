@@ -6,7 +6,8 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'media_service.dart';
-import 'identity_store.dart' show decodeMediaJson, stableMediaId;
+import 'identity_store.dart'
+    show decodeMediaJson, isLocationOnlyMediaProbe, stableMediaId;
 import 'metadata_provider.dart';
 import 'scan_disc_structure.dart';
 
@@ -97,6 +98,20 @@ final class _ScanExecutor implements JobExecutor {
     var discovered = (await db.query('media_scan_items',
             where: 'job_id = ?', whereArgs: [context.job.jobId]))
         .length;
+    final reprobeAll = context.job.input['reprobe'] == 'all';
+    // Carried by progress reports, so a resumed scan keeps its count.
+    var reusedProbes = context.job.checkpoint['reusedProbes'] as int? ?? 0;
+    // A file whose probe is reused is reported with the next file probed or
+    // after a second, not one by one.
+    final sinceReport = Stopwatch()..start();
+    var progressBehind = false;
+    Future<void> reportProgress() async {
+      sinceReport.reset();
+      progressBehind = false;
+      await context.report(
+          progress: JobProgress(completed: discovered, unit: 'files'),
+          checkpoint: {'reusedProbes': reusedProbes});
+    }
     // Receipts travel to Nipa's turns and across devices: list the first
     // [_listedScanFacts] of each kind and count the rest.
     final probeErrors = <JsonMap>[];
@@ -104,6 +119,13 @@ final class _ScanExecutor implements JobExecutor {
     var failedProbes = 0;
     var discFileCount = 0;
     final discStructure = ScanDiscStructure(root);
+    void noteDisc(String path, JsonMap? disc) {
+      if (disc == null) return;
+      discFileCount++;
+      if (discFiles.length < _listedScanFacts) {
+        discFiles.add({'path': path, 'disc': disc});
+      }
+    }
     // A directory that cannot be listed (on Windows one deeper than 259
     // characters, without the system's long path setting) is left out and
     // reported; the rest of the folder is still scanned.
@@ -126,22 +148,41 @@ final class _ScanExecutor implements JobExecutor {
             .stop({'discovered': discovered, 'indexed': discovered})) {
           return;
         }
-        if (!await FileSystemEntity.isFile(entry.path) ||
-            !_videoExtensions.contains(p.extension(entry.path).toLowerCase())) {
+        if (!_videoExtensions.contains(p.extension(entry.path).toLowerCase())) {
           continue;
         }
+        // Follows a link to its file, as the probe does.
+        final stat = await FileStat.stat(entry.path);
+        if (stat.type != FileSystemEntityType.file) continue;
         final recorded = await db.rawQuery('''SELECT 1 FROM media_scan_items i
           JOIN media_locations l ON l.file_id=i.file_id
           WHERE i.job_id=? AND l.locator=? LIMIT 1''',
             [context.job.jobId, entry.path]);
         final disc = await discStructure.fileFacts(entry.path);
         if (recorded.isNotEmpty) {
-          if (disc != null) {
-          discFileCount++;
-          if (discFiles.length < _listedScanFacts) {
-            discFiles.add({'path': entry.path, 'disc': disc});
-          }
+          noteDisc(entry.path, disc);
+          continue;
         }
+        final indexed = reprobeAll ? null : await _reusableProbe(entry, stat);
+        if (indexed != null) {
+          // The file keeps the probe an earlier scan stored: nothing of its
+          // identity is written, only this scan's own list of files. A link
+          // and the file it leads to are one file, counted once.
+          final added = await db.insert(
+              'media_scan_items',
+              {
+                'job_id': context.job.jobId,
+                'file_id': indexed.id,
+                'file_revision': indexed.revision
+              },
+              conflictAlgorithm: ConflictAlgorithm.ignore);
+          discovered++;
+          if (added > 0) reusedProbes++;
+          noteDisc(entry.path, disc);
+          progressBehind = true;
+          if (sinceReport.elapsed >= const Duration(seconds: 1)) {
+            await reportProgress();
+          }
           continue;
         }
         await context
@@ -195,12 +236,7 @@ final class _ScanExecutor implements JobExecutor {
           return;
         }
         if (fileId == null) return;
-        if (disc != null) {
-          discFileCount++;
-          if (discFiles.length < _listedScanFacts) {
-            discFiles.add({'path': entry.path, 'disc': disc});
-          }
-        }
+        noteDisc(entry.path, disc);
         final file = await service.store.entity(fileId);
         await db.insert(
             'media_scan_items',
@@ -212,13 +248,13 @@ final class _ScanExecutor implements JobExecutor {
             conflictAlgorithm: ConflictAlgorithm.ignore);
         discovered++;
         await context.markSideEffectCommitted();
-        await context.report(
-            progress: JobProgress(completed: discovered, unit: 'files'));
+        await reportProgress();
       }
     }
     final items = await db.query('media_scan_items',
         where: 'job_id = ?', whereArgs: [context.job.jobId]);
     if (await control.stop({'indexed': items.length})) return;
+    if (progressBehind) await reportProgress();
     final hasErrors = failedProbes > 0 || unreadableCount > 0;
     final outcome = !hasErrors
         ? 'success'
@@ -229,6 +265,7 @@ final class _ScanExecutor implements JobExecutor {
         JobReceipt(verification: VerificationLevel.verified, details: {
       'outcome': outcome,
       'indexed': items.length,
+      'reusedProbes': reusedProbes,
       'failedProbes': failedProbes,
       if (probeErrors.isNotEmpty) 'probeErrors': probeErrors,
       if (failedProbes > probeErrors.length)
@@ -254,6 +291,46 @@ final class _ScanExecutor implements JobExecutor {
     } else {
       await context.succeed(receipt);
     }
+  }
+
+  /// The file indexed on this device at [entry], when its stored probe is a
+  /// full one read from a file of [stat]'s size and modification time; null
+  /// otherwise, and the file is probed. Same size and time do not prove the
+  /// bytes are the same, only that nothing here says they differ; reading
+  /// the head and streams of every file again is the `reprobe: all` scan.
+  Future<({String id, int revision})?> _reusableProbe(
+      FileSystemEntity entry, FileStat stat) async {
+    final String locator;
+    try {
+      // Locations hold the path the probe resolved. Under the resolved root
+      // only a link can lead elsewhere, and where it leads is authorized
+      // like a probe's.
+      locator = entry is Link
+          ? await service.authorizedPath(entry.path)
+          : await File(entry.path).resolveSymbolicLinks();
+    } on Failure {
+      return null;
+    } on FileSystemException {
+      return null;
+    }
+    final rows = await service.store.database.rawQuery(
+        '''SELECT e.id, e.revision, e.attributes FROM media_locations l
+        JOIN media_entities e ON e.id=l.file_id
+        WHERE l.source='local' AND l.owner_device_id=? AND l.locator=?
+        AND l.available=1''', [service.store.ownerDeviceId, locator]);
+    if (rows.length != 1) return null;
+    final probe = decodeMediaJson(rows.single['attributes'])['probe'];
+    if (probe is! Map) return null;
+    final stored = Map<String, Object?>.from(probe);
+    if (isLocationOnlyMediaProbe(stored) ||
+        stored['size'] != stat.size ||
+        stored['modifiedAt'] != stat.modified.toUtc().toIso8601String()) {
+      return null;
+    }
+    return (
+      id: rows.single['id'] as String,
+      revision: rows.single['revision'] as int
+    );
   }
 }
 

@@ -324,12 +324,19 @@ final class HostSettingsService
     return key;
   }
 
+  /// A key pasted into a provider, address or model field is refused. A
+  /// remembered key shorter than this is not looked for: a local relay keyed
+  /// `1` or `local` would otherwise refuse every address that contains it,
+  /// and saving failed with nothing said (#1178).
+  static const _keyInFieldMinLength = 8;
+
   static String _text(String? value, String field) {
     if (value == null ||
         value.trim().isEmpty ||
         value.length > 512 ||
         value.contains(RegExp(r'[\x00-\x1f]')) ||
-        SecretRedactor.text(value) != value) {
+        SecretRedactor.text(value, minKnownLength: _keyInFieldMinLength) !=
+            value) {
       throw FormatException('$field 填写不正确');
     }
     return value.trim();
@@ -702,17 +709,55 @@ final class HostSettingsService
     if (runtime != AgentRuntimeKind.codex || host == null || !host.available) {
       return {'status': 'unavailable', 'readOnly': source != UiModelSource.chatgpt};
     }
-    return host.accountStatus(readOnly: source != UiModelSource.chatgpt);
+    final account =
+        await host.accountStatus(readOnly: source != UiModelSource.chatgpt);
+    // ChatGPT 订阅 keeps its own sign-in, apart from the Codex on this
+    // computer. When that one is signed in, 已有配置 needs no second login.
+    if (source == UiModelSource.chatgpt &&
+        account['status'] == 'signedOut' &&
+        externalCodexStatusOnly &&
+        (await _codexLoginStatus())['status'] == 'signedIn') {
+      return {...account, 'systemSignedIn': true};
+    }
+    return account;
+  }
+
+  /// Whether the provider the Codex configuration here names signs in to
+  /// OpenAI. Codex's own `openai` does; a provider of the configuration's own
+  /// only when it says `requires_openai_auth = true`.
+  Future<bool> _codexNeedsOpenai() async {
+    final config = File('${codexHome.path}/config.toml');
+    try {
+      if (!await config.exists()) return true;
+      final toml = readCodexToml(await config.readAsString());
+      final chosen = toml['model_provider'] as String? ?? 'openai';
+      if (chosen == 'openai') return true;
+      final table = (toml['model_providers'] as Map?)?[chosen];
+      return table is Map && table['requires_openai_auth'] == true;
+    } on Object {
+      return true;
+    }
   }
 
   Future<JsonMap> _externalCodexAccount() async {
-    const unavailable = {'status': 'unavailable', 'readOnly': true};
-    if (!await codexHome.exists()) return {'status': 'signedOut', 'readOnly': true};
+    final account = await _codexLoginStatus();
+    // No account and none needed is not being signed out (#1179).
+    if (account['status'] != 'signedIn' && !await _codexNeedsOpenai()) {
+      return {...account, 'status': 'notRequired'};
+    }
+    return account;
+  }
+
+  Future<JsonMap> _codexLoginStatus() async {
+    final facts = <String, Object?>{'readOnly': true, 'home': codexHome.path};
+    if (!await codexHome.exists()) return {...facts, 'status': 'signedOut'};
     Process? process;
     try {
       final executable = (await codex?.state())?.executable ??
           (Platform.isWindows ? 'codex.exe' : 'codex');
+      facts['executable'] = executable;
       final path = await codexHome.resolveSymbolicLinks();
+      facts['home'] = path;
       final arguments = [executable, 'login', 'status'];
       process = await Process.start(
         Platform.isMacOS ? '/usr/bin/sandbox-exec' : executable,
@@ -729,13 +774,13 @@ final class HostSettingsService
       ).wait.timeout(const Duration(seconds: 10));
       final status = '$stdout\n$stderr';
       if (exitCode == 0) {
-        return {'status': 'signedIn', 'readOnly': true,
+        return {...facts, 'status': 'signedIn',
           if (status.contains('Logged in using ChatGPT')) 'type': 'chatgpt'};
       }
-      return status.contains('Not logged in')
-          ? {'status': 'signedOut', 'readOnly': true} : unavailable;
+      return {...facts,
+        'status': status.contains('Not logged in') ? 'signedOut' : 'unavailable'};
     } on Object {
-      return unavailable;
+      return {...facts, 'status': 'unavailable'};
     } finally {
       process?.kill();
     }
@@ -745,9 +790,11 @@ final class HostSettingsService
   Future<UiCodexLogin> startCodexLogin({required bool deviceCode}) async {
     await _writes;
     final host = chat();
-    if (_source(await _read('model.json'), await effectiveRuntime()) != UiModelSource.chatgpt ||
-        host == null || !host.available) {
+    if (_source(await _read('model.json'), await effectiveRuntime()) != UiModelSource.chatgpt) {
       throw StateError('请先选择 ChatGPT 订阅');
+    }
+    if (host == null || !host.available) {
+      throw StateError(_liveProblem(host) ?? '模型服务已断开');
     }
     return host.beginCodexLogin(deviceCode: deviceCode);
   }

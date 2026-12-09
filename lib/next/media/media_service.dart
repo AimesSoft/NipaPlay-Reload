@@ -388,7 +388,12 @@ final class MediaService {
     });
   }
 
-  Future<Job> submit(String type, JsonMap input, {String? key}) async {
+  /// [key] returns the job submitted under it before. [joinActive] returns
+  /// this device's unfinished job of [type] for the same `input.root` when
+  /// there is one that is neither paused nor being cancelled (queued,
+  /// running, or interrupted and resuming), instead of another job.
+  Future<Job> submit(String type, JsonMap input,
+      {String? key, bool joinActive = false}) async {
     final previous = _submissions;
     final done = Completer<void>();
     _submissions = done.future;
@@ -397,6 +402,17 @@ final class MediaService {
       if (key != null) {
         final existing = await engine.store.get(key);
         if (existing != null) return existing;
+      }
+      if (joinActive) {
+        for (final job in await engine.listActive()) {
+          if (job.type == type &&
+              job.ownerDeviceId == engine.ownerDeviceId &&
+              job.state != JobState.paused &&
+              job.cancelRequestedAt == null &&
+              job.input['root'] == input['root']) {
+            return job;
+          }
+        }
       }
       return await engine.submit(
           type: type,

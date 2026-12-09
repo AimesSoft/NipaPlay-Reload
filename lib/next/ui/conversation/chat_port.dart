@@ -22,6 +22,11 @@ final class ChatUnavailable implements Exception {
   String toString() => message;
 }
 
+/// The runner no longer has the conversation [error] was about
+/// ([ChatRpcError.threadMissing]); another one can still begin.
+bool isMissingThread(Object error) =>
+    error is ChatRpcError && error.threadMissing;
+
 /// What the interface needs from a chat host. The production port wraps
 /// `NextRuntime.chat` (X23); development experiments may script one.
 abstract interface class ChatPort {
@@ -85,8 +90,17 @@ abstract interface class ChatFileStaging {
   Future<List<String>> stage(List<String> paths);
 }
 
+/// A port whose runner takes slash commands (DeepSeek Harness on this
+/// device): lines run on its command plane, never said to Nipa.
 abstract interface class SlashCommandPort {
   bool get hasSlashCommands;
+
+  /// The runner's commands for [threadId]: `{commands: [{name,
+  /// description, input: {hint}}]}`.
+  Future<ChatEvent> listSlashCommands(String threadId);
+
+  /// `{kind: success | error | unknown, text}`; `unknown` when the runner
+  /// has no such command.
   Future<ChatEvent> executeSlashCommand(String threadId, String line);
 }
 
@@ -94,6 +108,13 @@ abstract interface class SlashCommandPort {
 final class ChatHostPort implements ChatPort, SlashCommandPort {
   @override
   bool get hasSlashCommands => _current?.dsh != null;
+
+  @override
+  Future<ChatEvent> listSlashCommands(String threadId) async {
+    final host = _current;
+    if (host?.dsh == null) throw StateError('DeepSeek Harness 未运行。');
+    return host!.dshCommands(threadId);
+  }
 
   @override
   Future<ChatEvent> executeSlashCommand(String threadId, String line) async {

@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../ui_data/host_settings.dart';
+import '../data/gui_calls.dart';
 import '../theme/tokens.dart';
 import 'controls.dart';
 
@@ -67,11 +68,42 @@ class _CodexAccountCardState extends State<CodexAccountCard> {
     });
     try {
       await operation();
-    } catch (_) {
-      if (mounted) setState(() => _problem = '没能完成，请重试');
+    } catch (error) {
+      debugPrint('[NextUi] codex account: $error');
+      if (mounted) setState(() => _problem = _failure(error));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  /// Why a step failed, for the line under the name: the reason the host
+  /// gave in its own sentence, else a short word.
+  static String _failure(Object error) => switch (error) {
+        StateError(:final message) => message,
+        _ => callFailure(error),
+      };
+
+  /// The line under the name: what went wrong, else what the account is for.
+  String _note(Object? status) {
+    if (_problem case final problem?) return problem;
+    if (_account['loginState'] == 'failed') {
+      return switch (_account['loginError']) {
+        final String why => '没有完成授权：$why',
+        _ => '没有完成授权',
+      };
+    }
+    // A provider with its own key: no account, and none missing.
+    if (status == 'notRequired') return '该服务无需 ChatGPT 登录';
+    if (!widget.canLogin) {
+      // Another Codex configuration's account, shown and never changed here.
+      return status == 'signedIn'
+          ? '这台电脑的 Codex 配置登录的账号'
+          : '这台电脑的 Codex 配置没有登录 ChatGPT';
+    }
+    if (status == 'signedIn') return '梨花用这个账号的套餐对话';
+    return _account['systemSignedIn'] == true
+        ? '这台电脑的 Codex 已登录，改用「已有配置」就不用再登录'
+        : '登录后，梨花用你的 ChatGPT 套餐对话';
   }
 
   Future<void> _start(bool deviceCode) => _operate(() async {
@@ -112,6 +144,10 @@ class _CodexAccountCardState extends State<CodexAccountCard> {
     ];
     final email = _account['email'] as String?;
     final plan = _account['plan'] as String?;
+    final where = [
+      if (_account['home'] case final String home) '配置目录 $home',
+      if (_account['executable'] case final String program) 'Codex 程序 $program',
+    ];
     return SettingsCard(title: 'ChatGPT 账号', children: [
       Padding(
         padding: const EdgeInsets.fromLTRB(18, 16, 16, 16),
@@ -145,6 +181,7 @@ class _CodexAccountCardState extends State<CodexAccountCard> {
                             email ??
                                 switch (status) {
                                   'signedIn' => '已登录',
+                                  'notRequired' => '无需登录',
                                   'unavailable' => '读不到账号状态',
                                   'signedOut' => '还没有登录',
                                   _ => '正在读取…',
@@ -168,26 +205,19 @@ class _CodexAccountCardState extends State<CodexAccountCard> {
                       ],
                     ]),
                     const SizedBox(height: 2),
-                    Text(
-                        _problem ??
-                            (_account['loginState'] == 'failed'
-                                ? '没有完成授权'
-                                : !widget.canLogin
-                                    // Another Codex configuration's account,
-                                    // shown and never changed here.
-                                    ? status == 'signedIn'
-                                        ? '这台电脑的 Codex 配置登录的账号'
-                                        : '这台电脑的 Codex 配置没有登录 ChatGPT'
-                                    : status == 'signedIn'
-                                        ? '梨花用这个账号的套餐对话'
-                                        : '登录后，梨花用你的 ChatGPT 套餐对话'),
+                    Text(_note(status),
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
                         style: NextText.sans(12.5,
                             color: _problem != null
                                 ? NextColors.accent2
                                 : NextColors.p3)),
                   ]),
             ),
-            if (widget.canLogin && !pending && status != 'signedIn')
+            if (widget.canLogin &&
+                !pending &&
+                status != 'signedIn' &&
+                status != 'notRequired')
               Row(mainAxisSize: MainAxisSize.min, children: [
                 PillButton(label: '用设备码', onTap: () => _start(true)),
                 const SizedBox(width: 6),
@@ -267,6 +297,13 @@ class _CodexAccountCardState extends State<CodexAccountCard> {
             const SizedBox(height: 10),
             Text('累计用了 ${_tokens(tokens)} token',
                 style: NextText.sans(12, color: NextColors.p4)),
+          ],
+          // Which Codex configuration and program these facts come from:
+          // ChatGPT 订阅 signs in apart from the Codex on this computer.
+          if (where.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            SelectableText(where.join('\n'),
+                style: NextText.sans(11.5, color: NextColors.p4)),
           ],
         ]),
       ),

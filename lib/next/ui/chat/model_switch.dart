@@ -191,6 +191,33 @@ UiModelChoice choiceOf(UiModelChoice model) => UiModelChoice(
     reasoning: model.reasoning ?? '',
     compat: model.compat ?? const {});
 
+/// Takes [choice] as the settings do: a runtime catalog's model for this
+/// conversation (with [once], for the next thing said only), anything else
+/// as the model saved for every conversation. The model menu, and `/model`
+/// and `/effort` in the conversation, choose through here.
+Future<void> applyModelChoice(NextHostSettings host, UiModelChoice choice,
+    {bool once = false}) async {
+  if (choice.catalog != null && host is NextSessionModelSettings) {
+    await (host as NextSessionModelSettings)
+        .setSessionModel(choice, once: once);
+  } else {
+    await host.setModel(choice);
+  }
+}
+
+/// How hard she thinks, in a word.
+String effortLabel(String effort) => switch (effort) {
+      '' || 'none' || 'off' => '关',
+      'minimal' => '极低',
+      'low' => '低',
+      'medium' => '中',
+      'high' => '高',
+      'xhigh' => '很高',
+      'max' => '最高',
+      'ultra' => '超高',
+      _ => effort,
+    };
+
 UiModelChoice currentChoice(UiModelSetup setup,
         {String? model, String? reasoning}) =>
     UiModelChoice(
@@ -281,13 +308,7 @@ class _ModelMenuState extends State<ModelMenu> {
       _said = null;
     });
     try {
-      final host = widget.host;
-      if (choice.catalog != null && host is NextSessionModelSettings) {
-        await (host as NextSessionModelSettings)
-            .setSessionModel(choice, once: _once);
-      } else {
-        await host.setModel(choice);
-      }
+      await applyModelChoice(widget.host, choice, once: _once);
       if (close) {
         widget.onClose();
         return;
@@ -311,17 +332,7 @@ class _ModelMenuState extends State<ModelMenu> {
       a.model == b.model &&
       (a.api ?? UiModelApi.responses) == b.api;
 
-  static String _effort(String effort) => switch (effort) {
-        '' || 'none' => '关',
-        'minimal' => '极低',
-        'low' => '低',
-        'medium' => '中',
-        'high' => '高',
-        'xhigh' => '很高',
-        'max' => '最高',
-        'ultra' => '超高',
-        _ => effort,
-      };
+  static String _effort(String effort) => effortLabel(effort);
 
   static String? _origin(UiModelChoice choice) =>
       switch (choice.candidateOrigin) {
