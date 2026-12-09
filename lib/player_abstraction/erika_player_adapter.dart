@@ -6,6 +6,7 @@ import 'dart:math' as math;
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:erika_flutter/erika_flutter.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart' show RenderProxyBox;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -574,7 +575,43 @@ class _NipaplayErikaWindowOverlayVideoViewState
       return const SizedBox.shrink();
     }
     _scheduleFrameUpdate();
-    return const SizedBox.expand();
+    return _OverlayFrameProbe(
+      onPainted: _scheduleFrameUpdate,
+      child: const SizedBox.expand(),
+    );
+  }
+}
+
+/// Tells the window overlay where it is after every paint. The overlay is a
+/// separate native window: it learns its rect only from what is sent, and a
+/// layout-only change (Next resizing the picture beside the conversation)
+/// rebuilds nothing. Without the layout poll, such a change left the native
+/// picture at its old size and the rest of the punched-through area showed
+/// the desktop (#1158). Unchanged rects are not resent.
+class _OverlayFrameProbe extends SingleChildRenderObjectWidget {
+  const _OverlayFrameProbe({required this.onPainted, super.child});
+
+  final VoidCallback onPainted;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderOverlayFrameProbe(onPainted);
+
+  @override
+  void updateRenderObject(
+          BuildContext context, _RenderOverlayFrameProbe renderObject) =>
+      renderObject.onPainted = onPainted;
+}
+
+class _RenderOverlayFrameProbe extends RenderProxyBox {
+  _RenderOverlayFrameProbe(this.onPainted);
+
+  VoidCallback onPainted;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    super.paint(context, offset);
+    onPainted();
   }
 }
 
