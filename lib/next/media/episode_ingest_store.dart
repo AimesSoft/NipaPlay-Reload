@@ -97,6 +97,36 @@ extension EpisodeIngestStore on IdentityStore {
         return null;
       });
 
+  /// Completes the receipt with every entry's result. An entry whose write
+  /// transaction recorded it stays written with its undo record, whatever was
+  /// reported for it after that write (kept under afterWrite).
+  Future<JsonMap> finishEpisodeIngest(String key, JsonMap receipt) =>
+      _transaction((tx) async {
+        final row = (await tx.query('media_binding_operations',
+                where: 'id=?', whereArgs: [key]))
+            .single;
+        final recorded = {
+          for (final e in (decodeMediaJson(row['result'])['entries'] as List)
+              .cast<JsonMap>())
+            e['index']: e
+        };
+        final finished = {
+          ...receipt,
+          'entries': [
+            for (final e in (receipt['entries'] as List).cast<JsonMap>())
+              if (recorded[e['index']] case final JsonMap written
+                  when e['status'] != 'written')
+                {...written, 'afterWrite': e}
+              else
+                e
+          ],
+        };
+        await tx.update(
+            'media_binding_operations', {'result': jsonEncode(finished)},
+            where: 'id=?', whereArgs: [key]);
+        return finished;
+      });
+
   Future<JsonMap> writeEpisodeIngest(
           JsonMap entry, Invocation invocation, String requestKey) =>
       _filesChanged((changed) => _transaction((tx) async {
@@ -461,11 +491,20 @@ extension EpisodeIngestStore on IdentityStore {
               },
               where: 'id=?',
               whereArgs: [fileId]);
+          // This projection supersedes the one the content change queued;
+          // the Dandanplay match that change removed is removed here too.
+          final contentRemoved = contentRevoked.isEmpty
+              ? const <JsonMap>[]
+              : await tx.rawQuery(
+                  'SELECT b.relation,o.provider,o.external_id,o.scope AS object_scope FROM media_bindings b '
+                  'JOIN media_external_objects o ON o.id=b.object_id '
+                  'WHERE b.id IN (${List.filled(contentRevoked.length, '?').join(',')})',
+                  contentRevoked);
           try {
             await _queueFileProjection(
                 tx, fileId, file['revision'] as int, bindingRevision,
                 removed: [
-                  for (final b in revoked)
+                  for (final b in [...revoked, ...contentRemoved])
                     if (b['provider'] == 'dandanplay') b
                 ]);
             final queued = await tx.query('media_projection_outbox',

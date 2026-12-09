@@ -65,8 +65,9 @@ const _ingestDescription =
     'the episode\'s identities, title/overview/still with their sources, sourceCoverage and ui_facts-style missing groups. '
     'requestId is per calling origin; the same input replays the receipt with a fresh readback, other input under it is '
     'refused. Each entry records its undo in the receipt in the transaction of its write: an ingest that stopped midway '
-    'replays with interrupted:true and the entries it wrote. media.library.undo_ingest reverts a receipt, including a season '
-    'it created.';
+    'replays with interrupted:true and the entries it wrote; while it is still writing, the same input is refused as '
+    'retryable. An entry stays written once its write commits; a later Classic delivery failure is reported in its '
+    'classicProjection. media.library.undo_ingest reverts a receipt, including a season it created.';
 
 final class EpisodeIngestCapability implements Capability {
   EpisodeIngestCapability(MediaService service)
@@ -184,7 +185,8 @@ final class EpisodeIngest {
     final stopped = saved['mode'] == 'committing';
     if (stopped && _committing.contains(_running(key))) {
       throw const Failure(FailureCode.conflict,
-          'An ingest with this requestId is being written now; replay the same input after it returns.');
+          'An ingest with this requestId is being written now; replay the same input after it returns.',
+          retryable: true);
     }
     return _public({
       ...saved,
@@ -304,16 +306,12 @@ final class EpisodeIngest {
     final running = _running(key);
     if (!_committing.add(running)) {
       throw const Failure(FailureCode.conflict,
-          'An ingest with this requestId is being written now; replay the same input after it returns.');
+          'An ingest with this requestId is being written now; replay the same input after it returns.',
+          retryable: true);
     }
     final JsonMap? stored;
     final results = <JsonMap>[];
-    final receipt = <String, Object?>{
-      'mode': 'committed',
-      'requestId': request['requestId'],
-      'atomic': false,
-      'entries': results,
-    };
+    late final JsonMap receipt;
     try {
       // The receipt exists before the first entry writes; each entry adds
       // its undo record in its own transaction.
@@ -324,17 +322,24 @@ final class EpisodeIngest {
           results.add(
               await _commitPlan(plan, request, key, invocation, language));
         }
-        receipt['committedAt'] = DateTime.now().toUtc().toIso8601String();
-        await _db.update(
-            'media_binding_operations', {'result': jsonEncode(receipt)},
-            where: 'id=?', whereArgs: [key]);
+        receipt = await store.finishEpisodeIngest(key, {
+          'mode': 'committed',
+          'requestId': request['requestId'],
+          'committedAt': DateTime.now().toUtc().toIso8601String(),
+          'atomic': false,
+          'entries': results,
+        });
       }
     } finally {
       _committing.remove(running);
     }
     if (stored != null) return _replay(key, stored);
     _facts = LibraryFacts(store);
-    return _public({...receipt, 'entries': await _withReadback(results)});
+    return _public({
+      ...receipt,
+      'entries':
+          await _withReadback((receipt['entries'] as List).cast<JsonMap>())
+    });
   }
 
   Future<JsonMap> _commitPlan(JsonMap plan, JsonMap request, String key,
@@ -365,7 +370,8 @@ final class EpisodeIngest {
     final ingestKey = operationKey(invocation.origin, input['ingestRequestId']);
     if (_committing.contains(_running(ingestKey))) {
       throw const Failure(FailureCode.conflict,
-          'This ingest is still writing its entries; undo it after it returns.');
+          'This ingest is still writing its entries; undo it after it returns.',
+          retryable: true);
     }
     final key = stableMediaId(
         'media.library.undo_ingest', [invocation.origin, input['requestId']]);
@@ -1080,11 +1086,19 @@ final class EpisodeIngest {
               'ref': record.ref.toJson(),
             }
     ];
+    // The entry is committed: a failed delivery to Classic (its own
+    // database included) is a fact about it, not a failure of the entry.
     JsonMap? delivery;
     try {
       await service.projection.drain(fileId: fileId);
-    } on Failure catch (error) {
-      delivery = {'delivered': false, 'error': error.toJson()};
+    } on Exception catch (error) {
+      delivery = {
+        'delivered': false,
+        'error': (error is Failure
+                ? error
+                : Failure(FailureCode.internal, error.toString()))
+            .toJson()
+      };
     }
     return {
       'index': index,

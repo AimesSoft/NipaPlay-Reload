@@ -1158,4 +1158,87 @@ void main() {
     expect(entry['status'], 'written', reason: jsonEncode(entry));
     expect((await attributes(entry['episodeId'] as String))['season'], 1);
   });
+
+  test('a write whose Classic delivery fails stays written with its undo record',
+      () async {
+    // A Dandanplay work, so the ingest's Dandanplay identity is projected.
+    final other = await f.file('dandanplay-ep1.mkv');
+    await f.call('media.identity.bind_batch', {
+      'requestId': 'dandanplay-work',
+      'entries': [dandanplayBinding(other)]
+    });
+    // Classic's own database fails while the match is delivered.
+    f.classic.beforeApply = () =>
+        f.identities.database.rawQuery('SELECT * FROM classic_database_locked');
+    final entry = single(await ingest('classic-down', [
+      {
+        'path': await downloaded('ep2.mkv'),
+        'workId': workId,
+        'create': {'number': '2'},
+        'sources': [dandanplay2]
+      }
+    ]));
+    expect(entry['status'], 'written', reason: jsonEncode(entry));
+    expect((entry['classicProjection'] as Map)['delivered'], false);
+    f.classic.beforeApply = null;
+    final undone = await undoIngest('classic-down', 'undo-classic-down');
+    expect([for (final e in (undone['entries'] as List).cast<Map>()) e['episode']],
+        ['removed']);
+  });
+
+  test('a content change in the write clears the old file\'s Classic match',
+      () async {
+    final path = '${f.media.path}/ep2.mkv';
+    final fileId = await f.file('ep2.mkv');
+    await f.call('media.identity.bind_batch', {
+      'requestId': 'dandanplay-match',
+      'entries': [dandanplayBinding(fileId)]
+    });
+    final locator =
+        (await f.identities.locations(fileId)).single['locator'] as String;
+    expect(f.classic.rows[locator]?['episodeId'], 7101);
+    await File(path).writeAsString('the second, complete download of ep2');
+    final entry = single(await ingest('replaced-match', [
+      {
+        'path': path,
+        'workId': workId,
+        'create': {'number': '2'},
+        'sources': [mediaEpisodeRef(2)],
+        'replaceFileBindings': true,
+      }
+    ]));
+    expect(entry['status'], 'written', reason: jsonEncode(entry));
+    expect(f.classic.rows[locator]?['animeName'], '',
+        reason: jsonEncode(f.classic.rows[locator]));
+  });
+
+  test('resending the same input while it is being written may be retried',
+      () async {
+    final input = request('resent', [
+      {
+        'path': await downloaded('ep2.mkv'),
+        'workId': workId,
+        'create': {'number': '2'},
+        'sources': [mediaEpisodeRef(2)]
+      }
+    ]);
+    final plan =
+        (await f.call('media.library.ingest_episodes', input))['expectedPlan'];
+    f.tmdb
+      ..entered = Completer()
+      ..release = Completer();
+    final running = invoke(
+        'media.library.ingest_episodes', {...input, 'expectedPlan': plan});
+    await f.tmdb.entered!.future;
+    final resent = await invoke(
+        'media.library.ingest_episodes', {...input, 'expectedPlan': plan});
+    f.tmdb.release!.complete();
+    expect(await running, isA<Completed>());
+    expect(resent, isA<Failed>(), reason: jsonEncode(resent.toEnvelope()));
+    expect((resent as Failed).failure.code, FailureCode.conflict);
+    expect(resent.failure.retryable, true);
+    final replay = await f.call(
+        'media.library.ingest_episodes', {...input, 'expectedPlan': plan});
+    expect(replay['replayed'], true);
+  });
 }

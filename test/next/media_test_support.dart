@@ -48,12 +48,15 @@ final class MemoryClassic implements ClassicMetadataPort {
   final Map<String, JsonMap> rows = {};
   bool rejectReadback = false;
   int applications = 0;
+  /// Runs before each apply; a test makes Classic's own database fail here.
+  Future<void> Function()? beforeApply;
   @override
   Future<List<JsonMap>> history() async => [
         for (final row in rows.values) {...row}
       ];
   @override
   Future<void> apply(String locator, JsonMap fields) async {
+    await beforeApply?.call();
     applications++;
     rows[locator] = {
       ...?(rows[locator]),
