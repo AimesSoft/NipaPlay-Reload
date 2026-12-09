@@ -56,6 +56,26 @@ class OutputConstraints(unittest.TestCase):
             source = {'长键' * 100 + str(i): source for i in range(8)}
         self.assertLessEqual(len(self.output(source).encode()), 24577)
 
+    def test_preview_says_what_it_cut_and_where(self):
+        # A long device list used to show its first three entries with no
+        # mark, and read as the whole list (#1186).
+        devices = [{"device_name": f"device-{i}", "online": i == 6,
+                    "actions": ["x" * 4000]} for i in range(7)]
+        summary = json.loads(self.output({"status": "completed",
+                                          "result": {"devices": devices}}))
+        shown = summary["preview"]["result"]["devices"]
+        self.assertEqual(len(shown), 4)
+        self.assertIn("4 more items, 7 in total", shown[-1])
+        self.assertIn({"path": "result.devices", "shown": 3, "total": 7},
+                      summary["truncated"])
+        self.assertIn("partial", summary["next"])
+
+    def test_preview_marks_cut_fields(self):
+        source = {"result": {f"key{i}": "v" * 3000 for i in range(12)}}
+        summary = json.loads(self.output(source))
+        self.assertEqual(summary["preview"]["result"]["…"], "4 more fields, 12 in total")
+        self.assertIn({"path": "result", "shown": 8, "total": 12}, summary["truncated"])
+
     def test_instruction_sizes_use_utf8_bytes_and_only_resident_memory(self):
         (self.root / 'AGENTS.md').write_text('字幕')
         memory = self.root / 'memory'
