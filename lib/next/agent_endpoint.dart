@@ -674,7 +674,7 @@ final class AgentEndpoint {
       ];
       return _response({
         'error':
-            'Unknown Action: $name. Run ./nipa list; then ./nipa describe ACTION.',
+            'Unknown Action: $name. Run ./nipa list, ./nipa describe FAMILY, then ./nipa describe ACTION.',
         if (near.isNotEmpty && near.length <= 8) 'similar': near,
       }, 404);
     }

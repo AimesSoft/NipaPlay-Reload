@@ -4,7 +4,7 @@
 
 ## 实时接口
 
-`nipa list` 列当前注册的动作；`nipa describe ACTION` 返回该动作的 ActionSpec、宿主前置和 `usage`。`usage` 包含所属能力族的说明、effect 的含义、结果判读与未知结果恢复原则。`nipa describe FAMILY` 列该族的使用说明及已注册动作。
+`nipa list` 按能力族列出动作数量，并点名不可用、需要宿主准备或正被替换的动作；`nipa list --actions` 逐项列出全部动作，`--full` 附带完整说明与 schema。`nipa describe ACTION` 返回该动作的 ActionSpec、宿主前置和 `usage`。`usage` 包含所属能力族的说明、effect 的含义、结果判读与未知结果恢复原则。`nipa describe FAMILY` 列该族的使用说明及已注册动作。
 
 直接调用 `capability.describe {"family":"playback.kernel"}` 也可查询单个动作；family 字段兼容原有能力族查询。它读取接收端的注册目录，不执行被查询动作，也不依赖知识包。`knowledge.locate` 仅负责将同一实时契约连接到应用文档与静态源码引用。
 
