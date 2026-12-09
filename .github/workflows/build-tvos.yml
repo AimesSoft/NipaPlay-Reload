@@ -121,7 +121,7 @@ jobs:
     name: Build tvOS package
     needs: [changes, release-in-progress]
     if: ${{ !cancelled() && needs.release-in-progress.outputs.active != 'true' && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.build != 'false') }}
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 120
     env:
       NIPAPLAY_TMDB_TOKEN: ${{ secrets.NIPAPLAY_TMDB_TOKEN }}

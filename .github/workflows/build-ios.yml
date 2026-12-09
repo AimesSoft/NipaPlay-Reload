@@ -57,7 +57,7 @@ permissions:
 jobs:
   build:
     name: Build iOS IPA
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 150
     outputs:
       version: ${{ steps.setup.outputs.version }}
