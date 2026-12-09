@@ -108,7 +108,7 @@ chmod +x "${APPDIR}/${APP_NAME}"
 
 echo "--- linuxdeployqt (bundle dependencies) ---"
 export LD_LIBRARY_PATH="${PWD}/${APPDIR}/lib:${LD_LIBRARY_PATH:-}"
-export LINUXDEPLOYQT_EXCLUDE_LIBS="libgio-2.0.so*;libglib-2.0.so*;libgobject-2.0.so*;libgmodule-2.0.so*;libgthread-2.0.so*;libgdk_pixbuf-2.0.so*;librsvg-2.so*;libEGL.so*;libGL.so*;libGLESv2.so*;libGLX.so*;libOpenGL.so*;libGLdispatch.so*;libgbm.so*;libdrm.so*;libvulkan.so*"
+export LINUXDEPLOYQT_EXCLUDE_LIBS="libgio-2.0.so*;libglib-2.0.so*;libgobject-2.0.so*;libgmodule-2.0.so*;libgthread-2.0.so*;libgdk_pixbuf-2.0.so*;librsvg-2.so*;libEGL.so*;libGL.so*;libGLESv2.so*;libGLX.so*;libOpenGL.so*;libGLdispatch.so*;libgbm.so*;libdrm.so*;libvulkan.so*;libva.so*;libva-drm.so*;libva-x11.so*;libva-wayland.so*"
 linuxdeployqt "${APPDIR}/${APP_NAME}" -unsupported-allow-new-glibc -bundle-non-qt-libs
 
 echo "--- prune host-sensitive libraries (GLib/GIO + GPU stack) ---"
@@ -117,7 +117,8 @@ find "${APPDIR}" -type f \( \
   -name "libgmodule-2.0.so*" -o -name "libgthread-2.0.so*" -o -name "libgdk_pixbuf-2.0.so*" -o \
   -name "librsvg-2.so*" -o -name "libEGL.so*" -o -name "libGL.so*" -o -name "libGLESv2.so*" -o \
   -name "libGLX.so*" -o -name "libOpenGL.so*" -o -name "libGLdispatch.so*" -o \
-  -name "libgbm.so*" -o -name "libdrm.so*" -o -name "libvulkan.so*" \
+  -name "libgbm.so*" -o -name "libdrm.so*" -o -name "libvulkan.so*" -o \
+  -name "libva.so*" -o -name "libva-*.so*" \
 \) -print -delete
 find "${APPDIR}" -type d \( -path "*/gio/modules" -o -path "*/gdk-pixbuf-2.0" \) -prune -print -exec rm -rf {} + || true
 if [ -f "${APPDIR}/AppRun" ] && head -n 1 "${APPDIR}/AppRun" | grep -q "^#!"; then
