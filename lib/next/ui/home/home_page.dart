@@ -190,7 +190,7 @@ class _NextHomePageState extends State<NextHomePage> {
   /// one its last turn presented.
   UiWork? _chatWork() {
     if (_chatFocus != null) return _chatFocus;
-    for (final card in _chat.turns.lastOrNull?.cards ?? const <UiCard>[]) {
+    for (final card in _chat.lastTurn?.cards ?? const <UiCard>[]) {
       switch (card) {
         case UiCandidatesCard(:final items) when items.isNotEmpty:
           return items.first.work;

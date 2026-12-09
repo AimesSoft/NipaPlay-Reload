@@ -215,8 +215,9 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
   /// Every thread, including background helpers. All thread-local host messages
   /// carry params.threadId; the legacy display selects foreground host updates.
   @override
-  Stream<ChatMessage> get threadDisplay => _display.stream.where(
-      (message) => message['method'] != 'host/slashCommandResult');
+  Stream<ChatMessage> get threadDisplay => _display.stream.where((message) =>
+      !const {'host/slashCommandResult', 'host/commandsChanged'}
+          .contains(message['method']));
   Stream<ChatMessage> get localThreadDisplay => _display.stream;
   @override
   Stream<ChatMessage> get userInputRequests => _questions.stream;
@@ -791,6 +792,12 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
               uri.hasPort && uri.userInfo.isEmpty && uri.hasQuery) {
             _dshWebUri = uri;
           }
+          continue;
+        }
+        if (wireMethod == 'nipa/commandsChanged') {
+          // A DSH plugin added or took away a slash command: the
+          // conversation's command menu reads them again.
+          _display.add({'method': 'host/commandsChanged', 'params': const {}});
           continue;
         }
         // A stream delta is redacted by protectChatDelta below (together with
