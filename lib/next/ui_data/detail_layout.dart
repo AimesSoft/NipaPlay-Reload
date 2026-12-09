@@ -213,7 +213,7 @@ extension UiDetailLayout on UiDataService {
             conflictAlgorithm: ConflictAlgorithm.replace);
       }
     } else {
-      final entity = await _localWork(scope);
+      final entity = await _localWork(scope, write: true);
       await media.store.overrideFields([
         {
           'entityId': entity,
@@ -233,9 +233,14 @@ extension UiDetailLayout on UiDataService {
   }
 
   /// A work entity of this device's library; a merged library ID names
-  /// its owners through media.management.targets.
-  Future<String> _localWork(String workId) async {
-    final id = await canonicalFileId(db, await media.localWorkId(workId));
+  /// its owners through media.management.targets. A [write] refuses a
+  /// merged ID that holds several works here.
+  Future<String> _localWork(String workId, {bool write = false}) async {
+    final id = await canonicalFileId(
+        db,
+        await (write
+            ? media.writableWorkId(workId)
+            : media.localWorkId(workId)));
     final rows = await db.query('media_entities',
         columns: ['kind'], where: 'id=?', whereArgs: [id]);
     if (rows.isEmpty || rows.single['kind'] != 'work') {
