@@ -210,6 +210,12 @@ abstract interface class VideoStageHost {
   bool key(KeyEvent event);
 }
 
+/// A [VideoStageHost] whose controls come and go: while they are hidden,
+/// the stage hides the mouse pointer over the picture as well.
+abstract interface class StageControlsVisibility {
+  ValueListenable<bool> get controlsShown;
+}
+
 /// Next's playback: everything in Next that is not the player itself reads
 /// and drives what plays through this: Next's own layer plays
 /// ([SessionPlayback] over [NextPlayerHost]). Classic's player meets it only
