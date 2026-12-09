@@ -43,7 +43,7 @@ permissions:
 jobs:
   prepare:
     name: Prepare macOS Dependencies
-    runs-on: macos-26
+    runs-on: xcode-27
     outputs:
       version: ${{ steps.metadata.outputs.version }}
       artifact-name: ${{ steps.metadata.outputs.artifact-name }}
@@ -295,7 +295,7 @@ jobs:
   build:
     name: Build macOS Packages (${{ matrix.architecture }})
     needs: prepare
-    runs-on: macos-26
+    runs-on: xcode-27
     strategy:
       fail-fast: false
       max-parallel: 3

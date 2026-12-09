@@ -429,7 +429,7 @@ jobs:
     name: Publish iOS to App Store Connect
     needs: [Publish, Build-iOS]
     if: success()
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 120
     permissions:
       contents: read
@@ -637,7 +637,7 @@ jobs:
   Publish-iOS-Existing-Run:
     name: Publish existing iOS artifact to App Store Connect
     if: inputs.publish_ios_from_run_id != ''
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 120
     permissions:
       actions: read
