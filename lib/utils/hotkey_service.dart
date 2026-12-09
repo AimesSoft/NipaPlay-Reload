@@ -23,6 +23,23 @@ bool shouldBlockDesktopHotkeys({
       playerHotkeysSuppressed;
 }
 
+/// 热键是否应当处于注册状态。
+///
+/// inapp 热键由 hotkey_manager 挂在 [HardwareKeyboard] 上，一旦注册，
+/// 匹配的按键会在到达焦点树之前被直接消费。因此"是否注册"必须成为
+/// 快捷键唯一的作用域边界：
+/// - 仅当处于播放器作用域（播放页或独立播放器窗口）；
+/// - 且没有 overlay 弹层；
+/// - 且没有文本输入框聚焦（让按键直达输入框，例如弹幕偏移秒数输入）。
+@visibleForTesting
+bool shouldRegisterPlayerHotkeys({
+  required bool playerHotkeysAllowed,
+  required bool hasActiveOverlay,
+  required bool isEditableTextFocused,
+}) {
+  return playerHotkeysAllowed && !hasActiveOverlay && !isEditableTextFocused;
+}
+
 /// 热键管理服务，用于替代Flutter内部的键盘事件处理
 class HotkeyService extends ChangeNotifier {
   static final HotkeyService _instance = HotkeyService._internal();
@@ -64,6 +81,24 @@ class HotkeyService extends ChangeNotifier {
   // 大屏幕模式拥有独立的焦点与遥控输入层，激活时必须屏蔽全部旧热键。
   bool _isLargeScreenModeActive = false;
 
+  // 播放器热键作用域：由应用外壳（主页面）声明当前是否处于播放器上下文。
+  // 作用域之外一律不注册热键，避免快捷键在首页等非播放页面吞掉按键。
+  bool _playerHotkeysAllowed = false;
+
+  // 是否已挂载主焦点变化监听
+  bool _focusListenerAttached = false;
+
+  // 快捷键配置是否已完成加载。初始化完成前不允许注册，避免异步加载期间
+  // 被过早注册、随后又被初始化流程清空导致注册数归零。
+  bool _initialized = false;
+
+  // 注册代数：每次注销/重新注册都会递增，用于中止过期的异步注册流程
+  int _registrationGeneration = 0;
+
+  // 串行化注册协调：同一时刻只允许一个协调流程在跑，后续请求合并为一次重启。
+  bool _reconcileInFlight = false;
+  bool _reconcilePending = false;
+
   // overlay 计数器，>0 时表示有对话框/overlay 在视频播放界面上方
   static int _overlayCount = 0;
 
@@ -73,15 +108,15 @@ class HotkeyService extends ChangeNotifier {
   static void overlayPush() {
     _overlayCount++;
     if (_overlayCount == 1) {
-      HotkeyService().unregisterHotkeys();
+      HotkeyService()._unregisterHotkeysSync();
     }
   }
 
-  /// overlay 关闭时调用：1→0 时恢复热键
+  /// overlay 关闭时调用：1→0 时按当前作用域恢复热键
   static void overlayPop() {
     if (_overlayCount > 0) _overlayCount--;
     if (_overlayCount == 0) {
-      HotkeyService().registerHotkeys();
+      HotkeyService()._syncRegistrationWithUiState();
     }
   }
 
@@ -99,62 +134,174 @@ class HotkeyService extends ChangeNotifier {
       return;
     }
 
-    _isForwardKeyPressed = false;
-    _longPressTimer?.cancel();
-    if (_isSpeedBoostActive) {
-      _stopSpeedBoost();
-    }
+    // 大屏模式接管输入：复位长按/倍速，避免遗留倍速状态。
+    _resetTransientKeyState();
   }
 
   // 初始化热键服务
   Future<void> initialize(BuildContext context) async {
     _context = context;
+    _ensureFocusListenerAttached();
 
+    // 加载快捷键配置期间一律不注册：作用域声明可能先于初始化到达，
+    // 此前若注册会在初始化结束前被清空，表现为“已进入作用域但注册数为 0”。
     if (!_supportsHotkeys) {
       await loadShortcuts();
+      _initialized = true;
       return;
     }
 
-    // 初始化hotkey_manager，但不注册任何热键
-    await hotKeyManager.unregisterAll();
-
-    // 加载快捷键配置
     await loadShortcuts();
+    _initialized = true;
 
-    // 不在此处注册热键，等待明确调用
-    ////debugPrint('[HotkeyService] 初始化完成，等待指令注册热键');
+    // 初始化完成后按当前作用域声明补一次注册（通常为不注册）。
+    await _reconcile();
   }
 
-  // 注册热键
-  Future<void> registerHotkeys() async {
+  /// 挂载主焦点变化监听（幂等）。
+  void _ensureFocusListenerAttached() {
+    if (_focusListenerAttached) return;
+    _focusListenerAttached = true;
+    FocusManager.instance.addListener(_handlePrimaryFocusChanged);
+  }
+
+  /// 主焦点变化：文本输入框获得焦点时立即注销热键，让按键直达输入框
+  /// （例如弹幕偏移秒数、SRT 偏移等播放器控件内的输入框）；
+  /// 焦点离开输入框后，若仍处于播放器作用域则恢复注册。
+  void _handlePrimaryFocusChanged() {
     if (!_supportsHotkeys) return;
-    if (hasActiveOverlay) {
-      await unregisterHotkeys();
+    _syncRegistrationWithUiState();
+  }
+
+  /// 按当前 UI 状态同步热键注册状态。
+  void _syncRegistrationWithUiState() {
+    if (!_supportsHotkeys || !_initialized) return;
+    if (_shouldRegisterNow()) {
+      if (_registeredHotkeys.isEmpty) {
+        // 若已有协调流程在跑，这里会合并为一次重启。
+        unawaited(_reconcile());
+      }
+    } else {
+      _unregisterHotkeysSync();
+    }
+  }
+
+  /// 当前是否应当处于注册状态。
+  bool _shouldRegisterNow() {
+    return _initialized &&
+        shouldRegisterPlayerHotkeys(
+          playerHotkeysAllowed: _playerHotkeysAllowed,
+          hasActiveOverlay: hasActiveOverlay,
+          isEditableTextFocused: _isEditableTextFocused(),
+        );
+  }
+
+  /// 由应用外壳（主页面）声明当前是否处于播放器作用域。
+  ///
+  /// 作用域依据：正在播放且当前位于播放页，或播放器已拆离到独立窗口。
+  /// 进入作用域时按需注册热键；离开作用域时立即注销，
+  /// 确保快捷键仅在播放器内生效，其他页面的按键不受影响。
+  void setPlayerHotkeysAllowed(bool allowed) {
+    if (_playerHotkeysAllowed == allowed) {
       return;
     }
-    // 先清理已注册的热键，再重新注册
-    if (_registeredHotkeys.isNotEmpty) {
-      //debugPrint('[HotkeyService] 清理现有热键后重新注册');
-      await unregisterHotkeys();
+    _playerHotkeysAllowed = allowed;
+    if (!_supportsHotkeys) {
+      return;
     }
-    await registerAllHotkeys();
+    if (allowed) {
+      _syncRegistrationWithUiState();
+    } else {
+      _unregisterHotkeysSync();
+    }
   }
 
-  // 注销热键
-  Future<void> unregisterHotkeys() async {
+  /// 同步注销全部热键。
+  ///
+  /// hotkey_manager 对 inapp 热键的注销不经过平台通道，逐个注销可立即
+  /// 生效，避免焦点已切换到文本输入框、或已离开播放器作用域时热键仍
+  /// 短暂吞键。同时递增注册代数，作废任何仍在进行中的异步注册流程。
+  void _unregisterHotkeysSync() {
+    _registrationGeneration++;
+    _resetTransientKeyState();
     if (!_supportsHotkeys) {
       _registeredHotkeys.clear();
       return;
     }
-    await hotKeyManager.unregisterAll();
+    _clearTrackedHotkeysSync();
+  }
+
+  void _clearTrackedHotkeysSync() {
     if (_registeredHotkeys.isEmpty) {
-      //debugPrint('[HotkeyService] 没有已注册的热键需要注销');
       return;
     }
-    //debugPrint('[HotkeyService] 开始注销 ${_registeredHotkeys.length} 个热键');
-    // 清空已注册列表，以便下次可以重新注册
+    final pending = List<HotKey>.of(_registeredHotkeys);
     _registeredHotkeys.clear();
-    //debugPrint('[HotkeyService] 热键注销完成');
+    for (final hotKey in pending) {
+      // inapp 热键的 unregister 不涉及平台通道，调用即同步生效。
+      unawaited(hotKeyManager.unregister(hotKey));
+    }
+  }
+
+  /// 重置与按键相关的瞬时状态（长按快进计时器、倍速）。
+  ///
+  /// 注销热键时必须调用：inapp 热键被注销后不会再收到 keyUp，
+  /// 若保留计时器，离开播放页后计时器仍会启动倍速；若保留倍速状态，
+  /// 则再也无法恢复。这里统一复位，保证退出作用域即恢复原倍速。
+  void _resetTransientKeyState() {
+    _longPressTimer?.cancel();
+    _longPressTimer = null;
+    _isForwardKeyPressed = false;
+    if (_isSpeedBoostActive) {
+      _isSpeedBoostActive = false;
+      _playbackTarget?.stopSpeedBoost();
+    }
+  }
+
+  // 注册热键
+  Future<void> registerHotkeys() async {
+    await _reconcile();
+  }
+
+  // 注销热键
+  Future<void> unregisterHotkeys() async {
+    _unregisterHotkeysSync();
+  }
+
+  /// 串行化的注册协调流程。
+  ///
+  /// 唯一异步点是开头的 [HotKeyManager.unregisterAll]（平台通道）；之后的
+  /// 整批注册完全同步，因此不会被焦点/页面切换插入，从根本上消除
+  /// “注册到一半离开作用域后仍残留”的竞态。若协调期间状态再次变化，
+  /// 通过 [_reconcilePending] 合并为一次重启。
+  Future<void> _reconcile() async {
+    if (!_supportsHotkeys) return;
+    if (_reconcileInFlight) {
+      _reconcilePending = true;
+      return;
+    }
+    _reconcileInFlight = true;
+    try {
+      do {
+        _reconcilePending = false;
+        final int generation = ++_registrationGeneration;
+        await hotKeyManager.unregisterAll();
+        _registeredHotkeys.clear();
+        // 等待期间被注销/状态变化：本次流程作废。
+        if (generation != _registrationGeneration) {
+          if (!_reconcilePending) return;
+          continue;
+        }
+        if (!_shouldRegisterNow()) {
+          _resetTransientKeyState();
+          if (!_reconcilePending) return;
+          continue;
+        }
+        _registerAllHotkeysSync();
+      } while (_reconcilePending);
+    } finally {
+      _reconcileInFlight = false;
+    }
   }
 
   // 加载保存的快捷键配置
@@ -220,145 +367,128 @@ class HotkeyService extends ChangeNotifier {
     await prefs.setString(_shortcutsKey, json.encode(_shortcuts));
   }
 
-  // 注册所有热键
+  // 注册所有热键（兼容入口，实际走串行化协调流程）
   Future<void> registerAllHotkeys() async {
-    if (!_supportsHotkeys) return;
-    if (hasActiveOverlay) {
-      await unregisterHotkeys();
-      return;
-    }
-    //debugPrint('[HotkeyService] 开始注册所有热键');
-    // 先清除所有已注册的热键
-    await hotKeyManager.unregisterAll();
-    _registeredHotkeys.clear();
+    await _reconcile();
+  }
 
+  /// 同步注册全部热键。
+  ///
+  /// 调用方（[_reconcile]）已确认当前应处于注册状态；此方法内不包含任何
+  /// await，因此整批注册是原子的，不会被焦点或页面切换插入。
+  void _registerAllHotkeysSync() {
     // 注册播放/暂停热键
-    await _registerHotkey('play_pause', '播放/暂停', _handlePlayPause);
-
+    _registerHotkeySync('play_pause', '播放/暂停', _handlePlayPause);
     // 注册全屏热键
-    await _registerHotkey('fullscreen', '全屏', _handleFullscreen);
-
+    _registerHotkeySync('fullscreen', '全屏', _handleFullscreen);
     // 注册快退热键
-    await _registerHotkey('rewind', '快退', _handleRewind);
-
+    _registerHotkeySync('rewind', '快退', _handleRewind);
     // 注册快进热键（支持长按倍速）
-    await _registerForwardHotkeyWithLongPress();
-
+    _registerForwardHotkeyWithLongPressSync();
     // 注册弹幕开关热键
-    await _registerHotkey('toggle_danmaku', '弹幕开关', _handleToggleDanmaku);
-
+    _registerHotkeySync('toggle_danmaku', '弹幕开关', _handleToggleDanmaku);
     // 注册音量增加热键
-    await _registerHotkey('volume_up', '音量+', _handleVolumeUp);
-
+    _registerHotkeySync('volume_up', '音量+', _handleVolumeUp);
     // 注册音量减少热键
-    await _registerHotkey('volume_down', '音量-', _handleVolumeDown);
+    _registerHotkeySync('volume_down', '音量-', _handleVolumeDown);
 
-    await _registerHotkey('speed_up', '倍速 +0.1', () => _changePlaybackRate(0.1));
-    await _registerHotkey('speed_down', '倍速 -0.1', () => _changePlaybackRate(-0.1));
-    await _registerHotkey('speed_reset', '恢复 1 倍速', () => _changePlaybackRate(null));
+    _registerHotkeySync('speed_up', '倍速 +0.1', () => _changePlaybackRate(0.1));
+    _registerHotkeySync('speed_down', '倍速 -0.1', () => _changePlaybackRate(-0.1));
+    _registerHotkeySync('speed_reset', '恢复 1 倍速', () => _changePlaybackRate(null));
 
     // 注册上一集热键
-    await _registerHotkey('previous_episode', '上一集', _handlePreviousEpisode);
-
+    _registerHotkeySync('previous_episode', '上一集', _handlePreviousEpisode);
     // 注册下一集热键
-    await _registerHotkey('next_episode', '下一集', _handleNextEpisode);
-
+    _registerHotkeySync('next_episode', '下一集', _handleNextEpisode);
     // 注册发送弹幕热键
-    await _registerHotkey('send_danmaku', '发送弹幕', _handleSendDanmaku);
-
+    _registerHotkeySync('send_danmaku', '发送弹幕', _handleSendDanmaku);
     // 注册跳过热键
-    await _registerHotkey('skip', '跳过', _handleSkip);
-
+    _registerHotkeySync('skip', '跳过', _handleSkip);
     // 注册逐帧前进热键
-    await _registerHotkey('step_forward', '逐帧前进', _handleStepForward);
-
+    _registerHotkeySync('step_forward', '逐帧前进', _handleStepForward);
     // 注册逐帧后退热键
-    await _registerHotkey('step_backward', '逐帧后退', _handleStepBackward);
-
+    _registerHotkeySync('step_backward', '逐帧后退', _handleStepBackward);
     // 注册窗口适配视频热键
-    await _registerHotkey('resize_to_video', '窗口适配视频', _handleResizeToVideo);
-
+    _registerHotkeySync('resize_to_video', '窗口适配视频', _handleResizeToVideo);
     // 注册画中画热键
-    await _registerHotkey(
+    _registerHotkeySync(
       'toggle_picture_in_picture',
       '切换画中画',
       _handleTogglePictureInPicture,
     );
-
     // 注册独立窗口热键
-    await _registerHotkey(
+    _registerHotkeySync(
       'toggle_detached_player',
       '切换独立窗口',
       _handleToggleDetachedPlayer,
     );
-
     // 注册ESC键退出全屏
-    await _registerEscapeKey();
-
-    //debugPrint('[HotkeyService] 所有热键注册完成，已注册 ${_registeredHotkeys.length} 个热键');
+    _registerEscapeKeySync();
   }
 
-  // 注册单个热键
-  Future<void> _registerHotkey(
+  /// 同步注册单个热键。
+  ///
+  /// hotkey_manager 对 inapp 热键的 [HotKeyManager.register] 内部不等待
+  /// 平台通道，调用即同步写入其注册表；因此这里不 await，保证整批注册
+  /// 过程原子、不被并发状态变化插入。
+  void _registerHotkeySync(
     String action,
     String description,
-    Function handler,
-  ) async {
+    VoidCallback handler,
+  ) {
     final keyString = _shortcuts[action];
     if (keyString == null) {
-      ////debugPrint('[HotkeyService] 未找到 $action 的快捷键配置');
       return;
     }
-
-    try {
-      final keyInfo = _parseKeyString(keyString);
-      if (keyInfo == null) {
-        ////debugPrint('[HotkeyService] 无法解析快捷键: $keyString');
-        return;
-      }
-
-      final hotKey = HotKey(
-        key: keyInfo.keyCode,
-        modifiers: keyInfo.modifiers,
-        scope: HotKeyScope.inapp,
-      );
-
-      await hotKeyManager.register(
+    final keyInfo = _parseKeyString(keyString);
+    if (keyInfo == null) {
+      return;
+    }
+    final hotKey = HotKey(
+      key: keyInfo.keyCode,
+      modifiers: keyInfo.modifiers,
+      scope: HotKeyScope.inapp,
+    );
+    unawaited(
+      hotKeyManager.register(
         hotKey,
         keyDownHandler: (HotKey hotKey) {
           if (_shouldBlockHotkey()) {
             return;
           }
-          ////debugPrint('[HotkeyService] 热键触发: $description ($keyString)');
           handler();
         },
-      );
-
-      _registeredHotkeys.add(hotKey);
-      ////debugPrint('[HotkeyService] 已注册热键: $description ($keyString)');
-    } catch (e) {
-      ////debugPrint('[HotkeyService] 注册热键失败 $description ($keyString): $e');
-    }
+      ).catchError((Object error) {
+        debugPrint('[HotkeyService] 注册热键失败 $description ($keyString): $error');
+      }),
+    );
+    _registeredHotkeys.add(hotKey);
   }
 
   bool _isEditableTextFocused() {
-    final focusedContext = FocusManager.instance.primaryFocus?.context;
+    final FocusNode? focus = FocusManager.instance.primaryFocus;
+    final BuildContext? focusedContext = focus?.context;
     if (focusedContext == null) {
       return false;
     }
-    return focusedContext.widget is EditableText;
+    if (focusedContext.widget is EditableText) {
+      return true;
+    }
+    // EditableText 用内部 Focus 组件承载焦点，primaryFocus 的 context 指向
+    // 该 Focus 而不是 EditableText 本身，必须向上查找其 State 才能识别
+    // 真实输入框（TextField/TextFormField/CupertinoTextField/SearchBar 等）。
+    return focusedContext.findAncestorStateOfType<EditableTextState>() != null;
   }
 
   bool _shouldBlockHotkey() {
     if (_isLargeScreenModeActive) {
       return true;
     }
-    final videoState = _getVideoPlayerState();
     return shouldBlockDesktopHotkeys(
       isLargeScreenModeActive: false,
       hasActiveOverlay: hasActiveOverlay,
       isEditableTextFocused: _isEditableTextFocused(),
-      playerHotkeysSuppressed: videoState?.hotkeysSuppressed ?? false,
+      playerHotkeysSuppressed: _playbackTarget?.hotkeysSuppressed ?? false,
     );
   }
 
@@ -387,26 +517,22 @@ class HotkeyService extends ChangeNotifier {
   }
 
   // 特别处理ESC键
-  Future<void> _registerEscapeKey() async {
-    try {
-      final hotKey = HotKey(
-        key: PhysicalKeyboardKey.escape,
-        scope: HotKeyScope.inapp,
-      );
-
-      await hotKeyManager.register(
+  void _registerEscapeKeySync() {
+    final hotKey = HotKey(
+      key: PhysicalKeyboardKey.escape,
+      scope: HotKeyScope.inapp,
+    );
+    unawaited(
+      hotKeyManager.register(
         hotKey,
         keyDownHandler: (HotKey hotKey) {
-          ////debugPrint('[HotkeyService] ESC键被按下 - 退出全屏');
           _handleEscape();
         },
-      );
-
-      _registeredHotkeys.add(hotKey);
-      ////debugPrint('[HotkeyService] 已注册ESC热键');
-    } catch (e) {
-      ////debugPrint('[HotkeyService] 注册ESC热键失败: $e');
-    }
+      ).catchError((Object error) {
+        debugPrint('[HotkeyService] 注册ESC热键失败: $error');
+      }),
+    );
+    _registeredHotkeys.add(hotKey);
   }
 
   // 解析键位字符串
@@ -719,6 +845,10 @@ class HotkeyService extends ChangeNotifier {
 
   // 获取VideoPlayerState实例
   VideoPlayerState? _getVideoPlayerState() {
+    final resolver = debugVideoStateResolver;
+    if (resolver != null) {
+      return resolver();
+    }
     if (_context == null) {
       ////debugPrint('[HotkeyService] 上下文为空，无法获取VideoPlayerState');
       return null;
@@ -734,10 +864,7 @@ class HotkeyService extends ChangeNotifier {
 
   // 热键处理函数
   void _handlePlayPause() {
-    final videoState = _getVideoPlayerState();
-    if (videoState != null) {
-      videoState.togglePlayPause();
-    }
+    _playbackTarget?.togglePlayPause();
   }
 
   void _handleFullscreen() {
@@ -746,10 +873,7 @@ class HotkeyService extends ChangeNotifier {
       unawaited(windowService.toggleDetachedFullscreen());
       return;
     }
-    final videoState = _getVideoPlayerState();
-    if (videoState != null) {
-      videoState.toggleFullscreen();
-    }
+    _playbackTarget?.toggleFullscreen();
   }
 
   void _handleRewind() {
@@ -761,10 +885,7 @@ class HotkeyService extends ChangeNotifier {
       _handlePreviousEpisode();
       return;
     }
-    final videoState = _getVideoPlayerState();
-    if (videoState != null) {
-      videoState.seekBackwardByStep();
-    }
+    _playbackTarget?.seekBackwardByStep();
   }
 
   void _handleForward() {
@@ -776,91 +897,59 @@ class HotkeyService extends ChangeNotifier {
       _handleNextEpisode();
       return;
     }
-    final videoState = _getVideoPlayerState();
-    if (videoState != null) {
-      videoState.seekForwardByStep();
-    }
+    _playbackTarget?.seekForwardByStep();
   }
 
   void _handleToggleDanmaku() {
-    final videoState = _getVideoPlayerState();
-    if (videoState != null) {
-      videoState.toggleDanmakuVisible();
-    }
+    _playbackTarget?.toggleDanmakuVisible();
   }
 
   void _changePlaybackRate(double? delta) {
-    final state = _getVideoPlayerState();
-    if (state == null || !state.hasVideo) return;
+    final target = _playbackTarget;
+    if (target == null || !target.hasVideo) return;
     final rate = delta == null
         ? 1.0
-        : ((state.playbackRate * 10).round() + (delta * 10).round()) / 10;
-    unawaited(state.setPlaybackRate(rate));
+        : ((target.playbackRate * 10).round() + (delta * 10).round()) / 10;
+    unawaited(target.setPlaybackRate(rate));
   }
 
   void _handleVolumeUp() {
-    final videoState = _getVideoPlayerState();
-    if (videoState != null) {
-      videoState.increaseVolume();
-    }
+    _playbackTarget?.increaseVolume();
   }
 
   void _handleVolumeDown() {
-    final videoState = _getVideoPlayerState();
-    if (videoState != null) {
-      videoState.decreaseVolume();
-    }
+    _playbackTarget?.decreaseVolume();
   }
 
   void _handlePreviousEpisode() {
-    final videoState = _getVideoPlayerState();
-    if (videoState != null) {
-      videoState.playPreviousEpisode();
-    }
+    _playbackTarget?.playPreviousEpisode();
   }
 
   void _handleNextEpisode() {
-    final videoState = _getVideoPlayerState();
-    if (videoState != null) {
-      videoState.playNextEpisode();
-    }
+    _playbackTarget?.playNextEpisode();
   }
 
   void _handleSendDanmaku() {
-    ////debugPrint('[HotkeyService] 处理发送弹幕快捷键');
-
     // 先检查是否已经有弹幕对话框在显示
     final dialogManager = DanmakuDialogManager();
 
     // 如果已经在显示弹幕对话框，则关闭它，否则显示新对话框
     if (!dialogManager.handleSendDanmakuHotkey()) {
       // 对话框未显示，显示新对话框
-      final videoState = _getVideoPlayerState();
-      if (videoState != null) {
-        videoState.showSendDanmakuDialog();
-      }
+      _playbackTarget?.showSendDanmakuDialog();
     }
   }
 
   void _handleSkip() {
-    final videoState = _getVideoPlayerState();
-    if (videoState != null) {
-      videoState.skip();
-    }
+    _playbackTarget?.skip();
   }
 
   void _handleStepForward() {
-    final videoState = _getVideoPlayerState();
-    if (videoState != null) {
-      videoState.stepForward();
-    }
+    _playbackTarget?.stepForward();
   }
 
   void _handleStepBackward() {
-    final videoState = _getVideoPlayerState();
-    if (videoState != null) {
-      videoState.stepBackward();
-    }
+    _playbackTarget?.stepBackward();
   }
 
   void _handleResizeToVideo() {
@@ -869,10 +958,7 @@ class HotkeyService extends ChangeNotifier {
       unawaited(windowService.resizeDetachedWindowToVideo());
       return;
     }
-    final videoState = _getVideoPlayerState();
-    if (videoState != null) {
-      videoState.resizeWindowToVideoSize();
-    }
+    _playbackTarget?.resizeWindowToVideoSize();
   }
 
   void _handleTogglePictureInPicture() {
@@ -912,7 +998,7 @@ class HotkeyService extends ChangeNotifier {
   }
 
   // 注册快进热键，支持长按倍速
-  Future<void> _registerForwardHotkeyWithLongPress() async {
+  void _registerForwardHotkeyWithLongPressSync() {
     final keyString = _shortcuts['forward'];
     if (keyString == null || keyString.isEmpty) {
       return;
@@ -923,14 +1009,13 @@ class HotkeyService extends ChangeNotifier {
       return;
     }
 
-    try {
-      final hotKey = HotKey(
-        key: keyInfo.keyCode,
-        modifiers: keyInfo.modifiers,
-        scope: HotKeyScope.inapp,
-      );
-
-      await hotKeyManager.register(
+    final hotKey = HotKey(
+      key: keyInfo.keyCode,
+      modifiers: keyInfo.modifiers,
+      scope: HotKeyScope.inapp,
+    );
+    unawaited(
+      hotKeyManager.register(
         hotKey,
         keyDownHandler: (HotKey hotKey) {
           if (_shouldBlockHotkey()) {
@@ -938,18 +1023,16 @@ class HotkeyService extends ChangeNotifier {
           }
           _handleForwardKeyDown();
         },
+        // keyUp 不检查 block：无论当前处于什么状态都必须复位长按/倍速，
+        // 否则退出播放页后再松手会导致倍速无法恢复。
         keyUpHandler: (HotKey hotKey) {
-          if (_shouldBlockHotkey()) {
-            return;
-          }
           _handleForwardKeyUp();
         },
-      );
-
-      _registeredHotkeys.add(hotKey);
-    } catch (e) {
-      ////debugPrint('[HotkeyService] 注册快进热键失败: $e');
-    }
+      ).catchError((Object error) {
+        debugPrint('[HotkeyService] 注册快进热键失败: $error');
+      }),
+    );
+    _registeredHotkeys.add(hotKey);
   }
 
   void _handleForwardKeyDown() {
@@ -964,19 +1047,21 @@ class HotkeyService extends ChangeNotifier {
     // 启动长按检测计时器
     _longPressTimer =
         Timer(const Duration(milliseconds: _longPressThreshold), () {
-      if (_isForwardKeyPressed && !_isSpeedBoostActive) {
+      // 计时期间可能已离开播放器作用域或聚焦输入框：此时不得再进入倍速。
+      if (_isForwardKeyPressed && !_isSpeedBoostActive && _shouldRegisterNow()) {
         _startSpeedBoost();
       }
     });
   }
 
   void _handleForwardKeyUp() {
-    // ✅ 修复：无论是否 block，倍速和按键状态必须先重置，
+    // 无论是否 block，倍速和按键状态必须先重置，
     // 否则 keyUp 被 block 吞掉时会导致倍速卡住不恢复。
     _isForwardKeyPressed = false;
 
     // 取消长按计时器
     _longPressTimer?.cancel();
+    _longPressTimer = null;
 
     if (_isSpeedBoostActive) {
       // 如果正在倍速播放，停止倍速
@@ -994,21 +1079,18 @@ class HotkeyService extends ChangeNotifier {
   }
 
   void _startSpeedBoost() {
-    final videoState = _getVideoPlayerState();
-    if (videoState != null) {
-      _isSpeedBoostActive = true;
-      videoState.startSpeedBoost();
-      ////debugPrint('[HotkeyService] 开始倍速播放');
+    final target = _playbackTarget;
+    if (target == null) {
+      return;
     }
+    _isSpeedBoostActive = true;
+    target.startSpeedBoost();
   }
 
   void _stopSpeedBoost() {
-    final videoState = _getVideoPlayerState();
-    if (videoState != null) {
-      _isSpeedBoostActive = false;
-      videoState.stopSpeedBoost();
-      ////debugPrint('[HotkeyService] 停止倍速播放');
-    }
+    // 先复位本地状态，确保即使播放器已被释放也不会卡在倍速标志上。
+    _isSpeedBoostActive = false;
+    _playbackTarget?.stopSpeedBoost();
   }
 
   void _handleEscape() {
@@ -1023,20 +1105,19 @@ class HotkeyService extends ChangeNotifier {
       unawaited(detachedWindow.setFullscreen(false));
       return;
     }
-    final videoState = _getVideoPlayerState();
-    if (videoState != null && videoState.isFullscreen) {
-      videoState.toggleFullscreen();
+    final target = _playbackTarget;
+    if (target != null && target.isFullscreen) {
+      target.toggleFullscreen();
     }
   }
 
   // 更新快捷键
   Future<void> updateShortcut(String action, String shortcut) async {
-    ////debugPrint('[HotkeyService] 更新快捷键: $action -> $shortcut');
     _shortcuts[action] = shortcut;
     await saveShortcuts();
-    if (!hasActiveOverlay) {
-      await registerAllHotkeys(); // 重新注册所有热键
-    }
+    // 作用域门控在协调流程内部：在快捷键设置页等非播放器上下文中
+    // 不会注册（避免吞键），回到播放器时会以新配置重新注册。
+    await _reconcile();
     notifyListeners(); // 通知监听者
   }
 
@@ -1056,12 +1137,70 @@ class HotkeyService extends ChangeNotifier {
   // 清理资源
   @override
   Future<void> dispose() async {
-    _longPressTimer?.cancel();
+    _initialized = false;
+    _registrationGeneration++;
+    _focusListenerAttached = false;
+    FocusManager.instance.removeListener(_handlePrimaryFocusChanged);
+    _resetTransientKeyState();
+    _registeredHotkeys.clear();
     if (_supportsHotkeys) {
       await hotKeyManager.unregisterAll();
     }
-    _registeredHotkeys.clear();
     super.dispose();
+  }
+
+  // ──── 测试钩子 ────
+
+  @visibleForTesting
+  int get debugRegisteredHotkeyCount => _registeredHotkeys.length;
+
+  @visibleForTesting
+  bool get debugIsEditableTextFocused => _isEditableTextFocused();
+
+  @visibleForTesting
+  bool get debugSpeedBoostActive => _isSpeedBoostActive;
+
+  @visibleForTesting
+  bool get debugForwardKeyPressed => _isForwardKeyPressed;
+
+
+  /// 允许测试注入 [VideoPlayerState] 解析器，避免构造真实播放器。
+  /// 仅用于需要真实 [VideoPlayerState] 的窗口操作；一般热键动作请用
+  /// [debugPlaybackTargetResolver]。
+  @visibleForTesting
+  VideoPlayerState? Function()? debugVideoStateResolver;
+
+  /// 允许测试注入播放器操作替身（见 [HotkeyPlaybackTarget]）。
+  @visibleForTesting
+  HotkeyPlaybackTarget? Function()? debugPlaybackTargetResolver;
+
+  HotkeyPlaybackTarget? get _playbackTarget {
+    final resolver = debugPlaybackTargetResolver;
+    if (resolver != null) {
+      return resolver();
+    }
+    final state = _getVideoPlayerState();
+    return state == null ? null : _VideoPlayerStateTarget(state);
+  }
+
+  /// 将服务恢复到未初始化的干净状态，供测试隔离使用。
+  @visibleForTesting
+  void debugResetForTest() {
+    _registrationGeneration++;
+    _registeredHotkeys.clear();
+    _playerHotkeysAllowed = false;
+    _initialized = false;
+    _isLargeScreenModeActive = false;
+    _reconcileInFlight = false;
+    _reconcilePending = false;
+    _longPressTimer?.cancel();
+    _longPressTimer = null;
+    _isForwardKeyPressed = false;
+    _isSpeedBoostActive = false;
+    _overlayCount = 0;
+    _context = null;
+    debugVideoStateResolver = null;
+    debugPlaybackTargetResolver = null;
   }
 }
 
@@ -1071,4 +1210,104 @@ class _KeyInfo {
   final List<HotKeyModifier> modifiers;
 
   _KeyInfo(this.keyCode, this.modifiers);
+}
+
+/// 热键服务依赖的播放器操作集合。
+///
+/// 不直接依赖 [VideoPlayerState] 的原因：其 `hotkeysSuppressed`、`startSpeedBoost`
+/// 等成员是 `VideoPlayerStateXxx` 扩展方法，`implements` 或子类都无法覆盖，
+/// 测试无法注入替身。这里抽出最小接口，生产实现转调真实状态。
+@visibleForTesting
+abstract class HotkeyPlaybackTarget {
+  bool get hasVideo;
+  bool get isFullscreen;
+  bool get hotkeysSuppressed;
+  double get playbackRate;
+
+  void togglePlayPause();
+  Future<void> toggleFullscreen();
+  void seekBackwardByStep();
+  void seekForwardByStep();
+  void toggleDanmakuVisible();
+  Future<void> setPlaybackRate(double rate);
+  void increaseVolume();
+  void decreaseVolume();
+  Future<void> playPreviousEpisode();
+  Future<void> playNextEpisode();
+  Future<void> showSendDanmakuDialog();
+  void skip();
+  void stepForward();
+  void stepBackward();
+  Future<void> resizeWindowToVideoSize();
+  void startSpeedBoost();
+  void stopSpeedBoost();
+}
+
+class _VideoPlayerStateTarget implements HotkeyPlaybackTarget {
+  const _VideoPlayerStateTarget(this._state);
+
+  final VideoPlayerState _state;
+
+  @override
+  bool get hasVideo => _state.hasVideo;
+
+  @override
+  bool get isFullscreen => _state.isFullscreen;
+
+  @override
+  bool get hotkeysSuppressed => _state.hotkeysSuppressed;
+
+  @override
+  double get playbackRate => _state.playbackRate;
+
+  @override
+  void togglePlayPause() => _state.togglePlayPause();
+
+  @override
+  Future<void> toggleFullscreen() => _state.toggleFullscreen();
+
+  @override
+  void seekBackwardByStep() => _state.seekBackwardByStep();
+
+  @override
+  void seekForwardByStep() => _state.seekForwardByStep();
+
+  @override
+  void toggleDanmakuVisible() => _state.toggleDanmakuVisible();
+
+  @override
+  Future<void> setPlaybackRate(double rate) => _state.setPlaybackRate(rate);
+
+  @override
+  void increaseVolume() => _state.increaseVolume();
+
+  @override
+  void decreaseVolume() => _state.decreaseVolume();
+
+  @override
+  Future<void> playPreviousEpisode() => _state.playPreviousEpisode();
+
+  @override
+  Future<void> playNextEpisode() => _state.playNextEpisode();
+
+  @override
+  Future<void> showSendDanmakuDialog() => _state.showSendDanmakuDialog();
+
+  @override
+  void skip() => _state.skip();
+
+  @override
+  void stepForward() => _state.stepForward();
+
+  @override
+  void stepBackward() => _state.stepBackward();
+
+  @override
+  Future<void> resizeWindowToVideoSize() => _state.resizeWindowToVideoSize();
+
+  @override
+  void startSpeedBoost() => _state.startSpeedBoost();
+
+  @override
+  void stopSpeedBoost() => _state.stopSpeedBoost();
 }

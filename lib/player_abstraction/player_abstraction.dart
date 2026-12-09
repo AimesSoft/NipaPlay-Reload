@@ -113,6 +113,21 @@ class Player implements core_player.AsyncExternalSubtitlePlayer {
   set activeSubtitleTracks(List<int> value) =>
       _delegate.activeSubtitleTracks = value;
 
+  /// Media Kit confirms its requested subtitle asynchronously via mpv.
+  Listenable? get subtitleTrackChanges {
+    final delegate = _delegate;
+    return delegate is MediaKitPlayerAdapter
+        ? delegate.subtitleTrackChanges
+        : null;
+  }
+
+  Future<void> removeNativeSubtitleSidecar(String id) async {
+    final delegate = _delegate;
+    if (delegate is MediaKitPlayerAdapter) {
+      await delegate.removeNativeSubtitleSidecar(id);
+    }
+  }
+
   List<int> get activeAudioTracks => _delegate.activeAudioTracks;
   set activeAudioTracks(List<int> value) => _delegate.activeAudioTracks = value;
 
@@ -165,6 +180,20 @@ class Player implements core_player.AsyncExternalSubtitlePlayer {
   }
 
   Future<void> prepare() => _delegate.prepare();
+
+  /// An Erika event identifies its player, not the media on that player. On
+  /// exit, retire that ID so queued callbacks cannot reach the next media.
+  /// Native disposal is tracked by disposeAsync(), even when open is pending.
+  Player resetAfterMediaExit({bool switchingKernel = false}) {
+    final delegate = _delegate;
+    if (!switchingKernel && delegate is ErikaPlayerAdapter) {
+      final next = delegate.retireMediaAfterExit();
+      if (!identical(next, delegate)) return Player._internal(next);
+    } else if (state != PlaybackState.stopped) {
+      state = PlaybackState.stopped;
+    }
+    return this;
+  }
 
   bool get supportsMediaLoadReadiness =>
       _delegate is core_player.MediaLoadAwarePlayer;

@@ -9,7 +9,8 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
 import android.util.Log
-import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterFragmentActivity
+import com.aimessoft.nipaplay.navigation.LiquidNavFactory
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
@@ -35,7 +36,7 @@ import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
 import java.security.MessageDigest
 
-class MainActivity: FlutterActivity() {
+class MainActivity: FlutterFragmentActivity() {
     private val STORAGE_CHANNEL = "custom_storage_channel"
     private val FILE_SELECTOR_CHANNEL = "plugins.flutter.io/file_selector"
     private val SAF_CHANNEL = "nipaplay/android_saf"
@@ -49,6 +50,11 @@ class MainActivity: FlutterActivity() {
     
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+
+        flutterEngine.platformViewsController.registry.registerViewFactory(
+            "com.aimessoft.nipaplay/liquid_nav",
+            LiquidNavFactory(flutterEngine.dartExecutor.binaryMessenger)
+        )
         
         // 存储权限通道
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, STORAGE_CHANNEL).setMethodCallHandler { call, result ->
@@ -784,6 +790,13 @@ class MainActivity: FlutterActivity() {
             return mediaSource
         }
 
+        if (uri.scheme?.lowercase() in setOf("http", "https", "rtsp")) {
+            val url = uri.toString()
+            Log.d("MainActivity", "File association URL: $url")
+            lastDeliveredOpenUri = url
+            return url
+        }
+
         val filePath = getPathFromUri(this@MainActivity, uri)
         if (filePath != null) {
             Log.d("MainActivity", "File association: $filePath")
@@ -829,25 +842,35 @@ class MainActivity: FlutterActivity() {
         }
 
         val output = mutableListOf<Map<String, Any>>()
-        collectSafVideoFiles(root, "", output)
+        collectSafVideoFiles(root.listFiles(), "", output)
         return output.sortedBy { it["relativePath"] as String }
     }
 
+    private fun hasSafBdmvMarker(entries: Array<DocumentFile>): Boolean = entries.any { entry ->
+        val name = entry.name
+        ("index.bdmv".equals(name, ignoreCase = true) ||
+            "MovieObject.bdmv".equals(name, ignoreCase = true)) && entry.isFile
+    }
+
     private fun collectSafVideoFiles(
-        current: DocumentFile,
+        entries: Array<DocumentFile>,
         relativePrefix: String,
         output: MutableList<Map<String, Any>>
     ) {
-        for (entry in current.listFiles()) {
+        val directories = mutableListOf<Pair<String, DocumentFile>>()
+        val bdmvListings = mutableMapOf<DocumentFile, Array<DocumentFile>>()
+        var hasDisc = false
+        for (entry in entries) {
             val name = entry.name ?: continue
-            val relativePath = if (relativePrefix.isEmpty()) {
-                name
-            } else {
-                "$relativePrefix$name"
-            }
+            val relativePath = "$relativePrefix$name"
 
             if (entry.isDirectory) {
-                collectSafVideoFiles(entry, "$relativePath/", output)
+                directories.add(name to entry)
+                if (name.equals("BDMV", ignoreCase = true)) {
+                    val listing = entry.listFiles()
+                    bdmvListings[entry] = listing
+                    hasDisc = hasDisc || hasSafBdmvMarker(listing)
+                }
                 continue
             }
 
@@ -869,6 +892,17 @@ class MainActivity: FlutterActivity() {
                     "modifiedMillis" to modifiedMillis,
                     "fileHash" to fileHash
                 )
+            )
+        }
+
+        for ((name, directory) in directories) {
+            if (hasDisc &&
+                    (name.equals("CERTIFICATE", ignoreCase = true) ||
+                        name.equals("menu", ignoreCase = true))) continue
+            collectSafVideoFiles(
+                bdmvListings[directory] ?: directory.listFiles(),
+                "$relativePrefix$name/",
+                output
             )
         }
     }

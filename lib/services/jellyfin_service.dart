@@ -415,13 +415,20 @@ class JellyfinService extends MediaServerServiceBase
               includeItemTypes = 'Movie,Episode,Video';
             }
 
-            final countResponse = await _makeAuthenticatedRequest(
-                '/Items?parentId=$libraryId&IncludeItemTypes=$includeItemTypes&Recursive=true&Limit=0&Fields=ParentId');
-
+            // 计数失败只影响这个数字，不能让整份媒体库列表都加载不出来
+            // （#1091）。用 Limit=1 而不是 0：有的服务端把 0 当成不限量。
             int itemCount = 0;
-            if (countResponse.statusCode == 200) {
-              final countData = json.decode(countResponse.body);
-              itemCount = countData['TotalRecordCount'] ?? 0;
+            try {
+              final countResponse = await _makeAuthenticatedRequest(
+                  '/Items?parentId=$libraryId&IncludeItemTypes=$includeItemTypes&Recursive=true&Limit=1&Fields=ParentId');
+              if (countResponse.statusCode == 200) {
+                final countData = json.decode(countResponse.body);
+                itemCount =
+                    (countData['TotalRecordCount'] as num?)?.toInt() ?? 0;
+              }
+            } catch (e) {
+              DebugLogService()
+                  .addLog('JellyfinService: 获取媒体库 $libraryId 的数量失败: $e');
             }
 
             tempLibraries.add(JellyfinLibrary(
@@ -612,9 +619,11 @@ class JellyfinService extends MediaServerServiceBase
         'JellyfinService: 获取媒体项 - sortBy: $defaultSortBy, sortOrder: $defaultSortOrder');
 
     List<JellyfinMediaItem> allItems = [];
+    final libraries = List<String>.of(_selectedLibraryIds);
+    final failures = <Object>[];
 
     // 从每个选中的媒体库获取最新内容
-    for (String libraryId in List<String>.of(_selectedLibraryIds)) {
+    for (String libraryId in libraries) {
       if (session != (_serverUrl, _userId, _accessToken) ||
           !(isCurrent?.call() ?? true)) {
         return [];
@@ -647,15 +656,19 @@ class JellyfinService extends MediaServerServiceBase
               '/Items?ParentId=$libraryId&IncludeItemTypes=$includeItemTypes&Recursive=true&SortBy=$defaultSortBy&SortOrder=$defaultSortOrder&Limit=$limit&userId=$_userId',
               _decodeJellyfinMediaPage,
               isCurrent: isCurrent));
+        } else {
+          failures.add('HTTP ${libraryResponse.statusCode}');
         }
       } on MediaServerRequestSuperseded {
         return [];
       } catch (e, stackTrace) {
+        failures.add(e);
         // Log the error and stack trace for debugging purposes
         print('Error processing library $libraryId: $e');
         print('Stack trace: $stackTrace');
       }
     }
+    MediaServerLibrariesUnavailable.check(libraries.length, failures);
 
     // 如果服务器端排序失败或需要客户端排序，则进行本地排序
     // 注意：当使用自定义排序时，我们依赖服务器端的排序结果
@@ -688,9 +701,11 @@ class JellyfinService extends MediaServerServiceBase
     }
 
     List<JellyfinMovieInfo> allMovies = [];
+    final libraries = List<String>.of(_selectedLibraryIds);
+    final failures = <Object>[];
 
     // 从每个选中的媒体库获取最新电影
-    for (String libraryId in List<String>.of(_selectedLibraryIds)) {
+    for (String libraryId in libraries) {
       if (session != (_serverUrl, _userId, _accessToken) ||
           !(isCurrent?.call() ?? true)) {
         return [];
@@ -703,10 +718,12 @@ class JellyfinService extends MediaServerServiceBase
       } on MediaServerRequestSuperseded {
         return [];
       } catch (e) {
+        failures.add(e);
         // Log the error for debugging purposes
         print('Error fetching movies for library $libraryId: $e');
       }
     }
+    MediaServerLibrariesUnavailable.check(libraries.length, failures);
 
     // 按最近添加日期排序
     allMovies.sort((a, b) => b.dateAdded.compareTo(a.dateAdded));

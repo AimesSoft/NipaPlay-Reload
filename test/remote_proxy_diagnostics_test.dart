@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -81,6 +82,22 @@ void main() {
     expect(output, contains('status=206'));
     expect(output, isNot(contains('secret')));
     expect(output, isNot(contains('private-name')));
+  });
+
+  test('streams a native Uint8List body through the stream wrapper', () async {
+    // The SMB proxy's native reader yields Stream<Uint8List>; transforming it
+    // with a List<int> transformer threw a TypeError on every GET (#1169).
+    final diagnostics = RemoteProxyDiagnostics('SMB-body-test');
+    final handler = diagnostics.wrap((_) => Response(206,
+        body: Stream<Uint8List>.fromIterable([
+          Uint8List.fromList([1, 2]),
+          Uint8List.fromList([3]),
+        ])));
+    final response = await handler(
+        Request('GET', Uri.parse('http://127.0.0.1/smb/stream')));
+    expect(response.statusCode, 206);
+    expect(await response.read().expand((chunk) => chunk).toList(), [1, 2, 3]);
+    expect(logs.join('\n'), isNot(contains('handler-error')));
   });
 }
 
