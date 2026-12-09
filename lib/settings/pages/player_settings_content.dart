@@ -779,7 +779,7 @@ class _PlayerSettingsContentState extends State<PlayerSettingsContent> {
                 );
               },
             ),
-            if (visibleKernelType == PlayerKernelType.mdk) ...[
+            if (supportsTimelinePreviewForKernel(visibleKernelType)) ...[
               Divider(
                   color: colorScheme.onSurface.withValues(alpha: 0.12),
                   height: 1),
