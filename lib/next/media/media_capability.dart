@@ -7,6 +7,8 @@ import 'metadata_provider.dart';
 import 'metadata_snapshot.dart';
 import 'catalog_capability.dart';
 import 'management.dart';
+import 'episode_ingest.dart';
+import 'library_facts.dart';
 
 const _text = StringSchema(minLength: 1);
 const _refSchema = ObjectSchema({
@@ -283,6 +285,8 @@ final class MediaCapability implements Capability {
           ...CatalogCapability(service).actions,
           ...MediaManagementCapability(service,
             [for (final spec in _specs) _MediaAction(service, spec)]).actions,
+          ...EpisodeIngestCapability(service).actions,
+          ...LibraryFactsCapability(service).actions,
           _RefreshBatchAction(service)];
   @override
   final List<Action> actions;

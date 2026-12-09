@@ -1,5 +1,6 @@
 import 'package:nipa_harness/nipa_harness.dart';
 import 'identity_store.dart';
+import 'metadata_provider.dart';
 import 'media_service.dart';
 import 'work_merge.dart';
 import 'file_identity_merge.dart';
@@ -80,6 +81,38 @@ Future<JsonMap> associationImpact(MediaService service, JsonMap input) async {
             .query('media_file_episodes', where: 'file_id=?', whereArgs: [id]))
         .map((r) => r['episode_id'] as String));
   }
+  // Where each catalogue's release would go: facts for the caller's choice.
+  final placements = <JsonMap>[];
+  final entries = (input['entries'] as List).cast<JsonMap>();
+  for (var index = 0; index < entries.length; index++) {
+    final e = entries[index];
+    final named = e['kind'] == 'release' ? e['entityId'] : e['releaseId'];
+    if (e['workRef'] is! Map || e['kind'] == 'work' || named != null) continue;
+    final workRef = ExternalRef.fromJson(Map<String, Object?>.from(e['workRef'] as Map));
+    final ref = e['releaseRef'] is Map
+        ? ExternalRef.fromJson(Map<String, Object?>.from(e['releaseRef'] as Map))
+        : workRef;
+    String? workId;
+    if (e['workId'] case final String id) {
+      workId = (await store.entity(id))['id'] as String;
+    } else {
+      final stable = stableMediaId('work', workRef.toJson());
+      if ((await db.query('media_entities', columns: ['id'], where: 'id=?', whereArgs: [stable])).isNotEmpty) {
+        workId = stable;
+      }
+    }
+    final season = ref.provider == 'tmdb' && ref.objectType == 'season'
+        ? tmdbSeasonOfScope(ref.scope)
+        : null;
+    placements.add({
+      'index': index,
+      'releaseRef': ref.toJson(),
+      'workId': workId,
+      ...workId == null
+          ? {'placement': 'new_work', 'season': season}
+          : await store.releasePlacement(db, ref, season, workId),
+    });
+  }
   final history = await service.classic.history();
   final impact = <JsonMap>[];
   final sorted = ids.toList()..sort();
@@ -116,6 +149,7 @@ Future<JsonMap> associationImpact(MediaService service, JsonMap input) async {
   }
   return {
     'entities': impact,
+    if (placements.isNotEmpty) 'releasePlacement': placements,
     'diskFilesDeleted': false,
     'progressChanged': false
   };

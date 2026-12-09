@@ -17,6 +17,23 @@ void main() {
     }
   });
 
+  test('media opens with the library structure; storage details follow', () {
+    final media = familyFacts['media']!;
+    expect(media, startsWith('媒体库是什么样的'));
+    final lower = media.indexOf('### 底层与修复');
+    expect(lower, greaterThan(media.indexOf('一集完整入库通常是')));
+    expect(media.indexOf('put_batch'), greaterThan(lower));
+    for (final fact in ['classic_match', 'undoId', 'outcome_unknown', 'db.write']) {
+      expect(media.indexOf(fact), greaterThan(lower), reason: fact);
+    }
+    expect(media, contains('release 不表示 TV 版、无修版这类版本'));
+    expect(media, contains('同一作品里一个季号只有一个 release'));
+    expect(media, contains('不能按来源自己的分法建出新的季或集'));
+    expect(familyFacts['media.library'], contains('numberingDifferences'));
+    expect(familyFacts['media.library'], contains('create.release'));
+    expect(media, contains('media.library.episodes'));
+  });
+
   test('exact discovery exposes action schema and usage without a docs service',
       () async {
     late final Harness harness;

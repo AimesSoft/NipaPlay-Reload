@@ -66,6 +66,29 @@ final class MediaService {
         : [workId];
   }
 
+  /// The owner devices' works behind merged library work IDs
+  /// (`media.management.targets`); installed by the Mesh library.
+  Future<JsonMap> Function(List<String> workIds)? mergedTargets;
+
+  /// Resolves a merged library episode ID (`mesh-episode:…`) to this
+  /// device's episode, null when it is not here; installed by the Mesh library.
+  Future<String?> Function(String episodeId)? mergedEpisodeId;
+
+  /// [episodeId] itself (alias-resolved), or this device's episode behind a
+  /// merged library ID.
+  Future<String> localEpisodeId(String episodeId) async {
+    final resolve = mergedEpisodeId;
+    if (resolve != null && episodeId.startsWith('mesh-episode:')) {
+      final local = await resolve(episodeId);
+      if (local == null) {
+        throw const Failure(FailureCode.invalidInput,
+            'This merged episode is not on this device; act on the device that holds it (media.management.targets names it).');
+      }
+      return canonicalFileId(store.database, local);
+    }
+    return canonicalFileId(store.database, episodeId);
+  }
+
   Future<List<JsonMap>> searchResults(List<MetadataRecord> records) async {
     final ids = await acceptedWorkIds([for (final r in records) r.ref]);
     return [for (var i = 0; i < records.length; i++) {
