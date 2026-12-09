@@ -20,8 +20,15 @@ for await (const line of createInterface({ input: process.stdin })) {
       result = { config };
       break;
     case 'account/read':
-      result = { account: process.env.NIPA_TEST_ACCOUNT === 'chatgpt' ? { type: 'chatgpt' } : null };
+      result = {
+        account: process.env.NIPA_TEST_ACCOUNT === 'chatgpt' ? { type: 'chatgpt' } : null,
+        // As Codex: a provider given with requires_openai_auth=false needs no account.
+        requiresOpenaiAuth: !process.argv.some((arg) => arg.includes('requires_openai_auth=false')),
+      };
       break;
+    case 'account/login/start':
+      send({ id, error: { code: -32603, message: 'failed to start login server: port 1455 is in use' } });
+      continue;
     case 'model/list':
       if (process.env.NIPA_TEST_NO_CATALOG === '1') {
         send({ id, error: { code: -32600, message: 'Unexpected model/list' } });

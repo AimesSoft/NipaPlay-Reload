@@ -8,6 +8,9 @@ extension CodexAccount on ChatHost {
         params['loginId'] == _codexLoginId) {
       _codexLoginId = null;
       _codexLoginState = params['success'] == true ? 'completed' : 'failed';
+      _codexLoginError = params['success'] != true && params['error'] is String
+          ? redactHarnessText(params['error'] as String)
+          : null;
     }
     _events.add({'method': 'host/accountChanged'});
   }
@@ -16,10 +19,22 @@ extension CodexAccount on ChatHost {
     final response = await _request('account/read', {'refreshToken': false});
     final account = response['account'] as Map?;
     final type = account?['type'];
+    final home = launchEnvironment['CODEX_HOME'];
+    final executable = launchExecutable;
     return {
-      'status': type == null ? 'signedOut' : 'signedIn',
+      // A provider with its own key has no account, and needs none: that is
+      // not being signed out (#1179).
+      'status': type != null
+          ? 'signedIn'
+          : response['requiresOpenaiAuth'] == false
+              ? 'notRequired'
+              : 'signedOut',
       'readOnly': readOnly,
+      if (home != null) 'home': home,
+      if (executable != null) 'executable': redactHarnessText(executable),
       if (!readOnly && _codexLoginState != null) 'loginState': _codexLoginState,
+      if (!readOnly && _codexLoginState == 'failed' && _codexLoginError != null)
+        'loginError': _codexLoginError,
       if (type is String) 'type': redactHarnessText(type),
       if (account?['email'] case final String email)
         'email': redactHarnessText(email),
@@ -48,12 +63,22 @@ extension CodexAccount on ChatHost {
   Future<UiCodexLogin> beginCodexLogin({required bool deviceCode}) =>
       _control(() async {
         await _applyModel();
-        if (dsh != null || _launch?.home == null || _codexLoginId != null) {
+        if (_codexLoginId != null) throw StateError('上一次登录还没有结束');
+        if (dsh != null || _launch?.home == null) {
           throw StateError('当前不能开始登录');
         }
-        final reply = await _request('account/login/start', {
-          'type': deviceCode ? 'chatgptDeviceCode' : 'chatgpt',
-        });
+        final ChatMessage reply;
+        try {
+          reply = await _request('account/login/start', {
+            'type': deviceCode ? 'chatgptDeviceCode' : 'chatgpt',
+          });
+        } on ChatRpcError catch (error) {
+          // Codex's own words say why, e.g. that the callback port is taken.
+          final message = error.error['message'];
+          throw StateError(message is String && message.trim().isNotEmpty
+              ? 'Codex 没能开始登录：${redactHarnessText(message.trim())}'
+              : 'Codex 没能开始登录');
+        }
         _codexLoginId = reply['loginId'] as String;
         final url = Uri.tryParse(
             (reply[deviceCode ? 'verificationUrl' : 'authUrl'] as String?) ??

@@ -702,6 +702,128 @@ void main() {
     });
   });
 
+  group('the ChatGPT account card (#1179)', () {
+    late File login;
+    late String stub;
+    late HostSettingsService accounts;
+
+    setUp(() async {
+      // A `codex` whose `login status` says what [login] holds, and which
+      // otherwise serves the app-server fixture.
+      login = File('${lab.path}/login.txt')..writeAsStringSync('Not logged in');
+      final fixture = File('test/next/fixtures/model_app_server.mjs').absolute;
+      stub = '${lab.path}/bin/codex';
+      await File(stub).create(recursive: true);
+      await File(stub).writeAsString('#!/bin/sh\n'
+          'if [ "\$1" = login ]; then\n'
+          '  cat ${jsonEncode(login.path)}\n'
+          '  grep -q "^Logged in" ${jsonEncode(login.path)}\n'
+          '  exit \$?\n'
+          'fi\n'
+          "export NIPA_TEST_MODEL_CONFIG='{}'\n"
+          'exec node ${jsonEncode(fixture.path)} "\$@"\n');
+      expect((await Process.run('chmod', ['700', stub])).exitCode, 0);
+      final codex = CodexRuntime(
+          root: Directory('${root.path}/codex-runtime'),
+          platform: Platform.operatingSystem,
+          asset: const CodexAsset('x.tgz', '0', 1, 'x'),
+          notify: () {},
+          httpClient: HttpClient.new,
+          inUse: () => false);
+      await codex.configure(UiCodexRuntimeChoice(
+          source: UiCodexSource.specified, executable: stub));
+      accounts = HostSettingsService(
+          root: root,
+          vault: LabModelVault(),
+          meshRuntime: mesh,
+          programs: programs,
+          history: history,
+          chat: () => host,
+          chatProblem: () => null,
+          repository: () => repository.path,
+          codexHome: Directory('${lab.path}/codex-home'),
+          checkCodex: () async =>
+              const UiModelCheck(ok: false, message: '尚未配置'),
+          modelSaved: () async {},
+          codex: codex,
+          externalCodexStatusOnly: true);
+    });
+    tearDown(() => accounts.close());
+
+    Future<void> startHost() async {
+      final node = await Process.run('/usr/bin/env', ['node', '--version']);
+      expect(node.exitCode, 0,
+          reason: 'The app-server fixture requires Node.js.');
+      host = ChatHost(
+          endpoint: endpoint,
+          repository: repository,
+          modelLaunch: accounts.launch);
+      await host!.start();
+    }
+
+    test('an existing configuration whose provider has its own key needs no login',
+        () async {
+      final home = await Directory('${lab.path}/codex-home').create();
+      final config = File('${home.path}/config.toml');
+      const relay = 'model_provider = "relay"\n'
+          '[model_providers.relay]\n'
+          'name = "Relay"\n'
+          'base_url = "https://relay.example/v1"\n';
+      await config.writeAsString(relay);
+      await accounts.setModel(const UiModelChoice(source: UiModelSource.codex));
+      final where = {
+        'home': await home.resolveSymbolicLinks(),
+        'executable': stub,
+      };
+      expect(await accounts.codexAccount(),
+          {'readOnly': true, ...where, 'status': 'notRequired'});
+      // A provider that signs in to OpenAI, its own or Codex's, is signed out.
+      await config.writeAsString('${relay}requires_openai_auth = true\n');
+      expect((await accounts.codexAccount())['status'], 'signedOut');
+      await config.writeAsString('model = "gpt-5"\n');
+      expect(await accounts.codexAccount(),
+          {'readOnly': true, ...where, 'status': 'signedOut'});
+      await login.writeAsString('Logged in using ChatGPT');
+      expect((await accounts.codexAccount())['status'], 'signedIn');
+    }, skip: Platform.isWindows ? 'The stub codex is a shell script.' : false);
+
+    test('ChatGPT 订阅 says which home and program, and that the Codex here is in',
+        () async {
+      await accounts.setModel(const UiModelChoice(source: UiModelSource.chatgpt));
+      await startHost();
+      final account = await accounts.codexAccount();
+      expect(
+          (account['status'], account['readOnly'], account['home'],
+              account['executable'], account['systemSignedIn']),
+          ('signedOut', false, '${root.path}/codex-chatgpt', stub, null));
+      // The Codex on this computer is signed in: 已有配置 would need no login.
+      await Directory('${lab.path}/codex-home').create();
+      await login.writeAsString('Logged in using ChatGPT');
+      expect((await accounts.codexAccount())['systemSignedIn'], true);
+    }, skip: Platform.isWindows ? 'The stub codex is a shell script.' : false);
+
+    test('a ChatGPT login Codex cannot start says why', () async {
+      await accounts.setModel(const UiModelChoice(source: UiModelSource.chatgpt));
+      await expectLater(
+          accounts.startCodexLogin(deviceCode: false),
+          throwsA(isA<StateError>()
+              .having((e) => e.message, 'message', '模型服务尚未启动')));
+      await startHost();
+      await expectLater(
+          accounts.startCodexLogin(deviceCode: false),
+          throwsA(isA<StateError>().having((e) => e.message, 'message',
+              'Codex 没能开始登录：failed to start login server: port 1455 is in use')));
+    }, skip: Platform.isWindows ? 'The stub codex is a shell script.' : false);
+
+    test('a model set up here has no ChatGPT account and needs none', () async {
+      await accounts.setModel(choice('https://relay.example/v1', key: secret));
+      await startHost();
+      final account = await accounts.codexAccount();
+      expect((account['status'], account['home'], account['executable']),
+          ('notRequired', '${root.path}/codex-home', stub));
+    }, skip: Platform.isWindows ? 'The stub codex is a shell script.' : false);
+  });
+
   test(
       'real Codex switches only between turns and resumes same rollout across homes',
       () async {
