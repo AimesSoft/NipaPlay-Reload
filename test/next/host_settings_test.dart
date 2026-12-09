@@ -171,6 +171,23 @@ void main() {
     expect((await device.keys()).tmdb, false);
   });
 
+  test('a short key that occurs in the address still saves and launches',
+      () async {
+    // A local relay keyed `rly9` whose address contains it: saving used to
+    // fail with only "没能保存" (#1178).
+    await settings.setModel(choice('http://relay-rly9.local:8080/v1', key: 'rly9'));
+    expect((await settings.model()).baseUrl, 'http://relay-rly9.local:8080/v1');
+    final launch = await settings.launch();
+    expect(launch.environment.values.single, 'rly9');
+  });
+
+  test('a key pasted into the address is still refused', () async {
+    await settings.setModel(choice('http://127.0.0.1:12345/v1', key: secret));
+    await expectLater(
+        settings.setModel(choice('http://127.0.0.1:12345/$secret/v1')),
+        throwsA(isA<FormatException>()));
+  });
+
   test('several services keep their own keys; the one in use cannot be removed',
       () async {
     await settings.setModel(choice('http://127.0.0.1:12345/v1', key: secret));

@@ -88,11 +88,14 @@ final class SecretRedactor {
 
   static const _secretWords = ['api', 'token', 'password', 'authorization'];
 
-  static String text(String message) {
+  /// [minKnownLength] leaves out remembered values shorter than it; logs
+  /// redact every one, a field check only those that look like a key.
+  static String text(String message, {int minKnownLength = 1}) {
     var result = message;
     final values = _sorted ??=
         (_known.keys.toList()..sort((a, b) => b.length.compareTo(a.length)));
     for (final value in values) {
+      if (value.length < minKnownLength) continue;
       final replacement = _known[value]!.toString();
       final variants = _variants[value] ??= [
         Uri.encodeComponent(value),

@@ -324,12 +324,19 @@ final class HostSettingsService
     return key;
   }
 
+  /// A key pasted into a provider, address or model field is refused. A
+  /// remembered key shorter than this is not looked for: a local relay keyed
+  /// `1` or `local` would otherwise refuse every address that contains it,
+  /// and saving failed with nothing said (#1178).
+  static const _keyInFieldMinLength = 8;
+
   static String _text(String? value, String field) {
     if (value == null ||
         value.trim().isEmpty ||
         value.length > 512 ||
         value.contains(RegExp(r'[\x00-\x1f]')) ||
-        SecretRedactor.text(value) != value) {
+        SecretRedactor.text(value, minKnownLength: _keyInFieldMinLength) !=
+            value) {
       throw FormatException('$field 填写不正确');
     }
     return value.trim();
