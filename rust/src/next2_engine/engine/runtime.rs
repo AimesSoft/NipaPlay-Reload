@@ -12,13 +12,27 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-static LOG_FILE: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+static LOG_FILE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
 
+/// The debug log in `dir`, or None when it cannot be created there.
+fn open_log_file(dir: &std::path::Path) -> Option<Mutex<std::fs::File>> {
+    std::fs::File::create(dir.join("next2_debug.log"))
+        .ok()
+        .map(Mutex::new)
+}
+
+/// A debug line. It must never take the app down: an Android app usually
+/// cannot write the shared temp folder (`/data/local/tmp`, what
+/// `temp_dir()` returns there without TMPDIR), and the unwrap that used to
+/// open the log panicked across FFI on every engine creation; the panic
+/// handler then logged again and the process aborted (#831, #841). Without
+/// a file the line goes to stderr, and a failed write is ignored.
 pub(crate) fn n2log(msg: &str) {
-    let file = LOG_FILE.get_or_init(|| {
-        let path = std::env::temp_dir().join("next2_debug.log");
-        Mutex::new(std::fs::File::create(path).unwrap())
-    });
+    let file = LOG_FILE.get_or_init(|| open_log_file(&std::env::temp_dir()));
+    let Some(file) = file else {
+        let _ = writeln!(std::io::stderr(), "[next2] {}", msg);
+        return;
+    };
     if let Ok(mut f) = file.lock() {
         let _ = writeln!(f, "[next2] {}", msg);
         // Don't flush per-call: a synchronous fsync on every log line was a
@@ -980,4 +994,47 @@ fn load_custom_font_source(family: &str, file_path: &str) -> Result<Option<FontS
         family: family.to_string(),
         bytes: bytes.into_boxed_slice(),
     }))
+}
+
+#[cfg(test)]
+mod next2_log_tests {
+    use super::*;
+
+    const CHILD: &str = "NEXT2_LOG_TEST_CHILD";
+
+    /// The real logger in a fresh process whose temp folder cannot be
+    /// written, as on an Android app without TMPDIR (#831): a line must not
+    /// panic. A child process, because the log file is opened once.
+    #[test]
+    fn logging_without_a_writable_temp_folder_does_not_panic() {
+        if std::env::var_os(CHILD).is_some() {
+            n2log("engine created: 1x1");
+            n2log("a second line");
+            return;
+        }
+        let missing = std::env::temp_dir()
+            .join(format!("next2-no-temp-{}", std::process::id()))
+            .join("missing");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "next2_engine::engine::next2_log_tests::logging_without_a_writable_temp_folder_does_not_panic",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("TMPDIR", &missing)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
+    fn the_log_opens_in_a_writable_folder() {
+        assert!(open_log_file(&std::env::temp_dir()).is_some());
+        assert!(open_log_file(std::path::Path::new("/nonexistent/next2")).is_none());
+    }
 }
