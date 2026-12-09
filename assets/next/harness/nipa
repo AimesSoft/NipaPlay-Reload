@@ -281,7 +281,7 @@ class Client:
         if not self.device:
             return repair_hint(self.request("call", action=action, input=inputs, execute=execute), action, inputs)
         if action not in {a["id"] for a in self.catalog()["actions"]}:
-            raise ValueError("Unknown remote Action: " + action + ". Run ./nipa --device NAME list, then describe ACTION.")
+            raise ValueError("Unknown remote Action: " + action + ". Run ./nipa --device NAME list, describe its FAMILY, then describe ACTION.")
         # Routing needs only the received effect. Describing an action must not
         # introduce a second RPC into every operation (or recursive discovery).
         spec = next(a for a in self.catalog()["actions"] if a["id"] == action)
@@ -347,6 +347,25 @@ def catalog_summary(catalog):
                         "requiredHostSetup", "lifecycle", "replacement")
                         if k in a and (k not in defaults or a[k] != defaults[k])}
                         for a in catalog["actions"]]}
+
+
+def family_summary(summary):
+    # One entry per family keeps the default list a few KiB however many actions
+    # there are; describe FAMILY lists the actions themselves. An action that is
+    # unavailable, needs setup or is being replaced is still named with what differs.
+    families = {}
+    for action in summary["actions"]:
+        name = action["id"].split(".", 1)[0]
+        family = families.setdefault(name, {"family": name, "actions": 0})
+        family["actions"] += 1
+        family[action["effect"]] = family.get(action["effect"], 0) + 1
+        differs = {k: v for k, v in action.items() if k not in ("id", "effect", "title")}
+        if differs:
+            family.setdefault("attention", []).append({"id": action["id"], **differs})
+    return {"total": len(summary["actions"]),
+            "families": [families[name] for name in sorted(families)],
+            "next": "./nipa describe FAMILY lists its actions; ./nipa describe ACTION gives one contract; "
+                    "./nipa list --actions lists every action."}
 
 
 def all_tasks(client):
@@ -448,8 +467,10 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status").add_argument(
         "--full", action="store_true", help="Include full task snapshots and receipts")
-    commands.add_parser("list").add_argument(
-        "--full", action="store_true", help="Include all descriptions and schemas")
+    list_parser = commands.add_parser("list")
+    list_parser.add_argument("--actions", action="store_true",
+                             help="One entry per action (id, effect, title) instead of per family")
+    list_parser.add_argument("--full", action="store_true", help="Every action with all descriptions and schemas")
     commands.add_parser("describe").add_argument("action")
     call = commands.add_parser("call")
     call.add_argument("action")
@@ -508,6 +529,8 @@ def main():
             data["instructions"] = instruction_sizes()
         elif args.command == "list":
             data = client.catalog(full=args.full)
+            if not args.full and not args.actions:
+                data = family_summary(data)
         elif args.command == "describe":
             data = client.describe(args.action)
         elif args.command == "call":

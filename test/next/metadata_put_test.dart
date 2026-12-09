@@ -460,8 +460,8 @@ void main() {
   });
 
   test('a merged library ID reads and writes this device\'s work', () async {
-    service.media.mergedWorkId = (id) async => id == 'mesh-work:merged'
-        ? workId
+    service.media.mergedWorkIds = (id) async => id == 'mesh-work:merged'
+        ? [workId]
         : throw const Failure(FailureCode.notFound, 'Unknown merged work.');
     final library =
         await call('media.library.work', {'workId': 'mesh-work:merged'});
@@ -488,5 +488,51 @@ void main() {
     expect(put['workId'], workId);
     expect(await invoke('media.library.work', {'workId': 'mesh-work:other'}),
         isA<Failed>());
+  });
+
+  test('a merged library ID holding several works here is refused for writes',
+      () async {
+    const twin = 'mesh-work:twin';
+    service.media.mergedWorkIds = (id) async => id == twin
+        ? [workId, 'work-elsewhere-on-this-device']
+        : throw const Failure(FailureCode.notFound, 'Unknown merged work.');
+    Future<void> refused(String action, JsonMap input) async {
+      final outcome = await invoke(action, input);
+      expect(outcome, isA<Failed>(), reason: action);
+      final failure = (outcome as Failed).failure;
+      expect(failure.code, FailureCode.invalidInput, reason: action);
+      expect(failure.details['workIds'],
+          [workId, 'work-elsewhere-on-this-device'], reason: action);
+    }
+
+    await refused('media.metadata.put', {
+      'requestId': 'twin',
+      'workId': twin,
+      'language': 'zh-CN',
+      'source': source,
+      'work': {'overview': '不应写入'}
+    });
+    await refused('media.artwork.set', {
+      'entries': [
+        {
+          'entityId': twin,
+          'kind': 'backdrop',
+          'url': 'https://img.test/backdrop.png',
+          'source': {'label': 'test'}
+        }
+      ]
+    });
+    await refused('media.artwork.clear', {
+      'entries': [
+        {'entityId': twin, 'kind': 'backdrop'}
+      ]
+    });
+    await refused('ui.detail.layout.set', {'scope': twin, 'reset': true});
+    expect((await merged(workId))['overview'], isNot('不应写入'));
+
+    // Reading is unchanged: the first of them.
+    final library = await call('media.library.work', {'workId': twin});
+    expect((library['work'] as Map)['workId'], workId);
+    expect(await invoke('ui.detail.layout', {'workId': twin}), isNot(isA<Failed>()));
   });
 }
