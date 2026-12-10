@@ -1,7 +1,7 @@
 # macOS 启动兼容性验证
 
-macOS 发布流程在 macOS 26 上构建完整安装包，再把同一个 Universal ZIP
-交给 macOS 14 Apple Silicon runner 实际运行。ARM64 原生和 x86_64 Rosetta
+macOS 发布流程在 macOS 27（Xcode 27）上构建完整安装包，应用最低支持 macOS 12；
+再把同一个 Universal ZIP 交给 macOS 15 Apple Silicon runner 实际运行。ARM64 原生和 x86_64 Rosetta
 分别测试：应用必须持续运行 45 秒，并出现属于该进程的主窗口。
 这不等同于真实 Intel 硬件测试，也不覆盖播放、HDR 或所有旧系统 API。
 
