@@ -1051,8 +1051,11 @@ class ErikaPlayerAdapter
       if (_media.isEmpty) {
         return;
       }
-      await _player.ensureCreated();
+      // Before the player exists: its renderer takes its device from the
+      // preference when it first draws, and keeps it for software-decoded
+      // video (only hardware frames move it to the decoder's GPU).
       await _applyGraphicsAdapter();
+      await _player.ensureCreated();
       await _player.open(
         _media,
         httpHeaders: _userAgent.isEmpty ? null : {'User-Agent': _userAgent},
