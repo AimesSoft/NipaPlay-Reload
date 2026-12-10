@@ -9,7 +9,7 @@ HarmonyOS Flutter toolchains.
 
 - flutter-tvos: `v3.44.8-tvos.1.4.3`
 - bundled Flutter: `3.44.8`
-- deployment target: tvOS 13.0
+- deployment target: tvOS 15.0 (the minimum of the Xcode 27 SDKs the release builds use)
 - Release / Profile application identifier: `com.aimessoft.nipaplay`（与 iOS 通用购买）
 - Debug application identifier: `com.aimessoft.nipaplay.tvos`（供本机调试工具使用）
 
