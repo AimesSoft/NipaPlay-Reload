@@ -136,6 +136,11 @@ class ChatTurn {
 
   /// NipaPlay started it for Nipa (a follow-up, a schedule).
   bool followup = false;
+
+  /// A slash command's line and what it came to, run on the runner's or
+  /// NipaPlay's command plane: not a turn of Nipa's, and not in the
+  /// runner's history.
+  bool command = false;
   final parts = <TurnPart>[];
   List<UiCard> cards = const [];
 

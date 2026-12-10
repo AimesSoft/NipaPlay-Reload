@@ -46,15 +46,36 @@ def output_result(data, full=False):
     with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
         stream.write(payload)
     remaining = [50]
-    def preview(value, depth=0):
+    # Every cut is said where it happens and listed with its path, so a reader
+    # of the preview never takes a shortened list for the whole one (#1186).
+    truncated = []
+    cuts = [0]
+    def cut(path, shown, total):
+        cuts[0] += 1
+        if len(truncated) < 20:
+            truncated.append({"path": path or "$", "shown": shown, "total": total})
+    def preview(value, depth=0, path=""):
         if remaining[0] <= 0 or depth >= 5:
+            if isinstance(value, (dict, list)):
+                cut(path, 0, len(value))
+                return f"… {len(value)} {'fields' if isinstance(value, dict) else 'items'} not shown"
+            cut(path, 0, 1)
             return "…"
         remaining[0] -= 1
         if isinstance(value, dict):
-            return {short_text(str(k), 80): preview(v, depth + 1)
-                    for k, v in list(value.items())[:8]}
+            items = list(value.items())
+            shown = {short_text(str(k), 80): preview(v, depth + 1, f"{path}.{short_text(str(k), 80)}" if path else short_text(str(k), 80))
+                     for k, v in items[:8]}
+            if len(items) > 8:
+                shown["…"] = f"{len(items) - 8} more fields, {len(items)} in total"
+                cut(path, 8, len(items))
+            return shown
         if isinstance(value, list):
-            return [preview(v, depth + 1) for v in value[:3]]
+            shown = [preview(v, depth + 1, f"{path}[{index}]") for index, v in enumerate(value[:3])]
+            if len(value) > 3:
+                shown.append(f"… {len(value) - 3} more items, {len(value)} in total")
+                cut(path, 3, len(value))
+            return shown
         return short_text(value) if isinstance(value, str) else value
     def shape(value):
         if isinstance(value, dict):
@@ -63,9 +84,15 @@ def output_result(data, full=False):
         if isinstance(value, list):
             return {"type": "array", "items": len(value)}
         return {"type": type(value).__name__}
+    shown = preview(data)
     summary = {"outputStored": True, "bytes": size, "budgetBytes": OUTPUT_BUDGET_BYTES,
-               "file": name, "structure": shape(data), "preview": preview(data),
+               "file": name, "structure": shape(data), "preview": shown,
                "next": "Read selected fields/items from file; --output-full forces full terminal output."}
+    if cuts[0]:
+        summary["truncated"] = truncated
+        summary["truncatedCount"] = cuts[0]
+        summary["next"] = ("The preview is partial: `truncated` lists what it cut (shown of total, by path). "
+                           "Read the rest from file; --output-full forces full terminal output.")
     if isinstance(data, dict):
         summary["fields"] = {short_text(str(k), 80): shape(v) for k, v in list(data.items())[:8]}
         if "status" in data:
@@ -281,7 +308,7 @@ class Client:
         if not self.device:
             return repair_hint(self.request("call", action=action, input=inputs, execute=execute), action, inputs)
         if action not in {a["id"] for a in self.catalog()["actions"]}:
-            raise ValueError("Unknown remote Action: " + action + ". Run ./nipa --device NAME list, then describe ACTION.")
+            raise ValueError("Unknown remote Action: " + action + ". Run ./nipa --device NAME list, describe its FAMILY, then describe ACTION.")
         # Routing needs only the received effect. Describing an action must not
         # introduce a second RPC into every operation (or recursive discovery).
         spec = next(a for a in self.catalog()["actions"] if a["id"] == action)
@@ -347,6 +374,25 @@ def catalog_summary(catalog):
                         "requiredHostSetup", "lifecycle", "replacement")
                         if k in a and (k not in defaults or a[k] != defaults[k])}
                         for a in catalog["actions"]]}
+
+
+def family_summary(summary):
+    # One entry per family keeps the default list a few KiB however many actions
+    # there are; describe FAMILY lists the actions themselves. An action that is
+    # unavailable, needs setup or is being replaced is still named with what differs.
+    families = {}
+    for action in summary["actions"]:
+        name = action["id"].split(".", 1)[0]
+        family = families.setdefault(name, {"family": name, "actions": 0})
+        family["actions"] += 1
+        family[action["effect"]] = family.get(action["effect"], 0) + 1
+        differs = {k: v for k, v in action.items() if k not in ("id", "effect", "title")}
+        if differs:
+            family.setdefault("attention", []).append({"id": action["id"], **differs})
+    return {"total": len(summary["actions"]),
+            "families": [families[name] for name in sorted(families)],
+            "next": "./nipa describe FAMILY lists its actions; ./nipa describe ACTION gives one contract; "
+                    "./nipa list --actions lists every action."}
 
 
 def all_tasks(client):
@@ -448,8 +494,10 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status").add_argument(
         "--full", action="store_true", help="Include full task snapshots and receipts")
-    commands.add_parser("list").add_argument(
-        "--full", action="store_true", help="Include all descriptions and schemas")
+    list_parser = commands.add_parser("list")
+    list_parser.add_argument("--actions", action="store_true",
+                             help="One entry per action (id, effect, title) instead of per family")
+    list_parser.add_argument("--full", action="store_true", help="Every action with all descriptions and schemas")
     commands.add_parser("describe").add_argument("action")
     call = commands.add_parser("call")
     call.add_argument("action")
@@ -508,6 +556,8 @@ def main():
             data["instructions"] = instruction_sizes()
         elif args.command == "list":
             data = client.catalog(full=args.full)
+            if not args.full and not args.actions:
+                data = family_summary(data)
         elif args.command == "describe":
             data = client.describe(args.action)
         elif args.command == "call":

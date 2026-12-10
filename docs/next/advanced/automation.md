@@ -20,7 +20,7 @@ Next 每次启动时，将应用自带的官方种子（`AGENTS.md`、`tools/`�
 
 ```sh
 ./nipa status                              # 连接与宿主状态
-./nipa list                                # 当前注册的全部 Action
+./nipa list                                # 能力族与各族动作数；--actions 逐项列出
 ./nipa describe download                   # 能力族说明与动作列表
 ./nipa describe download.add               # 单个 Action 的参数、副作用与结果说明
 ./nipa call app.capabilities '{}'          # 本设备当前的能力

@@ -175,7 +175,7 @@ print("cookie=synthetic-secret-for-redaction", file=sys.stderr)
     }
 
     await nipa(['status']);
-    final catalog = await nipa(['list']);
+    final catalog = await nipa(['list', '--actions']);
     require((catalog['actions'] as List).length == 6, 'Catalog mismatch');
     final inputFile = File(p.join(temporary.path, 'input.json'));
     await inputFile.writeAsString('{}');

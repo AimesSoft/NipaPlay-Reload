@@ -170,7 +170,7 @@ nipaplay-headless nipa chat status --wait 55   # 回合状态
 nipaplay-headless nipa chat read --turns 3     # 最近几个回合
 nipaplay-headless nipa chat stop               # 中止正在跑的回合
 nipaplay-headless nipa status                  # 服务状态
-nipaplay-headless nipa list                    # 全部动作
+nipaplay-headless nipa list                    # 能力族与动作数；--actions 逐项列出
 ```
 
 同账号的其他设备上的 Nipa 也可以把事情交给这台机器上的 Nipa（需要它处于运行状态）。

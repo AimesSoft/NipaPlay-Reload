@@ -785,7 +785,8 @@ final class NextCore {
         submit: (root) async {
           final path =
               await media.service.authorizedPath(root, directory: true);
-          await media.service.submit('media.scan', {'root': path});
+          await media.service
+              .submit('media.scan', {'root': path}, joinActive: true);
         },
       );
       _startupIndexed = true;

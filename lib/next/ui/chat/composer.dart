@@ -23,6 +23,7 @@ import '../widgets/progress.dart';
 import '../widgets/television_focus.dart';
 import '../widgets/words.dart';
 import 'attach_button.dart';
+import 'command_menu.dart';
 import 'input_paste.dart';
 import 'model_switch.dart';
 
@@ -30,7 +31,8 @@ import 'model_switch.dart';
 /// set going that is still under way, the work it is about, the files
 /// dropped in, and the input. Enter sends (a new turn, or more for the
 /// running one), Shift-Enter starts a new line. While a turn runs and the
-/// input is empty, the send button stops it.
+/// input is empty, the send button stops it. A line begun with `/` offers
+/// the slash commands that run here ([CommandMenuView]).
 class ChatComposer extends StatefulWidget {
   const ChatComposer({
     super.key,
@@ -187,8 +189,67 @@ class _ChatComposerState extends State<ChatComposer>
 
   void _changed() => setState(() {});
 
-  KeyEventResult _key(FocusNode node, KeyEvent event) =>
-      composerKey(widget.controller, event, _send);
+  // —— Slash commands ——
+
+  final _menu = CommandMenu();
+  bool _readingCommands = false;
+
+  /// The menu reads the line and the commands that run now.
+  void _syncMenu() {
+    final chat = widget.chat;
+    final text = widget.controller.text;
+    final on = chat.commandsOn && text.startsWith('/') && !_dictating;
+    _menu.update(text, on ? chat.commands : null);
+    if (on && !_readingCommands) {
+      // Once per frame at most; read once per session until they change.
+      _readingCommands = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _readingCommands = false;
+        if (mounted) unawaited(widget.chat.loadCommands());
+      });
+    }
+  }
+
+  void _take(String line) {
+    widget.controller.value = TextEditingValue(
+        text: line, selection: TextSelection.collapsed(offset: line.length));
+    widget.focusNode.requestFocus();
+  }
+
+  KeyEventResult _key(FocusNode node, KeyEvent event) {
+    if ((event is KeyDownEvent || event is KeyRepeatEvent) &&
+        !widget.controller.value.composing.isValid) {
+      final key = event.logicalKey;
+      final menuKey = key == LogicalKeyboardKey.arrowUp
+          ? CommandMenuKey.up
+          : key == LogicalKeyboardKey.arrowDown
+              ? CommandMenuKey.down
+              : event is KeyRepeatEvent
+                  ? null
+                  : key == LogicalKeyboardKey.tab
+                      ? CommandMenuKey.complete
+                      : key == LogicalKeyboardKey.escape
+                          ? CommandMenuKey.close
+                          : (key == LogicalKeyboardKey.enter ||
+                                      key == LogicalKeyboardKey.numpadEnter) &&
+                                  !HardwareKeyboard.instance.isShiftPressed
+                              ? CommandMenuKey.enter
+                              : null;
+      if (menuKey != null) {
+        _syncMenu();
+        final line = _menu.key(menuKey);
+        if (line != null) {
+          if (line != widget.controller.text) {
+            _take(line);
+          } else {
+            setState(() {});
+          }
+          return KeyEventResult.handled;
+        }
+      }
+    }
+    return composerKey(widget.controller, event, _send);
+  }
 
   void _send() {
     if (_dictating) return;
@@ -208,11 +269,22 @@ class _ChatComposerState extends State<ChatComposer>
     final empty =
         widget.controller.text.trim().isEmpty && chat.attachments.isEmpty;
     final underway = chat.underway;
+    _syncMenu();
+    final typed = _menu.open || !chat.commandsOn
+        ? null
+        : commandTyped(widget.controller.text, chat.commands);
     // A remote has no file dialog or photo library to pick from.
     final attaching = !TelevisionFocusable.television;
     final indent = attaching ? 10.0 : 0.0;
     return Column(mainAxisSize: MainAxisSize.min, children: [
       if (underway.isNotEmpty) UnderwayBar(items: underway),
+      if (_menu.open)
+        CommandMenuView(
+            matches: _menu.matches,
+            selected: _menu.index,
+            onTake: (command) => _take(CommandMenu.completion(command)))
+      else if (typed != null)
+        CommandHintView(command: typed),
       // A remote's focus on the field rings the whole box.
       TelevisionFocusFrame(
         focused: TelevisionFocusable.television && widget.focusNode.hasFocus,

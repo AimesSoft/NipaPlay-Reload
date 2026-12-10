@@ -45,7 +45,9 @@ final class MeshLibrary {
     files = MeshFiles(mesh, fileReadable, ui.media.store.ownerDeviceId);
     mesh.libraryRequest = request;
     ui.media.searchWorkIds = searchWorkIds;
-    ui.media.mergedWorkId = localWorkId;
+    ui.media.mergedWorkIds = localWorkIds;
+    ui.media.mergedEpisodeId = localEpisodeId;
+    ui.media.mergedTargets = managementTargets;
     mesh.hostConfigurationChanged = _hostConfigurationChanged;
     _libraryChanges = ui.changes.listen((_) => invalidateIndex());
     _catalogueChanges = CatalogueChanges.forPath(ui.db.path).listen((_) {
@@ -674,8 +676,8 @@ final class MeshLibrary {
     return await worker.call('managementTargets', ids) as JsonMap;
   }
 
-  /// This device's work behind a merged library ID.
-  Future<String> localWorkId(String workId) async {
+  /// This device's works behind a merged library ID, in target order.
+  Future<List<String>> localWorkIds(String workId) async {
     final entry = ((await managementTargets([workId]))['entries'] as List)
         .cast<Map>()
         .single;
@@ -685,8 +687,8 @@ final class MeshLibrary {
     final local = [
       for (final t in (entry['targets'] as List? ?? const []).cast<Map>())
         if (t['local'] == true) t['workId'] as String
-    ].firstOrNull;
-    if (local == null) {
+    ];
+    if (local.isEmpty) {
       throw const Failure(FailureCode.invalidInput,
           'This merged work is not on this device; act on the device that holds it (media.management.targets names it).');
     }

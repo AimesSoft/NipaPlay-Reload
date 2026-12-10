@@ -539,14 +539,21 @@ class EmbyService extends MediaServerServiceBase
               includeItemTypes = 'Movie,Episode,Video';
             }
 
-            // 获取该库的项目数量
-            final countResponse = await _makeAuthenticatedRequest(
-                '/emby/Users/$_userId/Items?parentId=$libraryId&IncludeItemTypes=$includeItemTypes&Recursive=true&Limit=0&Fields=ParentId');
-
+            // 获取该库的项目数量。计数失败只影响这个数字，不能让整份媒体库
+            // 列表都加载不出来（#1091）。用 Limit=1 而不是 0：有的服务端把 0
+            // 当成不限量，每个计数请求都返回整个库的条目。
             int itemCount = 0;
-            if (countResponse.statusCode == 200) {
-              final countData = json.decode(countResponse.body);
-              itemCount = countData['TotalRecordCount'] ?? 0;
+            try {
+              final countResponse = await _makeAuthenticatedRequest(
+                  '/emby/Users/$_userId/Items?parentId=$libraryId&IncludeItemTypes=$includeItemTypes&Recursive=true&Limit=1&Fields=ParentId');
+              if (countResponse.statusCode == 200) {
+                final countData = json.decode(countResponse.body);
+                itemCount =
+                    (countData['TotalRecordCount'] as num?)?.toInt() ?? 0;
+              }
+            } catch (e) {
+              DebugLogService()
+                  .addLog('EmbyService: 获取媒体库 $libraryId 的数量失败: $e');
             }
 
             tempLibraries.add(EmbyLibrary(
@@ -730,8 +737,10 @@ class EmbyService extends MediaServerServiceBase
     print(
         'EmbyService: 获取媒体项 - sortBy: $defaultSortBy, sortOrder: $defaultSortOrder');
 
+    final libraries = List<String>.of(_selectedLibraryIds);
+    final failures = <Object>[];
     try {
-      for (final libraryId in List<String>.of(_selectedLibraryIds)) {
+      for (final libraryId in libraries) {
         if (session != (_serverUrl, _userId, _accessToken) ||
             !(isCurrent?.call() ?? true)) {
           return [];
@@ -777,14 +786,19 @@ class EmbyService extends MediaServerServiceBase
 
             allItems.addAll(await _loadItemPages(fullPath, _decodeEmbyMediaPage,
                 isCurrent: isCurrent));
+          } else {
+            failures.add('HTTP ${libraryResponse.statusCode}');
           }
         } on MediaServerRequestSuperseded {
           return [];
         } catch (e, stackTrace) {
+          failures.add(e);
           print('Error fetching Emby items for library $libraryId: $e');
           print('Stack trace: $stackTrace');
         }
       }
+
+      MediaServerLibrariesUnavailable.check(libraries.length, failures);
 
       // 如果服务器端排序失败或需要客户端排序，则进行本地排序
       // 注意：当使用自定义排序时，我们依赖服务器端的排序结果
@@ -811,6 +825,8 @@ class EmbyService extends MediaServerServiceBase
       return allItems;
     } on MediaServerRequestSuperseded {
       return [];
+    } on MediaServerLibrariesUnavailable {
+      rethrow;
     } catch (e, stackTrace) {
       print('Error getting latest media items from Emby: $e');
       print('Stack trace: $stackTrace');
@@ -827,9 +843,11 @@ class EmbyService extends MediaServerServiceBase
     }
 
     List<EmbyMovieInfo> allMovies = [];
+    final libraries = List<String>.of(_selectedLibraryIds);
+    final failures = <Object>[];
 
     // 从每个选中的媒体库获取最新电影
-    for (String libraryId in List<String>.of(_selectedLibraryIds)) {
+    for (String libraryId in libraries) {
       if (session != (_serverUrl, _userId, _accessToken) ||
           !(isCurrent?.call() ?? true)) {
         return [];
@@ -842,10 +860,12 @@ class EmbyService extends MediaServerServiceBase
       } on MediaServerRequestSuperseded {
         return [];
       } catch (e, stackTrace) {
+        failures.add(e);
         print('Error fetching movies for library $libraryId: $e');
         print('Stack trace: $stackTrace');
       }
     }
+    MediaServerLibrariesUnavailable.check(libraries.length, failures);
 
     // 按最近添加日期排序
     allMovies.sort((a, b) => b.dateAdded.compareTo(a.dateAdded));

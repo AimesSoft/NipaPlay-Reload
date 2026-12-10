@@ -1,17 +1,20 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:nipaplay/services/debug_log_service.dart';
 
 import '../../ui_data/ui_data.dart';
 import '../../util/slicer.dart';
 import '../data/gui_calls.dart' show rawFailureText;
 import '../widgets/nipa_avatar.dart';
 import '../widgets/words.dart';
+import 'chat_commands.dart';
 import 'chat_context.dart';
 import 'chat_port.dart';
 import 'chat_turn.dart';
 import 'underway.dart';
 
+export 'chat_commands.dart';
 export 'chat_context.dart';
 export 'chat_turn.dart';
 
@@ -39,7 +42,11 @@ final class ChatSession {
 /// in their own session like any other; the home tells about those
 /// running elsewhere.
 class NipaChat extends ChangeNotifier {
-  NipaChat({required this.port, required this.data, this.namesGuests = true}) {
+  NipaChat(
+      {required this.port,
+      required this.data,
+      this.namesGuests = true,
+      this.controls = const ChatControls()}) {
     _subs = [
       port.display.listen(_onEvent),
       port.questions.listen(_onQuestion),
@@ -304,6 +311,15 @@ class NipaChat extends ChangeNotifier {
     rawError.value = ChatFailureEvent(message, turnId: turnId);
   }
 
+  /// What is said when the runner has lost the conversation shown
+  /// ([isMissingThread]) instead of its own words.
+  static const _goneOnOpen = '这段对话的记录找不到了，说点什么就会开始新的对话。';
+  static const _goneOnStart = '这段对话的记录找不到了，新的对话也没能开始。请稍后再试，或从会话菜单新建对话。';
+
+  /// A failure that belongs in the log file above debug level.
+  static void _warn(String message) =>
+      DebugLogService().addWarning(message, tag: 'NextUi');
+
   /// Bumps whenever another session is shown; late results are dropped.
   int _generation = 0;
   final _buffer = <ChatEvent>[];
@@ -332,7 +348,12 @@ class NipaChat extends ChangeNotifier {
   }
 
   /// Shows [id] with its history; a turn still running goes on live.
+  /// Command lines are not in the runner's history: those last in the
+  /// session stay when it is read again (the runner restarted under them).
   Future<void> _open(String id) async {
+    final kept = thread == id
+        ? turns.reversed.takeWhile((t) => t.command).toList().reversed.toList()
+        : const <ChatTurn>[];
     _show(id);
     final generation = _generation;
     loading = true;
@@ -348,14 +369,15 @@ class NipaChat extends ChangeNotifier {
       if (_disposed || generation != _generation) return;
       _earlierHistory = raw.sublist(0, start);
       _followingSaid = recent.isEmpty ? null : _saidIn(recent.first);
-      turns = parsed;
+      turns = [...parsed, ...kept];
       _elsewhere.removeWhere((_, turn) => turn.threadId == id);
     } catch (error) {
-      debugPrint('[NextUi] thread did not open: $error');
+      _warn('[NextUi] thread did not open: $error');
       if (generation != _generation) return;
       loading = false;
-      trouble = '这段对话没打开，再试一次？';
-      reportError(rawFailureText(error));
+      final gone = isMissingThread(error);
+      trouble = gone ? _goneOnOpen : '这段对话没打开，再试一次？';
+      reportError(gone ? _goneOnOpen : rawFailureText(error));
       _notify();
       return;
     }
@@ -430,10 +452,19 @@ class NipaChat extends ChangeNotifier {
     return list;
   }
 
-  /// The turn running in the session shown, if any.
+  /// The turn running in the session shown, if any. Command lines said
+  /// while it runs come after it.
   ChatTurn? get live {
-    final last = turns.lastOrNull;
+    final last = lastTurn;
     return last != null && last.running ? last : null;
+  }
+
+  /// The last of Nipa's turns, past any command lines.
+  ChatTurn? get lastTurn {
+    for (var i = turns.length - 1; i >= 0; i--) {
+      if (!turns[i].command) return turns[i];
+    }
+    return null;
   }
 
   bool get running => live != null;
@@ -458,7 +489,7 @@ class NipaChat extends ChangeNotifier {
       _refreshAll();
     } else {
       menuOpen = false;
-      final words = turns.lastOrNull?.answer?.text;
+      final words = lastTurn?.answer?.text;
       if (words != null) latestLine = Words.firstSentence(words);
     }
     _notify();
@@ -648,12 +679,19 @@ class NipaChat extends ChangeNotifier {
 
   static final _commandLine = RegExp(r'^/[A-Za-z][\w:.-]*(\s|$)');
 
-  /// Runs [text] as a harness command; false when the harness has no such
-  /// command, so the caller says it to Nipa instead.
+  /// Runs [text] as a command, NipaPlay's own or the harness's; false when
+  /// neither has it, so the caller says it to Nipa instead.
   Future<bool> _sayCommand(SlashCommandPort local, String text) async {
+    final (name, input) = commandLine(text)!;
+    if (_ownCommands.where((c) => c.name == name).firstOrNull
+        case final own?) {
+      await _sayOwn(own, text, input);
+      return true;
+    }
     final generation = _generation;
     final turn = ChatTurn()
       ..status = 'completed'
+      ..command = true
       ..parts.add(SaidPart(text, echoed: true));
     turns = [...turns, turn];
     _notify();
@@ -681,6 +719,142 @@ class NipaChat extends ChangeNotifier {
     return true;
   }
 
+  /// One of NipaPlay's own commands. Its line and what it came to show in
+  /// the session; a result that arrives once the session was read again
+  /// (`/restart`) still lands on its line.
+  Future<void> _sayOwn(ChatCommand command, String text, String input) async {
+    final usage = command.hint == null && input.isNotEmpty
+        ? ChatCommandResult.failed('用法：/${command.name}')
+        : null;
+    if (command.name == 'new' && usage == null) {
+      // The new conversation shown is what it came to.
+      startNew();
+      return;
+    }
+    final turn = ChatTurn()
+      ..status = 'completed'
+      ..command = true
+      ..parts.add(SaidPart(text, echoed: true));
+    turns = [...turns, turn];
+    _notify();
+    ChatCommandResult result;
+    try {
+      result = usage ?? await _runOwn(command.name, input);
+    } catch (error) {
+      debugPrint('[NextUi] /${command.name} failed: $error');
+      result = ChatCommandResult.failed('没能完成：${rawFailureText(error)}');
+    }
+    if (_disposed) return;
+    if (result.text.isNotEmpty) {
+      turn.parts.add(ReplyPart.command('slash-result', result.text));
+    }
+    if (result.failed) turn.status = 'failed';
+    _notify();
+  }
+
+  Future<ChatCommandResult> _runOwn(String name, String input) async {
+    switch (name) {
+      case 'help':
+        // The runner's too, unless it does not answer soon.
+        await loadCommands()
+            .timeout(const Duration(seconds: 5), onTimeout: () {});
+        return ChatCommandResult(commandsHelp(commands));
+      case 'stop':
+        final turn = live;
+        if (turn == null) return const ChatCommandResult('现在没有进行中的回合。');
+        final queued = turn.queued;
+        await stop();
+        return ChatCommandResult(
+            queued ? '这一句还没有送出，已经取消。' : '已请求停止当前回合。');
+      case 'model':
+        return controls.model!(input);
+      case 'effort':
+        return controls.effort!(input);
+      case 'restart':
+        return controls.restart!();
+    }
+    throw StateError('no command /$name');
+  }
+
+  // —— Slash commands ——
+
+  /// What NipaPlay does for `/model`, `/effort` and `/restart`.
+  final ChatControls controls;
+
+  /// Commands run here now: Nipa runs on DeepSeek Harness on this device
+  /// (a conversation with another device's Nipa takes none: what is said
+  /// there goes to her), and she is not asking (a line then answers her).
+  bool get commandsOn => switch (port) {
+        final SlashCommandPort local =>
+          local.hasSlashCommands && question == null && acceptsTyping,
+        _ => false,
+      };
+
+  List<ChatCommand> get _ownCommands => [
+        for (final command in ownCommands)
+          if (switch (command.name) {
+            'model' => controls.model != null,
+            'effort' => controls.effort != null,
+            'restart' => controls.restart != null,
+            _ => true,
+          })
+            command,
+      ];
+
+  /// The commands offered in the session shown, by name: NipaPlay's own,
+  /// and the runner's once [loadCommands] read them.
+  List<ChatCommand> get commands => mergeCommands(
+      _ownCommands, _runnerCommands[_commandsFor] ?? const <ChatCommand>[]);
+
+  /// The runner lists commands by session (a plugin may add some to one).
+  String? get _commandsFor => thread ?? main;
+  final _runnerCommands = <String, List<ChatCommand>>{};
+  final _readingCommands = <String, Future<void>>{};
+  int _commandsEpoch = 0;
+
+  /// Reads the runner's commands for the session shown, once until they
+  /// change (a plugin's, the runner restarted).
+  Future<void> loadCommands() {
+    final id = _commandsFor;
+    if (id == null || _runnerCommands.containsKey(id)) return Future.value();
+    if (_readingCommands[id] case final reading?) return reading;
+    if (port case final SlashCommandPort local when local.hasSlashCommands) {
+      return _readCommands(local, id);
+    }
+    return Future.value();
+  }
+
+  Future<void> _readCommands(SlashCommandPort local, String id) {
+    final epoch = _commandsEpoch;
+    late final Future<void> reading;
+    reading = () async {
+      List<ChatCommand> list;
+      try {
+        list = runnerCommands(await local.listSlashCommands(id));
+      } catch (error) {
+        // Until they change or the runner comes back.
+        debugPrint('[NextUi] commands not listed: $error');
+        list = const [];
+      }
+      if (_disposed || epoch != _commandsEpoch) return;
+      _runnerCommands[id] = list;
+      _notify();
+    }()
+        .whenComplete(() {
+      if (identical(_readingCommands[id], reading)) _readingCommands.remove(id);
+    });
+    return _readingCommands[id] = reading;
+  }
+
+  /// The runner's commands may differ now: read again what was read.
+  void _commandsChanged() {
+    final wanted = _runnerCommands.isNotEmpty || _readingCommands.isNotEmpty;
+    _commandsEpoch++;
+    _runnerCommands.clear();
+    _readingCommands.clear();
+    if (wanted) unawaited(loadCommands());
+  }
+
   Future<void> _start(ChatTurn turn) async {
     if (!port.available) {
       String? why;
@@ -696,6 +870,7 @@ class NipaChat extends ChangeNotifier {
     final generation = _generation;
     final input = _pendingInput ?? '';
     _cancelQueued = false;
+    var renewed = false;
     try {
       while (!_disposed && generation == _generation && !_cancelQueued) {
         final target = await _target();
@@ -713,9 +888,24 @@ class NipaChat extends ChangeNotifier {
           turn.startedAt = DateTime.now();
           _notify();
         }
-        final response = port.busyOn(target)
-            ? null
-            : await port.startTurn(target, _pendingInput ?? input);
+        final ChatEvent? response;
+        try {
+          response = port.busyOn(target)
+              ? null
+              : await port.startTurn(target, _pendingInput ?? input);
+        } catch (error) {
+          if (renewed || !isMissingThread(error)) rethrow;
+          // The runner lost this conversation. Say it once more where it
+          // can begin: the main one, which the host starts anew in its
+          // place, or else a new conversation.
+          _warn('[NextUi] thread $target is gone, starting anew: $error');
+          renewed = true;
+          final wasMain = main == target;
+          if (wasMain) main = null;
+          fresh = !wasMain;
+          thread = null;
+          continue;
+        }
         if (response == null) {
           // Another device began a turn here meanwhile. This sentence steers it.
           await port.steer(_pendingInput ?? input, threadId: target);
@@ -735,8 +925,9 @@ class NipaChat extends ChangeNotifier {
       // Nipa is somewhere that cannot be reached now: the conversation says so.
       _fail(turn, error.message);
     } catch (error) {
-      debugPrint('[NextUi] turn did not start: $error');
-      _fail(turn, rawFailureText(error));
+      _warn('[NextUi] turn did not start: $error');
+      _fail(turn,
+          isMissingThread(error) ? _goneOnStart : rawFailureText(error));
     } finally {
       if (identical(_pending, turn) && turn.id != null) _pending = null;
     }
@@ -997,11 +1188,16 @@ class NipaChat extends ChangeNotifier {
         if (output.isEmpty) return;
         final command = ChatTurn()
           ..status = params['kind'] == 'error' ? 'failed' : 'completed'
+          ..command = true
           ..parts.add(ReplyPart.command('slash-result', output));
         turns = [...turns, command];
         _notify();
         return;
+      case 'host/commandsChanged':
+        _commandsChanged();
+        return;
       case 'host/available':
+        _commandsChanged();
         if (_booted) {
           unawaited(refreshSessions());
           if (thread case final id? when !loading) unawaited(_open(id));
@@ -1033,6 +1229,7 @@ class NipaChat extends ChangeNotifier {
         if (thread case final id? when !loading) unawaited(_open(id));
         return;
       case 'host/error':
+        _commandsChanged();
         _elsewhere.clear();
         _questions.clear();
         if (live case final turn? when !turn.queued) {
@@ -1268,7 +1465,7 @@ class NipaChat extends ChangeNotifier {
   /// The one work the conversation's last turn settled on (a single work
   /// or episode card); candidates settle nothing.
   UiWork? get settledWork {
-    final cards = turns.lastOrNull?.cards ?? const [];
+    final cards = lastTurn?.cards ?? const [];
     final works = <UiWork>[];
     for (final card in cards) {
       switch (card) {

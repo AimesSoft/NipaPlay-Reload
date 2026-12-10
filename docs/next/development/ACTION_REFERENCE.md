@@ -159,7 +159,9 @@
 | `media.identity.restore_classic_batch` | write | Undo the revocation of classic_match bindings made by unbind_batch, by name | 通用/组合 | 允许 | [源码](../../../lib/next/media/media_capability.dart) |
 | `media.identity.unbind_batch` | write | Atomically revoke Agent/user bindings and retain provenance | 通用/组合 | 允许 | [源码](../../../lib/next/media/media_capability.dart) |
 | `media.indexers.status` | read | 自动行为实际状态 | Core | 允许 | [源码](../../../lib/next/system/diagnostics.dart) |
+| `media.library.episodes` | read | 按作品 → 季 → 集列出本机的文件（路径是否存在）与各来源状态 | 通用/组合 | 允许 | [源码](../../../lib/next/media/library_facts.dart) |
 | `media.library.import_history` | write | Explicitly import Classic paths and visible Dandanplay matches into Next, preserving source observations and conflicts | 通用/组合 | 允许 | [源码](../../../lib/next/media/media_capability.dart) |
+| `media.library.ingest_episodes` | write | 把本机文件入库为作品的某一集：预览事实；确认后索引、按来源集形态绑定并拉取保存，季号集号以我们的结构为准，可显式新建一季，回读 | 通用/组合 | 允许 | [源码](../../../lib/next/media/episode_ingest.dart) |
 | `media.library.progress` | write | 记录并同步跨设备观看进度 | 通用/组合 | 允许 | [源码](../../../lib/next/mesh/library_capability.dart) |
 | `media.library.readable` | read | 解析剧集在本机或 Mesh 的可读地址 | 通用/组合 | 允许 | [源码](../../../lib/next/mesh/library_capability.dart) |
 | `media.library.refresh` | read | 刷新认证设备目录，失败保留旧目录 | 通用/组合 | 允许 | [源码](../../../lib/next/mesh/library_capability.dart) |
@@ -175,6 +177,7 @@
 | `media.library.search_merged` | read | 搜索合并媒体库 | 通用/组合 | 允许 | [源码](../../../lib/next/mesh/library_capability.dart) |
 | `media.library.series` | read | Get a library series | Runtime/部分共享 | 允许 | [源码](../../../lib/next/capabilities/library_capability.dart) |
 | `media.library.status` | read | 立即读取目录刷新与可达性观察 | 通用/组合 | 允许 | [源码](../../../lib/next/mesh/library_capability.dart) |
+| `media.library.undo_ingest` | write | 撤回一次入库回执写下的绑定、文件关联与集属性 | 通用/组合 | 允许 | [源码](../../../lib/next/media/episode_ingest.dart) |
 | `media.library.work` | read | Read one Next work with its release and episode structure | 通用/组合 | 允许 | [源码](../../../lib/next/media/media_capability.dart) |
 | `media.library.works` | read | List Next works including TMDB-only and Bangumi-only identities, releases, catalogue episodes and file locations | 通用/组合 | 允许 | [源码](../../../lib/next/media/media_capability.dart) |
 | `media.management.bind_batch` | write | 预览或提交多作品身份绑定 | 通用/组合 | 允许 | [源码](../../../lib/next/media/management.dart) |

@@ -34,16 +34,59 @@ final class MediaService {
   String? Function()? currentPath;
   Future<List<String?>> Function(List<ExternalRef>)? searchWorkIds;
 
-  /// Resolves a merged library ID (`mesh-work:…`) to this device's work;
-  /// installed by the Mesh library.
-  Future<String> Function(String workId)? mergedWorkId;
+  /// Resolves a merged library ID (`mesh-work:…`) to this device's works,
+  /// at least one; installed by the Mesh library.
+  Future<List<String>> Function(String workId)? mergedWorkIds;
 
   /// [workId] itself, or this device's work when it is a merged library ID.
-  Future<String> localWorkId(String workId) async {
-    final resolve = mergedWorkId;
+  /// A merged work holding several works here reads as the first of them;
+  /// writes go through [writableWorkId].
+  Future<String> localWorkId(String workId) async =>
+      (await _localWorkIds(workId)).first;
+
+  /// Like [localWorkId], but a merged ID that holds several works on this
+  /// device is refused: which of them a write changes is for the caller to
+  /// say, by one of the IDs in `details.workIds`.
+  Future<String> writableWorkId(String workId) async {
+    final ids = await _localWorkIds(workId);
+    if (ids.length > 1) {
+      throw Failure(
+          FailureCode.invalidInput,
+          'This merged work holds ${ids.length} works on this device; '
+          'name one of them (details.workIds, also listed by media.management.targets).',
+          details: {'workIds': ids});
+    }
+    return ids.single;
+  }
+
+  Future<List<String>> _localWorkIds(String workId) async {
+    final resolve = mergedWorkIds;
     return resolve != null && workId.startsWith('mesh-work:')
         ? await resolve(workId)
-        : workId;
+        : [workId];
+  }
+
+  /// The owner devices' works behind merged library work IDs
+  /// (`media.management.targets`); installed by the Mesh library.
+  Future<JsonMap> Function(List<String> workIds)? mergedTargets;
+
+  /// Resolves a merged library episode ID (`mesh-episode:…`) to this
+  /// device's episode, null when it is not here; installed by the Mesh library.
+  Future<String?> Function(String episodeId)? mergedEpisodeId;
+
+  /// [episodeId] itself (alias-resolved), or this device's episode behind a
+  /// merged library ID.
+  Future<String> localEpisodeId(String episodeId) async {
+    final resolve = mergedEpisodeId;
+    if (resolve != null && episodeId.startsWith('mesh-episode:')) {
+      final local = await resolve(episodeId);
+      if (local == null) {
+        throw const Failure(FailureCode.invalidInput,
+            'This merged episode is not on this device; act on the device that holds it (media.management.targets names it).');
+      }
+      return canonicalFileId(store.database, local);
+    }
+    return canonicalFileId(store.database, episodeId);
   }
 
   Future<List<JsonMap>> searchResults(List<MetadataRecord> records) async {
@@ -345,7 +388,12 @@ final class MediaService {
     });
   }
 
-  Future<Job> submit(String type, JsonMap input, {String? key}) async {
+  /// [key] returns the job submitted under it before. [joinActive] returns
+  /// this device's unfinished job of [type] for the same `input.root` when
+  /// there is one that is neither paused nor being cancelled (queued,
+  /// running, or interrupted and resuming), instead of another job.
+  Future<Job> submit(String type, JsonMap input,
+      {String? key, bool joinActive = false}) async {
     final previous = _submissions;
     final done = Completer<void>();
     _submissions = done.future;
@@ -354,6 +402,17 @@ final class MediaService {
       if (key != null) {
         final existing = await engine.store.get(key);
         if (existing != null) return existing;
+      }
+      if (joinActive) {
+        for (final job in await engine.listActive()) {
+          if (job.type == type &&
+              job.ownerDeviceId == engine.ownerDeviceId &&
+              job.state != JobState.paused &&
+              job.cancelRequestedAt == null &&
+              job.input['root'] == input['root']) {
+            return job;
+          }
+        }
       }
       return await engine.submit(
           type: type,

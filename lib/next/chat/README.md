@@ -12,7 +12,7 @@ DSH 需要模型路由和可用运行环境；宿主可以下载固定清单的 
 
 ## 会话、历史和记忆
 
-`harness_sessions` 保存每个 harness 的主会话及当前会话指针，并按运行器区分；Codex 与 DSH 的线程不能互相续接。各运行器负责自己的对话历史和上下文压缩，宿主另存有限的过程事实及可展示的消息；压缩后的模型上下文不等于个人记忆或完整历史。切换运行器后原运行器的会话保留，已绑定其线程的后续等待对应宿主可用。
+`harness_sessions` 保存每个 harness 的主会话及当前会话指针，并按运行器区分；Codex 与 DSH 的线程不能互相续接。各运行器负责自己的对话历史和上下文压缩，宿主另存有限的过程事实及可展示的消息；压缩后的模型上下文不等于个人记忆或完整历史。切换运行器后原运行器的会话保留，已绑定其线程的后续等待对应宿主可用。运行器明确报告某个线程已不存在时（如 Codex 重启后找不到尚未写出 rollout 的线程：`no rollout found for thread id`），宿主不再续接它：主会话由新建的线程取代并改写指针，只尝试一次；界面把没发出的话在主会话或新对话里再发一次。
 
 个人 Git harness 的 `memory/preferences.md` 和 `memory/MEMORY.md` 是常驻偏好和索引，其他文件按需读取。用户可在设置中查看、修改；`memory.list/read/edit/delete` 具有路径、版本和大小约束。写入会记录来源，旧 Git 历史与对话历史不会因为删除一条记忆自动消失。不要把密钥写入记忆。Codex 通过 seed 的 session hook 注入；DSH 的 `nipa-memory` 插件在开始、恢复、压缩及有关变化后重建上下文。记忆是历史观察，使用前应核对实时状态。实现见 [chat_host.dart](chat_host.dart)、[nipa-memory.mjs](../../../assets/next/agent/dsh/nipa-memory.mjs) 和 [memory](../memory/)。
 
@@ -25,6 +25,15 @@ DSH 需要模型路由和可用运行环境；宿主可以下载固定清单的 
 ## 子代理
 
 运行器的原生子代理和宿主派发的独立任务都可显示为后台工作；它们共享 harness、文件与宿主事实，不是独立工作副本。任务状态、取消、结果回传及恢复由宿主和运行器按各自契约协调。子代理运行、结果到达和后续重试受运行器及宿主状态约束；不要把已派发当成已完成。相关实现见 [followups](../followups/) 和 [chat_host.dart](chat_host.dart)。
+
+## 斜杠命令
+
+斜杠命令是用户直接操作运行器和界面的控制面：命令行和结果只显示在本机对话里，不作为用户消息交给模型，也不替梨花做判断。界面在输入框以 `/` 开头时弹出菜单（[composer.dart](../ui/chat/composer.dart)、[command_menu.dart](../ui/chat/command_menu.dart)），筛选与选择逻辑在 [chat_commands.dart](../ui/conversation/chat_commands.dart)。菜单合并两类命令，同名时宿主命令优先：
+
+- **DSH 命令**：DSH `ctx.commands` 注册的命令（`/compact`、商店插件的命令等），以及 [nipa-app-server.mjs](../../../assets/next/agent/dsh/nipa-app-server.mjs) 注册的 `/context`、`/jobs`。`/context` 读会话日志里最近一次用量样本、`compaction/end` 记录，以及与 compaction-basic 相同的目标路由、`resolveModelInfo` 容量和输出上限，按 `floor(min(容量 × thresholdRatio, 容量 − 输出上限 − headroomTokens))` 算出触发点，读不到的项写「未知」；`/jobs` 只列出、结束属于本会话的 `ctx.jobs` 任务。列表经 `nipa/commands/list`，执行经 `nipa/commands/execute`（60 秒超时）；DSH 的 `commands/change` 转为 `nipa/commandsChanged` → `host/commandsChanged`，界面据此清掉按会话缓存的列表，宿主重启（`host/available`、`host/error`）同样清缓存。
+- **宿主命令**：`/help`、`/new`、`/stop` 由 [nipa_chat.dart](../ui/conversation/nipa_chat.dart) 直接执行，复用界面的新对话和停止；`/model`、`/effort`、`/restart` 经 [chat_controls.dart](../ui/chat/chat_controls.dart) 复用模型菜单的 `applyModelChoice`/`setModel` 和商店的 `store.apply`。
+
+命令只在本机 DSH 宿主（`ChatHostPort`，实现 `SlashCommandPort`）上可用，梨花提问时不可用；Codex 运行器和跨设备对话（`MeshChatPort`，`mesh/chat/*` 没有命令方法）不拦截 `/` 行，原样发给梨花。命令轮次不在运行器历史中：会话被重新读取时只保留末尾的命令记录（例如 `/restart` 的结果），切换会话后不再显示。
 
 ## 权限与诊断
 

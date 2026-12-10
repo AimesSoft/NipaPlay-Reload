@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:nipa_harness/nipa_harness.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart' show DatabaseExecutor;
 import '../state/query.dart';
 import 'library.dart';
 import 'library_codec.dart';
@@ -84,7 +87,7 @@ final class _LibraryAction extends Action<MeshJson, MeshJson> {
       },
       description: switch (operation) {
         'readable' =>
-          'Resolve merged or local episode IDs in one batch. Native local files return path; remote files return a process-lifetime loopback HTTP url supporting HEAD/Range for players, ffprobe and ffmpeg. File bytes use authenticated direct Mesh TLS; no file copy. Loopback HTTP must bypass HTTP_PROXY. Offline sources return per-entry errors.',
+          'Resolve merged or local episode IDs in one batch. Native local files return path with exists:true; a recorded local file missing on disk returns another existing local file of the episode, with startMs/endMs of that file on the episode and without the stream facts of the missing one (skippedMissing lists it), or missing:true, missingPath and a not_found error instead of path; remote files return a process-lifetime loopback HTTP url supporting HEAD/Range for players, ffprobe and ffmpeg. File bytes use authenticated direct Mesh TLS; no file copy. Loopback HTTP must bypass HTTP_PROXY. Offline sources return per-entry errors.',
         'refresh' =>
           'Read authenticated peer catalogues now and update the persistent merged projection. Reachability, catalogue freshness and optional artwork status are independent. Keeps the last complete catalogue on failure; a reachable owner can still serve its files. Use media.library.status to inspect a running refresh without waiting or starting another refresh.',
         'status' =>
@@ -133,13 +136,72 @@ final class _LibraryAction extends Action<MeshJson, MeshJson> {
     final results = <JsonMap>[];
     for (final id in (input.json['episodeIds'] as List).cast<String>()) {
       try {
-        results.add(await library.readable(id));
+        results.add(await _onDisk(id, await library.readable(id)));
       } on Failure catch (e) {
         results.add({'episodeId': id, 'error': e.toJson()});
       }
     }
     return Completed(MeshJson({'entries': results}));
   }
+
+  Future<JsonMap> _onDisk(String id, JsonMap result) => readableOnDisk(
+      library.db,
+      library.ui.media.store.ownerDeviceId,
+      () => library.localEpisodeId(id),
+      id,
+      result);
+}
+
+/// A native local path is returned only when the file is there: a missing
+/// file yields another existing local file of the episode, with that file's
+/// own range on the episode, or `missing`.
+Future<JsonMap> readableOnDisk(
+    DatabaseExecutor db,
+    String ownerDeviceId,
+    Future<String?> Function() localEpisodeId,
+    String id,
+    JsonMap result) async {
+  final path = result['path'];
+  if (path is! String || result['url'] != null) return result;
+  if (await File(path).exists()) return {...result, 'exists': true};
+  final local = await localEpisodeId();
+  final rows = local == null
+      ? const <Map<String, Object?>>[]
+      : await db.rawQuery(
+          'SELECT l.locator,l.file_id,e.start_ms,e.end_ms FROM media_locations l JOIN media_file_episodes e ON e.file_id=l.file_id '
+          "WHERE e.episode_id=? AND l.owner_device_id=? AND l.source='local' AND l.available=1 ORDER BY l.id",
+          [local, ownerDeviceId]);
+  for (final row in rows) {
+    final other = row['locator'] as String;
+    if (other != path && await File(other).exists()) {
+      // The range and stream facts were the missing file's; this file has
+      // its own range on the episode.
+      return {
+        ...result,
+        'path': other,
+        'fileId': row['file_id'],
+        'startMs': row['start_ms'] ?? 0,
+        'endMs': row['end_ms'],
+        'exists': true,
+        'skippedMissing': [
+          {'path': path, 'fileId': result['fileId']}
+        ],
+      }
+        ..remove('facts')
+        ..remove('sample')
+        ..remove('sourceInfo');
+    }
+  }
+  return {
+    'episodeId': result['episodeId'] ?? id,
+    'fileId': result['fileId'],
+    'missing': true,
+    'exists': false,
+    'missingPath': path,
+    'error': Failure(FailureCode.notFound,
+            'The recorded file is not on disk: $path. Its location is still recorded; no other local file of this episode exists. Index the file at its current path (media.library.ingest_episodes) or restore it.')
+        .toJson(),
+  };
 }
 
 void registerMergedLibrary(StateCapability state, MeshLibrary library) {

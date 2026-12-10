@@ -284,6 +284,10 @@ final class _CommandPort extends _IdleChatPort implements SlashCommandPort {
   }
 
   @override
+  Future<ChatEvent> listSlashCommands(String threadId) async =>
+      const {'commands': <Object?>[]};
+
+  @override
   Future<ChatEvent> executeSlashCommand(String threadId, String line) async {
     commands.add((threadId, line));
     return switch (line) {
