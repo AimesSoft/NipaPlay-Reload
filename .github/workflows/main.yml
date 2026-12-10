@@ -530,7 +530,7 @@ jobs:
     name: Upload Next iPhone and iPad to TestFlight
     needs: [Gatekeeper, Build-iOS]
     if: ${{ !cancelled() && needs.Gatekeeper.outputs.next_preview == 'true' && inputs.upload_ios_testflight && needs.Build-iOS.result == 'success' }}
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 90
     permissions:
       contents: read
@@ -614,7 +614,7 @@ jobs:
     name: 上传 Next 电视版到 TestFlight
     needs: [Gatekeeper, Build-tvOS]
     if: ${{ !cancelled() && needs.Gatekeeper.outputs.next_preview == 'true' && inputs.upload_tvos_testflight && needs.Build-tvOS.result == 'success' }}
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 90
     permissions:
       contents: read
@@ -699,7 +699,7 @@ jobs:
     name: Publish iOS to App Store Connect
     needs: [Gatekeeper, Publish, Build-iOS]
     if: success() && needs.Gatekeeper.outputs.prerelease != 'true'
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 120
     permissions:
       contents: read
@@ -907,7 +907,7 @@ jobs:
   Publish-iOS-Existing-Run:
     name: Publish existing iOS artifact to App Store Connect
     if: inputs.publish_ios_from_run_id != '' && !inputs.testflight_only
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 120
     permissions:
       actions: read

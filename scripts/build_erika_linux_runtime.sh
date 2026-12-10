@@ -5,10 +5,10 @@
 set -euo pipefail
 project_root=$(cd "$(dirname "$0")/.." && pwd)
 output=${1:-"$project_root/build/erika-linux-runtime"}
-erika_version=0.3.8
+erika_version=0.3.9
 case "$(uname -m)" in
-  x86_64|amd64) arch=x64; sha256=269d3ef114905ba2520ad4dbec41e5539f42eeffd8b99c4e47543089df19e19f ;;
-  aarch64|arm64) arch=arm64; sha256=fa9d75186f7f07aaeeaf00eb804869d793be543d4ebdc3e0b842ddc87eb89f78 ;;
+  x86_64|amd64) arch=x64; sha256=aa97b33f0af986a82bd172a26e878ba064e60d4fe0e44b5937d72aa2260e70e4 ;;
+  aarch64|arm64) arch=arm64; sha256=3110b73ccd76593a63cae4bf369681839b4113871e50e4c2bee11a19e87d37e8 ;;
   *) echo "Unsupported Linux architecture: $(uname -m)" >&2; exit 1 ;;
 esac
 name="erika-capi-linux-${arch}-bundled"
