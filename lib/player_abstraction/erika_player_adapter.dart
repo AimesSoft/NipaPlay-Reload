@@ -12,6 +12,9 @@ import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import './abstract_player.dart';
+import './erika_gpu.dart';
+
+export './erika_gpu.dart' show ErikaGpu;
 import './erika_gif_export.dart';
 import './player_data_models.dart';
 import './player_enums.dart';
@@ -1548,7 +1551,7 @@ class ErikaPlayerAdapter
 
   /// The physical GPUs Erika can use on this device (Windows), read once at
   /// startup. Empty where there is no choice.
-  static List<ErikaGpu> graphicsAdapters = const [];
+  static List<ErikaGpu> get graphicsAdapters => ErikaGpus.available;
 
   /// The erika_flutter plugin's channel. The GPU calls go through it rather
   /// than ErikaPlayer's own GPU methods: tvOS pins erika_flutter 0.3.4 and
@@ -1557,7 +1560,9 @@ class ErikaPlayerAdapter
   static const _erikaChannel = MethodChannel('erika_flutter/player');
 
   static Future<void> loadGraphicsAdapters() async {
-    if (!_isSupported || defaultTargetPlatform != TargetPlatform.windows) {
+    // Only the Windows plugin answers; ask the real OS, not the target
+    // platform a test or a desktop layout may set.
+    if (!_isSupported || kIsWeb || !Platform.isWindows) {
       return;
     }
     try {
@@ -1565,7 +1570,7 @@ class ErikaPlayerAdapter
       // carry a real GPU's name.
       final json =
           await _erikaChannel.invokeMethod<String>('graphicsAdapters');
-      graphicsAdapters = (json == null || json.isEmpty
+      ErikaGpus.available = (json == null || json.isEmpty
               ? const <Object?>[]
               : jsonDecode(json) as List<Object?>)
           .whereType<Map<String, Object?>>()
@@ -1577,26 +1582,14 @@ class ErikaPlayerAdapter
     }
   }
 
-  /// A GPU's id that survives reboots (its LUID does not): its vendor and
-  /// device ids, and its PCI location to tell two of one model apart.
-  static String graphicsAdapterId(ErikaGpu adapter) =>
-      '${adapter.vendorId.toRadixString(16).padLeft(4, '0')}:'
-      '${adapter.deviceId.toRadixString(16).padLeft(4, '0')}'
-      '@${adapter.pciLocation}';
+  static String graphicsAdapterId(ErikaGpu adapter) => ErikaGpus.id(adapter);
 
-  /// The GPU's name, with its PCI location when another GPU has the name.
   static String graphicsAdapterLabel(ErikaGpu adapter) =>
-      graphicsAdapters.where((a) => a.name == adapter.name).length > 1
-          ? '${adapter.name}（PCI ${adapter.pciLocation}）'
-          : adapter.name;
+      ErikaGpus.label(adapter);
 
-  /// The GPU [choice] names; auto (or a GPU that is gone) leaves it to the
-  /// system (null).
   static ErikaGpu? resolveGraphicsAdapter(String choice,
           [List<ErikaGpu>? adapters]) =>
-      (adapters ?? graphicsAdapters)
-          .where((a) => graphicsAdapterId(a) == choice)
-          .firstOrNull;
+      ErikaGpus.resolve(choice, adapters);
 
   Future<void> _applyGraphicsAdapter() async {
     if (graphicsAdapters.length < 2) return;
@@ -2519,37 +2512,4 @@ Map<String, Object?> erikaSubtitleStyleFromMpv(Map<String, String> p,
     'fontFilePath': fontFile ?? '',
     'overrideMask': force ? kErikaSubtitleOverrideAll : 0,
   };
-}
-
-/// A GPU as erika_flutter's `graphicsAdapters` reports it (Windows): the
-/// fields NipaPlay uses of its JSON.
-class ErikaGpu {
-  const ErikaGpu({
-    required this.name,
-    required this.luid,
-    required this.vendorId,
-    required this.deviceId,
-    required this.software,
-    this.pciLocation,
-  });
-
-  factory ErikaGpu.fromJson(Map<String, Object?> json) => ErikaGpu(
-        name: json['name'] as String? ?? '',
-        luid: json['luid'] as String? ?? '',
-        vendorId: (json['vendorId'] as num?)?.toInt() ?? 0,
-        deviceId: (json['deviceId'] as num?)?.toInt() ?? 0,
-        software: json['software'] == true,
-        pciLocation: json['pciLocation'] as String?,
-      );
-
-  final String name;
-
-  /// Decimal LUID, which changes across reboots; it is what the plugin takes.
-  final String luid;
-  final int vendorId;
-  final int deviceId;
-  final bool software;
-
-  /// `bus:device.function` in hex; null for software and virtual adapters.
-  final String? pciLocation;
 }
