@@ -43,7 +43,7 @@ jobs:
     name: Build tvOS package
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.build != 'false') }}
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 120
     outputs:
       version: ${{ steps.project.outputs.version }}
