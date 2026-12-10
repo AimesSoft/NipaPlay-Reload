@@ -65,6 +65,8 @@ const applicationSettingDescriptions = <String, String>{
       'CRT GLSL 着色器预设，模拟显示器质感，可与 Anime4K 叠加；只对 Media Kit（libmpv）内核生效。off 关闭；lite 轻量（扫描线加暗角）；standard 标准（再加曲面与栅格）；high 高质量（再加辉光与色散，开销最高）。',
   'player.erikaUpscalerMode':
       'Erika 实时超分：ArtCNN、Anime4K CNN（含降噪模型）、FSR 1.0、平台视频超分、Apple MetalFX 与自定义模型。可选值按平台提供；C4F16/C4F32 是模型规模，不代表浮点精度。平台模式受硬件、系统与片源限制，playback.kernel 中的 activeBackend 和诊断说明实际是否启用。自定义模式先设置 player.erikaUpscalerModelPath，再选 erikaCustom。settings.set 保存长期设置，Next 当前媒体须用 playback.reopen_with_kernel 重开才采用；playback.set_kernel_properties 的 upscaler 只改变当前实例，原生模式名见 playback.kernel。',
+  'player.erikaGraphicsAdapter':
+      'Erika 使用的显卡（Windows 多显卡时提供）。auto：由系统决定（通常是驱动主显示器的显卡）；其余值为显卡 id（厂商:设备@PCI 位置）。',
   'player.erikaUpscalerModelPath':
       '导入设备上的 Erika .esr 或 FSRCNNX / Anime4K CNN shader 文件。应用保存模型副本；传空字符串停用自定义模型。设置后选择 erikaCustom，Next 重开播放器时加载。此路径属于执行设备；跨设备操作使用目标设备上的文件路径。',
 

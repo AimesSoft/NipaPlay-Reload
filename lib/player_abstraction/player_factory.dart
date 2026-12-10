@@ -224,6 +224,7 @@ class PlayerFactory {
       _cachedHttpProxy =
           (prefs.getString(SettingsKeys.playerHttpProxy) ?? '').trim();
       AppHttpProxy.set(_cachedHttpProxy);
+      await ErikaPlayerAdapter.loadGraphicsAdapters();
 
       _hasLoadedSettings = true;
     } catch (e) {
@@ -479,6 +480,14 @@ class PlayerFactory {
 
   /// 保存自定义播放器 User-Agent。空字符串表示用内核默认 UA。
   /// 即时生效于"下一次打开视频"（当前正在播放的视频不会重新请求）。
+  /// Saves which GPU Erika uses: 'auto' or a GPU id from
+  /// [ErikaPlayerAdapter.graphicsAdapterId]. Media opened afterwards use it.
+  static Future<void> saveErikaGraphicsAdapter(String choice) async {
+    final prefs = await SharedPreferences.getInstance();
+    await SettingsAccess.persist(ErikaPlayerAdapter.graphicsAdapterPrefKey,
+        () => prefs.setString(ErikaPlayerAdapter.graphicsAdapterPrefKey, choice));
+  }
+
   static Future<void> saveCustomPlayerUA(String ua) async {
     final resolved = ua.trim();
     try {

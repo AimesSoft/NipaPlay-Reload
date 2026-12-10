@@ -9,8 +9,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart' show RenderProxyBox;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import './abstract_player.dart';
+import './erika_gpu.dart';
+
+export './erika_gpu.dart' show ErikaGpu;
 import './erika_gif_export.dart';
 import './player_data_models.dart';
 import './player_enums.dart';
@@ -1087,6 +1091,10 @@ class ErikaPlayerAdapter
       if (_media.isEmpty) {
         return;
       }
+      // Before the player exists: its renderer takes its device from the
+      // preference when it first draws, and keeps it for software-decoded
+      // video (only hardware frames move it to the decoder's GPU).
+      await _applyGraphicsAdapter();
       await _player.ensureCreated();
       await _player.open(
         _media,
@@ -1537,6 +1545,64 @@ class ErikaPlayerAdapter
   }
 
   bool get supportsUpscaler => _isSupported;
+
+  /// Where the GPU choice is stored: 'auto' or a [graphicsAdapterId].
+  static const graphicsAdapterPrefKey = 'erika_graphics_adapter';
+
+  /// The physical GPUs Erika can use on this device (Windows), read once at
+  /// startup. Empty where there is no choice.
+  static List<ErikaGpu> get graphicsAdapters => ErikaGpus.available;
+
+  /// The erika_flutter plugin's channel. The GPU calls go through it rather
+  /// than ErikaPlayer's own GPU methods: tvOS pins erika_flutter 0.3.4 and
+  /// HarmonyOS builds its own fork, and this file is compiled for both, where
+  /// those 0.3.9 members do not exist. Only Windows answers them.
+  static const _erikaChannel = MethodChannel('erika_flutter/player');
+
+  static Future<void> loadGraphicsAdapters() async {
+    // Only the Windows plugin answers; ask the real OS, not the target
+    // platform a test or a desktop layout may set.
+    if (!_isSupported || kIsWeb || !Platform.isWindows) {
+      return;
+    }
+    try {
+      // Software and virtual adapters have no PCI location; a virtual one can
+      // carry a real GPU's name.
+      final json =
+          await _erikaChannel.invokeMethod<String>('graphicsAdapters');
+      ErikaGpus.available = (json == null || json.isEmpty
+              ? const <Object?>[]
+              : jsonDecode(json) as List<Object?>)
+          .whereType<Map<String, Object?>>()
+          .map(ErikaGpu.fromJson)
+          .where((a) => !a.software && a.pciLocation != null)
+          .toList(growable: false);
+    } catch (error) {
+      debugPrint('Erika: listing GPUs failed: $error');
+    }
+  }
+
+  static String graphicsAdapterId(ErikaGpu adapter) => ErikaGpus.id(adapter);
+
+  static String graphicsAdapterLabel(ErikaGpu adapter) =>
+      ErikaGpus.label(adapter);
+
+  static ErikaGpu? resolveGraphicsAdapter(String choice,
+          [List<ErikaGpu>? adapters]) =>
+      ErikaGpus.resolve(choice, adapters);
+
+  Future<void> _applyGraphicsAdapter() async {
+    if (graphicsAdapters.length < 2) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final adapter = resolveGraphicsAdapter(
+          prefs.getString(graphicsAdapterPrefKey) ?? 'auto');
+      await _erikaChannel.invokeMethod<bool>('setPreferredGraphicsAdapter',
+          <String, Object?>{'luid': adapter?.luid});
+    } catch (error) {
+      debugPrint('Erika: choosing GPU failed: $error');
+    }
+  }
 
   Future<void> setUpscaler(PlayerUpscalerMode mode) async {
     if (!availableUpscalerModes.contains(mode)) return;
