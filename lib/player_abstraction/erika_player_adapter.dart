@@ -1548,7 +1548,13 @@ class ErikaPlayerAdapter
 
   /// The physical GPUs Erika can use on this device (Windows), read once at
   /// startup. Empty where there is no choice.
-  static List<ErikaGraphicsAdapter> graphicsAdapters = const [];
+  static List<ErikaGpu> graphicsAdapters = const [];
+
+  /// The erika_flutter plugin's channel. The GPU calls go through it rather
+  /// than ErikaPlayer's own GPU methods: tvOS pins erika_flutter 0.3.4 and
+  /// HarmonyOS builds its own fork, and this file is compiled for both, where
+  /// those 0.3.9 members do not exist. Only Windows answers them.
+  static const _erikaChannel = MethodChannel('erika_flutter/player');
 
   static Future<void> loadGraphicsAdapters() async {
     if (!_isSupported || defaultTargetPlatform != TargetPlatform.windows) {
@@ -1557,7 +1563,13 @@ class ErikaPlayerAdapter
     try {
       // Software and virtual adapters have no PCI location; a virtual one can
       // carry a real GPU's name.
-      graphicsAdapters = (await ErikaPlayer.graphicsAdapters())
+      final json =
+          await _erikaChannel.invokeMethod<String>('graphicsAdapters');
+      graphicsAdapters = (json == null || json.isEmpty
+              ? const <Object?>[]
+              : jsonDecode(json) as List<Object?>)
+          .whereType<Map<String, Object?>>()
+          .map(ErikaGpu.fromJson)
           .where((a) => !a.software && a.pciLocation != null)
           .toList(growable: false);
     } catch (error) {
@@ -1567,21 +1579,21 @@ class ErikaPlayerAdapter
 
   /// A GPU's id that survives reboots (its LUID does not): its vendor and
   /// device ids, and its PCI location to tell two of one model apart.
-  static String graphicsAdapterId(ErikaGraphicsAdapter adapter) =>
+  static String graphicsAdapterId(ErikaGpu adapter) =>
       '${adapter.vendorId.toRadixString(16).padLeft(4, '0')}:'
       '${adapter.deviceId.toRadixString(16).padLeft(4, '0')}'
       '@${adapter.pciLocation}';
 
   /// The GPU's name, with its PCI location when another GPU has the name.
-  static String graphicsAdapterLabel(ErikaGraphicsAdapter adapter) =>
+  static String graphicsAdapterLabel(ErikaGpu adapter) =>
       graphicsAdapters.where((a) => a.name == adapter.name).length > 1
           ? '${adapter.name}（PCI ${adapter.pciLocation}）'
           : adapter.name;
 
   /// The GPU [choice] names; auto (or a GPU that is gone) leaves it to the
   /// system (null).
-  static ErikaGraphicsAdapter? resolveGraphicsAdapter(String choice,
-          [List<ErikaGraphicsAdapter>? adapters]) =>
+  static ErikaGpu? resolveGraphicsAdapter(String choice,
+          [List<ErikaGpu>? adapters]) =>
       (adapters ?? graphicsAdapters)
           .where((a) => graphicsAdapterId(a) == choice)
           .firstOrNull;
@@ -1592,7 +1604,8 @@ class ErikaPlayerAdapter
       final prefs = await SharedPreferences.getInstance();
       final adapter = resolveGraphicsAdapter(
           prefs.getString(graphicsAdapterPrefKey) ?? 'auto');
-      await ErikaPlayer.setPreferredGraphicsAdapter(adapter?.luid);
+      await _erikaChannel.invokeMethod<bool>('setPreferredGraphicsAdapter',
+          <String, Object?>{'luid': adapter?.luid});
     } catch (error) {
       debugPrint('Erika: choosing GPU failed: $error');
     }
@@ -2506,4 +2519,37 @@ Map<String, Object?> erikaSubtitleStyleFromMpv(Map<String, String> p,
     'fontFilePath': fontFile ?? '',
     'overrideMask': force ? kErikaSubtitleOverrideAll : 0,
   };
+}
+
+/// A GPU as erika_flutter's `graphicsAdapters` reports it (Windows): the
+/// fields NipaPlay uses of its JSON.
+class ErikaGpu {
+  const ErikaGpu({
+    required this.name,
+    required this.luid,
+    required this.vendorId,
+    required this.deviceId,
+    required this.software,
+    this.pciLocation,
+  });
+
+  factory ErikaGpu.fromJson(Map<String, Object?> json) => ErikaGpu(
+        name: json['name'] as String? ?? '',
+        luid: json['luid'] as String? ?? '',
+        vendorId: (json['vendorId'] as num?)?.toInt() ?? 0,
+        deviceId: (json['deviceId'] as num?)?.toInt() ?? 0,
+        software: json['software'] == true,
+        pciLocation: json['pciLocation'] as String?,
+      );
+
+  final String name;
+
+  /// Decimal LUID, which changes across reboots; it is what the plugin takes.
+  final String luid;
+  final int vendorId;
+  final int deviceId;
+  final bool software;
+
+  /// `bus:device.function` in hex; null for software and virtual adapters.
+  final String? pciLocation;
 }

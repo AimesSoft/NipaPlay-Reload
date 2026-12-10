@@ -1,17 +1,13 @@
-import 'package:erika_flutter/erika_flutter.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nipaplay/player_abstraction/erika_player_adapter.dart';
 
-ErikaGraphicsAdapter _gpu(String name, int vendor, int device, String location) =>
-    ErikaGraphicsAdapter(
+ErikaGpu _gpu(String name, int vendor, int device, String location) =>
+    ErikaGpu(
       name: name,
       luid: location,
       vendorId: vendor,
       deviceId: device,
-      dedicatedVideoMemory: 0,
       software: false,
-      systemDefault: false,
-      highPerformance: false,
       pciLocation: location,
     );
 
@@ -43,5 +39,25 @@ void main() {
     expect(
         ErikaPlayerAdapter.resolveGraphicsAdapter('3333:000c@04:00.0', gpus),
         isNull);
+  });
+
+  test('the plugin JSON gives the fields used, software adapters marked', () {
+    final gpu = ErikaGpu.fromJson({
+      'name': 'NVIDIA GeForce RTX 5060 Ti',
+      'luid': '123456',
+      'vendorId': 0x10de,
+      'deviceId': 0x2d04,
+      'dedicatedVideoMemory': 17179869184,
+      'software': false,
+      'systemDefault': false,
+      'highPerformance': true,
+      'pciLocation': '01:00.0',
+    });
+    expect(ErikaPlayerAdapter.graphicsAdapterId(gpu), '10de:2d04@01:00.0');
+    expect(gpu.luid, '123456');
+    final basic = ErikaGpu.fromJson(
+        {'name': 'Microsoft Basic Render Driver', 'software': true});
+    expect(basic.software, isTrue);
+    expect(basic.pciLocation, isNull);
   });
 }
