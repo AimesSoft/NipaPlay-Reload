@@ -354,10 +354,10 @@ packages:
     dependency: "direct main"
     description:
       name: erika_flutter
-      sha256: "5d8d136a65e31bb16e42959d3a08b1469010087e963a61d58a7ab98d56a09da9"
+      sha256: "ddd26adcea7423347107dc50ccebea0770866cf3c63fa94d122f53d3c1f6f0c5"
       url: "https://pub.dev"
     source: hosted
-    version: "0.3.8"
+    version: "0.3.9"
   fake_async:
     dependency: transitive
     description:
