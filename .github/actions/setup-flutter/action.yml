@@ -109,6 +109,13 @@ runs:
       run: |
         echo "$GITHUB_WORKSPACE/.fvm/flutter_sdk/bin" >> "$GITHUB_PATH"
 
+    # Xcode 27's lipo takes one architecture per -verify_arch; Flutter 3.44 passes
+    # both of a universal macOS build at once and fails in release_unpack_macos.
+    - name: Verify one architecture per lipo call (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      run: python3 .github/workflows/scripts/patch-flutter-lipo-verify.py "$GITHUB_WORKSPACE/.fvm/flutter_sdk"
+
     - name: Add Flutter to PATH (Windows)
       if: runner.os == 'Windows'
       shell: pwsh
