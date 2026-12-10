@@ -1,4 +1,4 @@
-platform :osx, '11.0'
+platform :osx, '12.0'
 
 # CocoaPods analytics sends network stats synchronously affecting flutter build latency.
 ENV['COCOAPODS_DISABLE_STATS'] = 'true'
@@ -141,7 +141,7 @@ post_install do |installer|
     flutter_additional_macos_build_settings(target)
     
     target.build_configurations.each do |config|
-      config.build_settings['MACOSX_DEPLOYMENT_TARGET'] = '11.0'
+      config.build_settings['MACOSX_DEPLOYMENT_TARGET'] = '12.0'
     end
 
     # Xcode 15+/16: 某些 Pod 会把 *.xcprivacy 当作源文件编译，导致 "no rule to process" 警告。
