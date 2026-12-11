@@ -11,7 +11,7 @@
 
 ## 当前核心方向：Erika 自研内核
 
-**[Erika](https://github.com/AimesSoft/Erika)** 是 NipaPlay 的自研播放内核，Rust 实现，目标是从解码到渲染完全自主可控。它已经覆盖 macOS、iOS、Windows、Android、HarmonyOS 和 tvOS；当前原生客户端中只有 Linux 尚未支持 Erika。仅 tvOS 固定使用 Erika；Android TV 仍可选择其它已支持内核。
+**[Erika](https://github.com/AimesSoft/liberika)** 是 NipaPlay 的自研播放内核，Rust 实现，目标是从解码到渲染完全自主可控。它已经覆盖 macOS、iOS、Windows、Android、HarmonyOS 和 tvOS；当前原生客户端中只有 Linux 尚未支持 Erika。仅 tvOS 固定使用 Erika；Android TV 仍可选择其它已支持内核。
 
 **当前重点是 Linux 支持、现有平台的稳定性与能力完善。** 不管你擅长 Rust、Metal/wgpu、音视频还是跨平台构建，Erika 都有你能发力的地方。具体参见下方问题列表。
 
@@ -32,7 +32,7 @@
 
 #### 1. Erika Linux 支持与跨平台能力完善 ![难度: 极高](https://img.shields.io/badge/难度-极高-darkred)
 
-**问题描述**: [Erika](https://github.com/AimesSoft/Erika) 已在除 Linux 外的原生客户端平台提供解码、渲染、音频和 Flutter 接入。当前缺口是 Linux 路径，以及各平台的性能、硬解回退、HDR 和稳定性一致性。以下是最需要帮助的方向：
+**问题描述**: [Erika](https://github.com/AimesSoft/liberika) 已在除 Linux 外的原生客户端平台提供解码、渲染、音频和 Flutter 接入。当前缺口是 Linux 路径，以及各平台的性能、硬解回退、HDR 和稳定性一致性。以下是最需要帮助的方向：
 
 *   **Linux 渲染与 surface**：完成 Linux wgpu/surface 路径和可发布的宿主集成。
 *   **Linux 解码与音频**：选择并接入 Linux 的硬解、软件回退与音频输出方案。
@@ -40,7 +40,7 @@
 *   **C ABI 与宿主集成**：保持 C ABI、Flutter glue 和预编译包在所有已支持平台同步演进。
 
 **技术领域**: Rust、wgpu/Metal、音视频解码、跨平台构建、Flutter 原生插件
-**相关仓库**: [AimesSoft/Erika](https://github.com/AimesSoft/Erika)
+**相关仓库**: [AimesSoft/liberika](https://github.com/AimesSoft/liberika)
 **期望结果**: Erika 补齐 Linux 的解码-渲染-音频链路，并持续提高现有平台的稳定性和能力一致性
 **备注**: 这是当前项目最核心的长期方向。即使只完成其中一个平台的一个模块，也是极有价值的贡献。
 
@@ -62,7 +62,7 @@
 **问题描述**: Erika 已接入 macOS、iOS、tvOS、Windows、Android 和 HarmonyOS，但作为尚在快速迭代的自研内核，仍可能出现稳定性问题和边界情况 Bug。需要社区帮助发现、复现和修复这些问题。
 
 **技术领域**: Rust、Metal、D3D11、wgpu/Vulkan、平台硬解、音频输出、Flutter 原生插件
-**相关仓库**: [AimesSoft/Erika](https://github.com/AimesSoft/Erika)
+**相关仓库**: [AimesSoft/liberika](https://github.com/AimesSoft/liberika)
 **期望结果**: 在所有已支持平台达到日常可用的稳定性
 **备注**: 测试 + 提 Issue 也是极有价值的贡献。如果能附上复现步骤和日志，对修复速度帮助很大。
 

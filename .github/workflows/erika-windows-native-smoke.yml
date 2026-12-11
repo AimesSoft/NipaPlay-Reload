@@ -47,7 +47,7 @@ jobs:
         shell: pwsh
         run: |
           git config --global core.longpaths true
-          git clone --depth 1 https://github.com/AimesSoft/Erika.git "$env:RUNNER_TEMP\Erika"
+          git clone --depth 1 https://github.com/AimesSoft/liberika.git "$env:RUNNER_TEMP\Erika"
           cd "$env:RUNNER_TEMP\Erika"
           git rev-parse HEAD
           cargo run -p xtask -- deps smoke-ffmpeg-make --target x86_64-pc-windows-msvc
