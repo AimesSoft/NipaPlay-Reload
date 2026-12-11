@@ -175,7 +175,6 @@ class _StorePageState extends State<StorePage> {
         if (_matches(item)) item
     ];
     return Stack(children: [
-      const Positioned.fill(child: _Backdrop()),
       CustomScrollView(slivers: [
         SliverPadding(
           padding: EdgeInsets.fromLTRB(gutter,
@@ -421,23 +420,6 @@ class _StorePageState extends State<StorePage> {
             onAdd: store.addMarketplace),
     ];
   }
-}
-
-/// The page's ground: the app's ink with a low warm light from the top
-/// left, so the cards sit on something.
-class _Backdrop extends StatelessWidget {
-  const _Backdrop();
-
-  @override
-  Widget build(BuildContext context) => const DecoratedBox(
-        decoration: BoxDecoration(
-          gradient: RadialGradient(
-            center: Alignment(-0.85, -1.1),
-            radius: 1.25,
-            colors: [Color(0x1FFF2E55), Color(0x00000000)],
-          ),
-        ),
-      );
 }
 
 class _Header extends StatelessWidget {
@@ -1034,20 +1016,8 @@ class _ItemSheet extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // The mark's colour runs into the sheet's head, as an app's
-            // icon colours its page in the App Store.
             Container(
               padding: const EdgeInsets.fromLTRB(26, 26, 18, 22),
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomCenter,
-                  colors: [
-                    mark.color.withValues(alpha: 0.16),
-                    const Color(0x00000000),
-                  ],
-                ),
-              ),
               child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 _MarkTile(mark, size: 72),
                 const SizedBox(width: 18),
