@@ -349,7 +349,14 @@ class PlayerKernelManager {
   static Future<String> getCurrentPlayerKernel() async {
     if (globals.isTvOS) return 'Erika';
     final prefs = await SharedPreferences.getInstance();
-    return prefs.getString('player_kernel') ?? 'FVP';
+    // Never chosen here: the kernel the factory actually opens (its default).
+    return prefs.getString('player_kernel') ??
+        switch (PlayerFactory.getKernelType()) {
+          PlayerKernelType.mdk => 'FVP',
+          PlayerKernelType.mediaKit => 'Media Kit',
+          PlayerKernelType.videoPlayer => 'Video Player',
+          PlayerKernelType.erika => 'Erika',
+        };
   }
 
   /// 设置播放器内核

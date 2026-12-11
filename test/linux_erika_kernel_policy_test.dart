@@ -48,15 +48,16 @@ void main() {
     );
   });
 
+  // Elsewhere Erika is bundled and the default whatever the Linux flag says.
   test('Linux build flag does not change the Windows default', () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.windows;
     await PlayerFactory.initialize();
-    expect(PlayerFactory.getKernelType(), PlayerKernelType.mdk);
+    expect(PlayerFactory.getKernelType(), PlayerKernelType.erika);
   });
 
   test('Linux build flag does not change the Android default', () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     await PlayerFactory.initialize();
-    expect(PlayerFactory.getKernelType(), PlayerKernelType.mdk);
+    expect(PlayerFactory.getKernelType(), PlayerKernelType.erika);
   });
 }

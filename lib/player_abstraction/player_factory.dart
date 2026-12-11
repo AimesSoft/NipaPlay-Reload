@@ -322,11 +322,11 @@ class PlayerFactory {
     return _cachedKernelType ?? _defaultKernelType;
   }
 
+  /// Erika wherever this build supports it; MDK elsewhere (Web, and Linux
+  /// builds without NIPAPLAY_LINUX_ERIKA). Only a device that never chose a
+  /// kernel follows the default.
   static PlayerKernelType get _defaultKernelType =>
-      globals.isTvOS ||
-              (!kIsWeb &&
-                  defaultTargetPlatform == TargetPlatform.linux &&
-                  ErikaPlayerAdapter.linuxBuildEnabled)
+      _isKernelSupportedOnCurrentPlatform(PlayerKernelType.erika)
           ? PlayerKernelType.erika
           : PlayerKernelType.mdk;
 
@@ -516,7 +516,7 @@ class PlayerFactory {
     await SettingsAccess.persist(SettingsKeys.playerHttpProxy, () => preferences.setString(SettingsKeys.playerHttpProxy, resolved));
     _cachedHttpProxy = resolved;
     AppHttpProxy.set(resolved);
-    final kernelType = _cachedKernelType ?? PlayerKernelType.mdk;
+    final kernelType = getKernelType();
     if (changed && !kIsWeb && supportsPlayerHttpProxy(kernelType)) {
       _reload(kernelType, DeferredReloads.httpProxy, previousProxy, resolved);
     }
