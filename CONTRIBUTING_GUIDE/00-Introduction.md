@@ -6,7 +6,7 @@
 
 ## 项目简介
 
-NipaPlay-Reload 是一个功能强大的视频播放器，旨在提供流畅、美观且高度可定制的观影体验。我们的目标是打造一个跨平台的、开源的、社区驱动的播放器，让每个人都能享受到最好的观影乐趣。项目正在开发自研播放内核 [Erika](https://github.com/AimesSoft/Erika)（Rust 实现），逐步实现从解码到渲染的完全自主可控。
+NipaPlay-Reload 是一个功能强大的视频播放器，旨在提供流畅、美观且高度可定制的观影体验。我们的目标是打造一个跨平台的、开源的、社区驱动的播放器，让每个人都能享受到最好的观影乐趣。项目正在开发自研播放内核 [Erika](https://github.com/AimesSoft/liberika)（Rust 实现），逐步实现从解码到渲染的完全自主可控。
 
 ## 本指南的目标
 
@@ -31,7 +31,7 @@ NipaPlay-Reload 是一个功能强大的视频播放器，旨在提供流畅、�
 *   **[7. 测试与验证](07-Testing-and-Validation.md)**: 说明静态检查、格式、单元测试、平台 smoke test 和测试报告要求。
 
 ### 进阶主题
-*   **[8. (进阶) 如何添加新的播放器内核](08-Adding-a-New-Player-Kernel.md)**: 学习如何为应用集成新的视频播放器。当前重点方向是自研 [Erika](https://github.com/AimesSoft/Erika) 内核的开发。
+*   **[8. (进阶) 如何添加新的播放器内核](08-Adding-a-New-Player-Kernel.md)**: 学习如何为应用集成新的视频播放器。当前重点方向是自研 [Erika](https://github.com/AimesSoft/liberika) 内核的开发。
 *   **[9. (进阶) 如何添加新的弹幕内核](09-Adding-a-New-Danmaku-Kernel.md)**: 学习如何接入新的弹幕源或创建新的渲染器。
 *   **[10. (进阶) 如何进行平台特定开发](10-Platform-Specific-Development.md)**: 学习如何编写和测试针对特定操作系统的功能。
 *   **[13. Erika 跨仓库开发](13-Erika-Cross-Repository-Development.md)**: 说明 Erika commit pin、预构建 tag、跨仓库验证和发布同步。

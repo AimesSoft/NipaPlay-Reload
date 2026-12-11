@@ -74,7 +74,7 @@ the build/cache/install locations. `PUB_HOSTED_URL` and
 
 Erika now provides an experimental Mesa D3D12 VA-API → GPU plane copy → Vulkan
 path. Build the isolated Mesa drivers first using Erika's
-[`docs/wsl-gpu-copy.md`](https://github.com/AimesSoft/Erika/blob/v0.2.1/docs/wsl-gpu-copy.md),
+[`docs/wsl-gpu-copy.md`](https://github.com/AimesSoft/liberika/blob/v0.2.1/docs/wsl-gpu-copy.md),
 then run this source-build installer with `NIPAPLAY_WSL_GPU_COPY=1`:
 
 ```sh

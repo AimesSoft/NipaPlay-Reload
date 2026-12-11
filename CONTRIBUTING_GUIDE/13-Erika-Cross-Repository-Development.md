@@ -1,6 +1,6 @@
 # 13. Erika 跨仓库开发
 
-NipaPlay 和 [Erika](https://github.com/AimesSoft/Erika) 是两个独立仓库。修改 Erika 后，NipaPlay 不会自动使用本地最新代码；集成版本由 `pubspec.yaml`、lockfile、平台 workflow 和预构建 tag 共同决定。
+NipaPlay 和 [Erika](https://github.com/AimesSoft/liberika) 是两个独立仓库。修改 Erika 后，NipaPlay 不会自动使用本地最新代码；集成版本由 `pubspec.yaml`、lockfile、平台 workflow 和预构建 tag 共同决定。
 
 ## 版本边界
 

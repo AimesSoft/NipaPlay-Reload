@@ -206,7 +206,7 @@ Next 还引入个人 Git Harness、跨设备 Mesh、
 
 ### 播放体验
 
-* **内核支持**：自研 [Erika](https://github.com/AimesSoft/Erika) 内核（Rust，按平台使用 Metal、D3D11、WGPU 或 Vulkan）、FVP (libmdk)、Media Kit（libmpv）和 Video Player。详见 [平台矩阵](Documentation/platform-matrix.md) 与 [播放器内核说明](Documentation/player-kernels.md)。
+* **内核支持**：自研 [Erika](https://github.com/AimesSoft/liberika) 内核（Rust，按平台使用 Metal、D3D11、WGPU 或 Vulkan）、FVP (libmdk)、Media Kit（libmpv）和 Video Player。详见 [平台矩阵](Documentation/platform-matrix.md) 与 [播放器内核说明](Documentation/player-kernels.md)。Erika 也可以用在你自己的项目里：Flutter 用 [erika_flutter](https://pub.dev/packages/erika_flutter)，浏览器用 [@aimessoft/liberika-web](https://www.npmjs.com/package/@aimessoft/liberika-web)。
 * **视频支持**：本地播放、Emby/Jellyfin/SMB 流媒体、WebDAV 挂载。
 * **画质增强**：支持 Anime4K 超分、CRT 着色器效果。
 * **音频控制**：多音轨切换、倍速播放。
