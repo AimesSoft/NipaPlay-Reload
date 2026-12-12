@@ -64,7 +64,10 @@ void main() {
   });
 
   test('saving a proxy persists it and rebuilds the active kernel', () async {
-    SharedPreferences.setMockInitialValues({});
+    // A kernel that carries the proxy (Erika, the default, does not).
+    SharedPreferences.setMockInitialValues({
+      'player_kernel_type': PlayerKernelType.mdk.index,
+    });
     await PlayerFactory.initialize();
     addTearDown(() async {
       await PlayerFactory.saveHttpProxy('');
