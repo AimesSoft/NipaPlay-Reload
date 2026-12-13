@@ -2,9 +2,11 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:nipa_harness/nipa_harness.dart';
 
 import '../chat/dsh_config.dart';
 import '../ui_data/host_settings.dart';
+import 'registry.dart';
 
 /// User-owned source; dsh/nipa-patch.json remains generated and disposable.
 final class DshConfigStore {
@@ -71,4 +73,44 @@ final class DshConfigStore {
       if (result.exitCode != 0) throw StateError('无法打开配置文件：${result.stderr}');
     }
   }
+}
+
+/// The DSH model's context capacity as a setting, so Nipa and the settings
+/// page change the same `model.contextWindow` in dsh-config.json.
+SettingEntry dshContextWindowSetting(Directory root) {
+  final store = DshConfigStore(root);
+  return SettingEntry(
+    key: 'agent.contextWindow',
+    title: '上下文容量（token）',
+    description: 'DSH 运行器使用的模型上下文容量，写入 dsh-config.json 的 '
+        'model.contextWindow；0 沿用 DSH 默认值。下一轮对话生效。',
+    schema: const IntegerSchema(minimum: 0),
+    defaultValue: 0,
+    scope: 'device',
+    storageKey: 'dsh-config.json#model.contextWindow',
+    reader: 'DshConfigStore.load',
+    writer: 'DshConfigStore.save',
+    read: () async {
+      try {
+        return (await store.load()).model['contextWindow'] as int? ?? 0;
+      } on FormatException {
+        return 0;
+      }
+    },
+    write: (value) async {
+      final current = await store.read();
+      final json = jsonDecode(current.text) as Map<String, dynamic>;
+      final model =
+          Map<String, dynamic>.from(json['model'] as Map? ?? const {});
+      if (value == 0) {
+        model.remove('contextWindow');
+      } else {
+        model['contextWindow'] = value;
+      }
+      json['model'] = model;
+      await store.save(const JsonEncoder.withIndent('  ').convert(json),
+          expectedRevision: current.revision);
+    },
+    decodeStorage: (value) => value ?? 0,
+  );
 }
