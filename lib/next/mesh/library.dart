@@ -335,96 +335,14 @@ final class MeshLibrary {
     final before = _changeStamp();
     await _build();
     if (mesh.accountId != null) {
-      for (final peer
-          in mesh.cachedDevices.where((d) => d['deviceId'] != own)) {
-        if (_closed) break;
-        final id = peer['deviceId'] as String;
-        if (!NextForeground.active) break;
-        if (peers != null && !peers.contains(id)) continue;
-        if (peer['revoked'] == true) {
-          _setOnline(id, false);
-          heardTasks(id, null, null);
-          heardSubscriptions(id, null, null);
-          continue;
-        }
-        try {
-          _peerState[id] = {
-            ...?_peerState[id],
-            'refreshing': true,
-            'lastAttemptAt': DateTime.now().toUtc().toIso8601String()
-          };
-          final old = _peers[id];
-          final first = await mesh.rpc(id, 'mesh/library/snapshot', {
-            'offset': 0,
-            'encoding': librarySnapshotEncoding,
-            'progressSeparately': true,
-            'tasks': true,
-            'subscriptions': true,
-            'subscribe': true,
-            'watchId': _watchId,
-            if (old?['version'] != null) 'known': old!['version']
-          });
-          _updates.peer(id, push: first['push'] == true);
-          heardTasks(id, peer['name'] as String? ?? '另一台设备', first['tasks']);
-          heardSubscriptions(id, peer['name'] as String? ?? '另一台设备', first['subscriptions']);
-          if (first['progress'] is Map) {
-            await _mergeProgress((first['progress'] as Map).map((key, value) =>
-                MapEntry(
-                    key as String, (value as Map).cast<String, Object?>())));
-          }
-          if (first['unchanged'] != true &&
-              old?['version'] != first['version']) {
-            final records = await readLibrarySnapshot(
-                first, (input) => mesh.rpc(id, 'mesh/library/snapshot', input),
-                cancelled: () => _closed);
-            await _mergeProgress({
-              for (final r in records.where((r) => r['kind'] == 'watch'))
-                r['id'] as String: r['value'] as JsonMap
-            });
-            records.removeWhere((r) => r['kind'] == 'watch');
-            final saved = <String, Object?>{
-              'account': mesh.accountId,
-              'name': peer['name'],
-              'version': first['version'],
-              'records': records
-            };
-            // Publish validated structure first. Optional artwork has its own
-            // bounded task and cannot prevent a playable catalogue appearing.
-            await _save('mesh:peer:$id', saved);
-            _peers[id] = saved;
-            _peersRevision++;
-            _startArtwork(id, saved);
-          }
-          final current = _peers[id];
-          final artworkAt = DateTime.tryParse(
-              _peerState[id]?['artworkAttemptAt'] as String? ?? '');
-          if (current != null &&
-              (_peerState[id]?['artworkVersion'] != current['version'] ||
-                  _peerState[id]?['artwork'] != 'complete' &&
-                      (artworkAt == null ||
-                          DateTime.now().difference(artworkAt) >=
-                              const Duration(seconds: 30)))) {
-            _startArtwork(id, current);
-          }
-          _setOnline(id, true);
-          _peerErrors.remove(id);
-          _peerState[id] = {
-            ...?_peerState[id],
-            'refreshing': false,
-            'reachability': 'reachable',
-            'catalogueFreshness': 'current',
-            'lastSuccessAt': DateTime.now().toUtc().toIso8601String()
-          };
-        } on Failure catch (error) {
-          _updates.failed(id);
-          await _catalogueFailed(id, error);
-        } on FormatException catch (error) {
-          await _catalogueFailed(
-              id,
-              Failure(FailureCode.invalidInput,
-                  'Invalid peer catalogue: ${error.message}'));
-        }
-      }
+      // Each peer on its own: one that does not answer (a connect timeout)
+      // must not keep the others' catalogues, and their files, waiting.
+      await Future.wait([
+        for (final peer
+            in mesh.cachedDevices.where((d) => d['deviceId'] != own))
+          if (peers == null || peers.contains(peer['deviceId']))
+            _refreshPeer(peer),
+      ]);
       final devices = {for (final d in mesh.cachedDevices) d['deviceId']};
       _updates.retain(devices.cast<String>());
       _subscribers.retainAll(devices.cast<String>());
@@ -448,6 +366,98 @@ final class MeshLibrary {
     }
     await prepareIndex();
     if (before != _changeStamp() || peers != null) ui.notifyLibraryChanged();
+  }
+
+  Future<void> _refreshPeer(JsonMap peer) async {
+    final before = _changeStamp();
+    if (_closed) return;
+    final id = peer['deviceId'] as String;
+    if (!NextForeground.active) return;
+    if (peer['revoked'] == true) {
+      _setOnline(id, false);
+      heardTasks(id, null, null);
+      heardSubscriptions(id, null, null);
+      return;
+    }
+    try {
+      _peerState[id] = {
+        ...?_peerState[id],
+        'refreshing': true,
+        'lastAttemptAt': DateTime.now().toUtc().toIso8601String()
+      };
+      final old = _peers[id];
+      final first = await mesh.rpc(id, 'mesh/library/snapshot', {
+        'offset': 0,
+        'encoding': librarySnapshotEncoding,
+        'progressSeparately': true,
+        'tasks': true,
+        'subscriptions': true,
+        'subscribe': true,
+        'watchId': _watchId,
+        if (old?['version'] != null) 'known': old!['version']
+      });
+      _updates.peer(id, push: first['push'] == true);
+      heardTasks(id, peer['name'] as String? ?? '另一台设备', first['tasks']);
+      heardSubscriptions(id, peer['name'] as String? ?? '另一台设备', first['subscriptions']);
+      if (first['progress'] is Map) {
+        await _mergeProgress((first['progress'] as Map).map((key, value) =>
+            MapEntry(
+                key as String, (value as Map).cast<String, Object?>())));
+      }
+      if (first['unchanged'] != true &&
+          old?['version'] != first['version']) {
+        final records = await readLibrarySnapshot(
+            first, (input) => mesh.rpc(id, 'mesh/library/snapshot', input),
+            cancelled: () => _closed);
+        await _mergeProgress({
+          for (final r in records.where((r) => r['kind'] == 'watch'))
+            r['id'] as String: r['value'] as JsonMap
+        });
+        records.removeWhere((r) => r['kind'] == 'watch');
+        final saved = <String, Object?>{
+          'account': mesh.accountId,
+          'name': peer['name'],
+          'version': first['version'],
+          'records': records
+        };
+        // Publish validated structure first. Optional artwork has its own
+        // bounded task and cannot prevent a playable catalogue appearing.
+        await _save('mesh:peer:$id', saved);
+        _peers[id] = saved;
+        _peersRevision++;
+        _startArtwork(id, saved);
+      }
+      final current = _peers[id];
+      final artworkAt = DateTime.tryParse(
+          _peerState[id]?['artworkAttemptAt'] as String? ?? '');
+      if (current != null &&
+          (_peerState[id]?['artworkVersion'] != current['version'] ||
+              _peerState[id]?['artwork'] != 'complete' &&
+                  (artworkAt == null ||
+                      DateTime.now().difference(artworkAt) >=
+                          const Duration(seconds: 30)))) {
+        _startArtwork(id, current);
+      }
+      _setOnline(id, true);
+      _peerErrors.remove(id);
+      _peerState[id] = {
+        ...?_peerState[id],
+        'refreshing': false,
+        'reachability': 'reachable',
+        'catalogueFreshness': 'current',
+        'lastSuccessAt': DateTime.now().toUtc().toIso8601String()
+      };
+    } on Failure catch (error) {
+      _updates.failed(id);
+      await _catalogueFailed(id, error);
+    } on FormatException catch (error) {
+      await _catalogueFailed(
+          id,
+          Failure(FailureCode.invalidInput,
+              'Invalid peer catalogue: ${error.message}'));
+    }
+    // Shown as soon as this peer is done, not when the slowest one is.
+    if (before != _changeStamp()) ui.notifyLibraryChanged();
   }
 
   Future<void> _catalogueFailed(String id, Failure error) async {
