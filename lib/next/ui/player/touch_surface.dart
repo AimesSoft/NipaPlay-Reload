@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:nipaplay/utils/platform_identity.dart' as platform;
 import 'package:screen_brightness/screen_brightness.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../theme/tokens.dart';
 import 'playback.dart';
@@ -15,7 +16,8 @@ import 'timeline.dart' show playerTime;
 /// controls, a double tap on the left or right third goes back or on ten
 /// seconds (in the middle it plays or pauses), a sideways drag moves
 /// through the video, an upright drag on the left half sets the screen's
-/// brightness and on the right half the volume. What a gesture is doing
+/// brightness and on the right half the volume, and a long press plays
+/// faster until the finger lifts. What a gesture is doing
 /// shows in the middle while it does it. Nothing here reads the kernel:
 /// the playback's own snapshot and calls only.
 class PlayerTouchSurface extends StatefulWidget {
@@ -72,6 +74,33 @@ class _PlayerTouchSurfaceState extends State<PlayerTouchSurface> {
         if (mounted) setState(() => _hint = null);
       });
     }
+  }
+
+  bool _holding = false;
+
+  /// The speed before the long press; null while there is none.
+  double? _beforeHold;
+
+  Future<void> _holdStart() async {
+    _holding = true;
+    final prefs = await SharedPreferences.getInstance();
+    final boost = prefs.getDouble('speed_boost_rate') ?? 2.0;
+    if (!_holding || !mounted) return;
+    _beforeHold = _p.rate;
+    unawaited(HapticFeedback.selectionClick());
+    unawaited(_p.setRate(boost));
+    final shown = boost == boost.roundToDouble() ? boost.toInt() : boost;
+    _say('$shown× 倍速', linger: false);
+  }
+
+  void _holdEnd() {
+    _holding = false;
+    final before = _beforeHold;
+    _beforeHold = null;
+    if (before == null) return;
+    unawaited(_p.setRate(before));
+    _hintGone?.cancel();
+    setState(() => _hint = null);
   }
 
   void _double() {
@@ -170,6 +199,9 @@ class _PlayerTouchSurfaceState extends State<PlayerTouchSurface> {
         onTap: widget.onTap,
         onDoubleTapDown: (d) => _doubleAt = d.localPosition,
         onDoubleTap: _double,
+        onLongPressStart: (_) => unawaited(_holdStart()),
+        onLongPressEnd: (_) => _holdEnd(),
+        onLongPressCancel: _holdEnd,
         onPanStart: _panStart,
         onPanUpdate: (d) => unawaited(_panUpdate(d)),
         onPanEnd: _panEnd,
