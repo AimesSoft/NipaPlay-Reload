@@ -12,6 +12,7 @@ import 'package:nipaplay/services/bangumi_api_service.dart';
 import 'package:nipaplay/services/quarterly_review_cache.dart';
 import 'package:nipaplay/models/bangumi_model.dart';
 import 'package:nipaplay/models/shared_remote_library.dart';
+import 'package:nipaplay/services/intro_skip/episode_number_extractor.dart';
 import 'package:nipaplay/models/watch_history_model.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/cached_network_image_widget.dart';
 // import 'package:nipaplay/themes/nipaplay/widgets/translation_button.dart'; // Removed
@@ -222,6 +223,10 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
   PlayableItem Function(SharedRemoteEpisode episode)? _sharedEpisodeBuilder;
   final Map<int, SharedRemoteEpisode> _sharedEpisodeMap = {};
   final Map<int, PlayableItem> _sharedPlayableMap = {};
+  // 远程库剧集编号不保证与 Bangumi 一致（手动匹配、清除匹配记录后都可能
+  // 缺号），保留原始列表以便按集数回退匹配。
+  final List<SharedRemoteEpisode> _sharedEpisodes = <SharedRemoteEpisode>[];
+  final Map<String, PlayableItem> _sharedPlayableByShareId = {};
   PlaybackDetailContext? _playbackDetailContext;
   final Map<int, PlaybackDetailEpisode> _playbackEpisodeMap = {};
   final Map<int, PlayableItem> _playbackPlayableMap = {};
@@ -433,11 +438,14 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
       _sharedEpisodesError = null;
       _sharedEpisodeMap.clear();
       _sharedPlayableMap.clear();
+      _sharedEpisodes.clear();
+      _sharedPlayableByShareId.clear();
     });
     try {
       final episodes = await _sharedEpisodeLoader!.call();
       if (mounted) {
         setState(() {
+          _sharedEpisodes.addAll(episodes);
           for (final episode in episodes) {
             final episodeId = episode.episodeId;
             if (episodeId == null) continue;
@@ -457,6 +465,8 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
           _isLoadingSharedEpisodes = false;
           _sharedEpisodeMap.clear();
           _sharedPlayableMap.clear();
+          _sharedEpisodes.clear();
+          _sharedPlayableByShareId.clear();
         });
       }
     }
@@ -1971,8 +1981,8 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
     final Color watchedChipBase =
         isDark ? Colors.green : const Color(0xFF2E7D32);
 
-    final bool hasSharedEpisodes =
-        _sharedEpisodeBuilder != null && _sharedEpisodeMap.isNotEmpty;
+    final bool hasSharedEpisodes = _sharedEpisodeBuilder != null &&
+        (_sharedEpisodeMap.isNotEmpty || _sharedEpisodes.isNotEmpty);
     final bool hasPlaybackEpisodes =
         _playbackDetailContext != null && _playbackEpisodeMap.isNotEmpty;
 
@@ -2211,9 +2221,9 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
                     ? _playbackPlayableMap[episode.id]
                     : null;
                 final sharedEpisode =
-                    hasSharedEpisodes ? _sharedEpisodeMap[episode.id] : null;
+                    hasSharedEpisodes ? _resolveSharedEpisode(episode) : null;
                 final sharedPlayable = sharedEpisode != null
-                    ? _sharedPlayableMap[episode.id]
+                    ? _sharedPlayableFor(sharedEpisode)
                     : null;
                 final sourcePlayable = playbackPlayable ?? sharedPlayable;
                 final bool sourcePlayableAvailable =
@@ -2733,8 +2743,50 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
     return '${duration.inMinutes}:$secs';
   }
 
+  /// 远程库记录的 Bangumi 剧集编号可能与详情页不一致（手动匹配、清除匹配
+  /// 记录都会留下缺号），此时按归一化后的「第 N 话」集数回退匹配，避免
+  /// 整集显示为「找不到视频文件」。
+  SharedRemoteEpisode? _resolveSharedEpisode(EpisodeData episode) {
+    final direct = _sharedEpisodeMap[episode.id];
+    if (direct != null) return direct;
+    if (_sharedEpisodes.isEmpty) return null;
+
+    final number = EpisodeNumberExtractor.extract(episode.title);
+    if (number == null) return null;
+
+    final claimed = <int>{
+      for (final row in _detailedAnime?.episodeList ?? const <EpisodeData>[])
+        row.id,
+    };
+    for (final candidate in _sharedEpisodes) {
+      final candidateId = candidate.episodeId;
+      // 已被精确编号占用的记录不参与回退，防止同一文件播两次。
+      if (candidateId != null && claimed.contains(candidateId)) continue;
+      if (EpisodeNumberExtractor.extract(candidate.title) == number) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  PlayableItem? _sharedPlayableFor(SharedRemoteEpisode? episode) {
+    if (episode == null) return null;
+    final episodeId = episode.episodeId;
+    if (episodeId != null) {
+      final direct = _sharedPlayableMap[episodeId];
+      if (direct != null) return direct;
+    }
+    final builder = _sharedEpisodeBuilder;
+    if (builder == null) return null;
+    return _sharedPlayableByShareId.putIfAbsent(
+      episode.shareId,
+      () => builder(episode).withMediaLibraryScope(_mediaLibraryScope),
+    );
+  }
+
   PlayableItem? _sourcePlayableForEpisode(EpisodeData episode) {
-    return _playbackPlayableMap[episode.id] ?? _sharedPlayableMap[episode.id];
+    return _playbackPlayableMap[episode.id] ??
+        _sharedPlayableFor(_resolveSharedEpisode(episode));
   }
 
   bool _sourcePlayableAvailableForEpisode(EpisodeData episode) {
@@ -2742,15 +2794,15 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
     if (playbackEpisode != null && _playbackPlayableMap[episode.id] != null) {
       return true;
     }
-    final sharedEpisode = _sharedEpisodeMap[episode.id];
+    final sharedEpisode = _resolveSharedEpisode(episode);
     return sharedEpisode != null &&
         sharedEpisode.fileExists &&
-        _sharedPlayableMap[episode.id] != null;
+        _sharedPlayableFor(sharedEpisode) != null;
   }
 
   double? _sourceProgressForEpisode(EpisodeData episode) {
     return _playbackEpisodeMap[episode.id]?.progress ??
-        _sharedEpisodeMap[episode.id]?.progress;
+        _resolveSharedEpisode(episode)?.progress;
   }
 
   Future<WatchHistoryItem?> _historyForEpisode(
