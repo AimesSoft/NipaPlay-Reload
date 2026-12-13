@@ -20,9 +20,15 @@ JsonMap? preferredAcquisition(Object? first, Object? second) {
 /// No network request, title matching or cross-source episode inference here.
 List<JsonMap> metadataSourceCoverage(
     List<JsonMap> identities, JsonMap metadata) {
+  // A dandanplay work is bound as `work` but its snapshot is stored as
+  // `anime`; both name the same object.
+  Object? objectType(Map ref) =>
+      ref['provider'] == 'dandanplay' && ref['objectType'] == 'work'
+          ? 'anime'
+          : ref['objectType'];
   String key(Map ref) => jsonEncode([
         ref['provider'],
-        ref['objectType'],
+        objectType(ref),
         ref['externalId'],
         ref['scope'] ?? ''
       ]);
