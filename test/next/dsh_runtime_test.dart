@@ -592,6 +592,25 @@ trust_level = "trusted"
       expect(sources.length, greaterThanOrEqualTo(3), reason: 'start, resume, compaction');
     });
 
+    test('DSH receives the user goal from an oversized latest turn', () async {
+      await open([_Rule(when: ['AFTER_BIG_HANDOVER'], text: 'OK')]);
+      await migrateHandover(lab.store.database);
+      final host = await lab.start();
+      final payload = HandoverPayload.build([
+        ConversationTurn('big', 'completed', [
+          ConversationTurn.message('user', 'KEEP_MY_GOAL'),
+          ConversationTurn.message('assistant', '开头${'文' * 4200}结尾'),
+        ]),
+      ]);
+      await host.receiveHandover(payload, () async {});
+      await host.startTurn('AFTER_BIG_HANDOVER');
+      final ended = await lab.next((e) => e['method'] == 'turn/completed');
+      expect(ended['params']['turn']['status'], 'completed');
+      final input = jsonEncode(fake.requests.last['input']);
+      expect(input, contains('KEEP_MY_GOAL'));
+      expect(input, contains('结尾'));
+    });
+
     test('a conversation handed over to DSH still opens after its first turn and a restart', () async {
       await open([_Rule(when: ['AFTER_HANDOVER_QX'], text: 'ANSWER_AFTER_HANDOVER')]);
       await migrateHandover(lab.store.database);

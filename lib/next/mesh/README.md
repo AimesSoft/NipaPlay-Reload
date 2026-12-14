@@ -12,6 +12,13 @@
 各触发一次刷新。暂停 Next 时拆除订阅和兼容计时器，恢复时重订阅并补读。
 旧客户端仍可读取完整 snapshot；它们自己的刷新频率不受新服务端控制。
 
+目录版本与观看进度分开确认。读取方请求 `progressSeparately:true` 时，第一页返回
+`progressCursor`。读取方成功合并进度后，在下次请求同一设备的第一页带回
+`knownProgress`。版本相同返回空映射，版本落后只返回变动键的最新观察，包含回退和
+重置为零。缺少的键保留原值。发送端只记录最近 1024 个变动键，重启会切换代次。
+首次同步、代次变化、超出记录范围和旧版设备都使用全量进度。游标只在内存中保留，
+结构目录仍按独立的 `known` 版本分页。
+
 NextCore 创建 MeshRuntime、三个 Mesh Action 和 mesh.addressCandidates 设置项，
 并管理 transport 生命周期。NextRuntime 将包含播放能力和 journal 的同一个 Harness
 交回 Core；回环 MCP 和 Mesh 复用 nipa_harness/mcp.dart 的 JSON-RPC 分派器。

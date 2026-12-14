@@ -125,6 +125,64 @@ void main() {
     expect(((next['progress'] as Map)['episode:e1'] as Map)['progress'], 0.4);
   });
 
+  test('progress cursors skip unchanged history and catch up by key', () async {
+    await worker.build('fixed-content');
+    Future<JsonMap> page([Object? cursor]) async =>
+        await worker.call('snapshot', (
+          <String, Object?>{
+            'offset': 0,
+            'encoding': 'json-base64-v1',
+            'progressSeparately': true,
+            'known': 'fixed-content:content',
+            if (cursor != null) 'knownProgress': cursor,
+          },
+          7
+        )) as JsonMap;
+    JsonMap observation(int second, double fraction) => {
+          'progress': fraction,
+          'at': '2026-01-01T00:00:0$second.000Z',
+          'writer': 'd-${'a' * 32}',
+          'positionMs': (1200000 * fraction).round(),
+          'durationMs': 1200000,
+        };
+    final empty = await page();
+    await worker.call('merge', <String, JsonMap>{
+      for (var i = 0; i < 10000; i++) 'episode-$i': observation(0, .5),
+    });
+    // The reader fell behind the bounded change history.
+    final full = await page(empty['progressCursor']);
+    expect(full['unchanged'], true);
+    expect((full['progress'] as Map).length, 10000);
+    final cursor = full['progressCursor'] as String;
+    final same = await page(cursor);
+    expect(same['progress'], isEmpty);
+    expect(utf8.encode(jsonEncode(same)).length, lessThan(256));
+    await worker.call('merge', <String, JsonMap>{
+      'episode-1': observation(1, .9),
+      'episode-2': observation(1, .2),
+    });
+    await worker.call('merge', <String, JsonMap>{
+      'episode-1': observation(2, 0),
+      'episode-2': observation(0, .7),
+    });
+    final delta = await page(cursor);
+    expect(delta['progress'], {
+      'episode-1': observation(2, 0),
+      'episode-2': observation(1, .2),
+    });
+    expect((await page(delta['progressCursor']))['progress'], isEmpty);
+    expect(((await page())['progress'] as Map).length, 10000);
+    expect(((await page('old:1'))['progress'] as Map).length, 10000);
+    // Even if the legacy counter supplied by the host is unchanged, a new
+    // projection cannot reuse a previous generation's cursors.
+    await worker.close();
+    worker = LibraryWorker(ui, subtitleProbe: _probeInWorker);
+    await worker.build('fixed-content');
+    final restored = await page(delta['progressCursor']);
+    expect(restored['progressCursor'], isNot(delta['progressCursor']));
+    expect((restored['progress'] as Map).length, 10000);
+  });
+
   test('newer sparse peer retains older source fields', () async {
     await worker.build('probe');
     JsonMap peer(String when, JsonMap fields, {JsonMap? acquisition}) => {

@@ -196,6 +196,9 @@ final class MeshLibrary {
   StreamSubscription<Job>? _taskChanges;
   final _subscribers = <String>{};
   final _peerWatches = <String, String>{};
+  // Acknowledge only progress durably merged by this reader. A reader restart
+  // deliberately requests a full set, as does talking to a legacy sender.
+  final _progressCursors = <String, String>{};
   final _watchId = const Uuid().v4();
   String? _hostStamp;
   bool _announcing = false, _announceAgain = false, _watching = false;
@@ -349,6 +352,7 @@ final class MeshLibrary {
       _updates.retain(devices.cast<String>());
       _subscribers.retainAll(devices.cast<String>());
       _peerWatches.removeWhere((id, _) => !devices.contains(id));
+      _progressCursors.removeWhere((id, _) => !devices.contains(id));
       for (final id in [..._peerTasks.keys]) {
         if (!devices.contains(id)) heardTasks(id, null, null);
       }
@@ -356,6 +360,7 @@ final class MeshLibrary {
         if (!devices.contains(id)) heardSubscriptions(id, null, null);
       }
     } else {
+      _progressCursors.clear();
       for (final id in _peers.keys) {
         _setOnline(id, false);
       }
@@ -377,6 +382,7 @@ final class MeshLibrary {
     final before = _changeStamp();
     final id = peer['deviceId'] as String;
     if (peer['revoked'] == true) {
+      _progressCursors.remove(id);
       _setOnline(id, false);
       heardTasks(id, null, null);
       heardSubscriptions(id, null, null);
@@ -393,6 +399,7 @@ final class MeshLibrary {
         'offset': 0,
         'encoding': librarySnapshotEncoding,
         'progressSeparately': true,
+        if (_progressCursors[id] case final cursor?) 'knownProgress': cursor,
         'tasks': true,
         'subscriptions': true,
         'subscribe': true,
@@ -403,10 +410,23 @@ final class MeshLibrary {
       _updates.peer(id, push: first['push'] == true);
       heardTasks(id, peer['name'] as String? ?? '另一台设备', first['tasks']);
       heardSubscriptions(id, peer['name'] as String? ?? '另一台设备', first['subscriptions']);
-      if (first['progress'] is Map) {
-        await _mergeProgress((first['progress'] as Map).map((key, value) =>
-            MapEntry(
-                key as String, (value as Map).cast<String, Object?>())));
+      if (first['progress'] case final Map progress) {
+        if (progress.isNotEmpty) {
+          final entries = <String, JsonMap>{};
+          for (final entry in progress.entries) {
+            if (entry.key is! String || entry.value is! JsonMap) {
+              throw const FormatException('Invalid watch observation.');
+            }
+            entries[entry.key as String] = entry.value as JsonMap;
+          }
+          await _mergeProgress(entries);
+        }
+        final cursor = first['progressCursor'];
+        if (cursor is String && cursor.isNotEmpty && cursor.length <= 64) {
+          _progressCursors[id] = cursor;
+        } else {
+          _progressCursors.remove(id);
+        }
       }
       if (first['unchanged'] != true &&
           old?['version'] != first['version']) {
@@ -547,6 +567,7 @@ final class MeshLibrary {
     }
     _progressRevision++;
     ui.notifyLibraryChanged();
+    _announce();
   }
 
   Future<List<UiWork>> library() async {

@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:nipa_harness/nipa_harness.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:uuid/uuid.dart';
 import '../ui_data/service.dart';
 import '../ui_data/ui_data.dart';
 import '../ui_data/library_index.dart';
@@ -103,6 +104,44 @@ String _ref(String device, String id) =>
               id
             ]))).replaceAll('=', '')}';
 
+/// Per-publication change history. Progress observations are merged by key,
+/// including resets to zero. A missing key in a delta never deletes a value.
+/// A fresh worker gets a new generation even if its revision starts at zero.
+final class _ProgressChanges {
+  static const _capacity = 1024;
+  final _generation = const Uuid().v4();
+  final _changedAt = <String, int>{};
+  int _revision = 0, _floor = 0;
+
+  String get cursor => '$_generation:$_revision';
+
+  void committed(Iterable<String> keys) {
+    _revision++;
+    for (final key in keys) {
+      // Reinsert so the first key always has the oldest revision.
+      _changedAt.remove(key);
+      _changedAt[key] = _revision;
+      if (_changedAt.length > _capacity) {
+        _floor = _changedAt.remove(_changedAt.keys.first)!;
+      }
+    }
+  }
+
+  Map<String, JsonMap> since(Object? known, Map<String, JsonMap> current) {
+    if (known == cursor) return const {};
+    if (known is! String || known.length > 64 ||
+        !known.startsWith('$_generation:')) {
+      return current;
+    }
+    final after = int.tryParse(known.substring(_generation.length + 1));
+    if (after == null || after < _floor || after > _revision) return current;
+    return {
+      for (final entry in _changedAt.entries)
+        if (entry.value > after) entry.key: current[entry.key]!,
+    };
+  }
+}
+
 /// Owned exclusively by the library isolate. No timers or GUI/native handles.
 final class LibraryProjection {
   LibraryProjection(this.ui, this.own);
@@ -111,6 +150,7 @@ final class LibraryProjection {
   Database get db => ui.db;
   String? accountId;
   Map<String, JsonMap> _peers = {}, _progress = {};
+  final _progressChanges = _ProgressChanges();
   Map<String, bool> _online = {};
   Map<String, String> _assets = {};
   final _samples = <String, (String, String)>{};
@@ -175,7 +215,7 @@ final class LibraryProjection {
   }
 
   Future<bool> mergeProgress(Map<String, JsonMap> observations) async {
-    var changed = false;
+    final changed = <String, JsonMap>{};
     for (final entry in observations.entries) {
       final value = entry.value;
       if (value['at'] is! String ||
@@ -185,23 +225,16 @@ final class LibraryProjection {
           (value['progress'] as num) < 0 ||
           (value['progress'] as num) > 1 ||
           DateTime.tryParse(value['at'] as String) == null) {
-        throw const FormatException('Invalid watch observation.');
+        throw const Failure(FailureCode.invalidInput, 'Invalid watch observation.');
       }
       final old = _progress[entry.key];
-      if (old == null || _newer(value, old)) changed = true;
+      if (old == null || _newer(value, old)) changed[entry.key] = value;
     }
-    if (changed) {
-      final merged = {..._progress};
-      for (final entry in observations.entries) {
-        final old = merged[entry.key];
-        if (old == null || _newer(entry.value, old)) {
-          merged[entry.key] = entry.value;
-        }
-      }
-      await _save('mesh:progress', merged);
-      _progress = merged;
-    }
-    return changed;
+    if (changed.isEmpty) return false;
+    await _save('mesh:progress', {..._progress, ...changed});
+    _progress.addAll(changed);
+    _progressChanges.committed(changed.keys);
+    return true;
   }
 
   JsonMap page(JsonMap input, int revision) {
@@ -211,7 +244,8 @@ final class LibraryProjection {
     final peer = input['_peerId'] as String? ?? 'local';
     final progress = <String, Object?>{
       if (separateProgress && input['offset'] == 0) ...{
-        'progress': _progress,
+        'progress': _progressChanges.since(input['knownProgress'], _progress),
+        'progressCursor': _progressChanges.cursor,
         'progressRevision': revision,
         'progressSeparately': true,
       },
@@ -321,6 +355,7 @@ final class LibraryProjection {
     // every observation and displayed progress unchanged.
     await _save('mesh:progress', {..._progress, ...prepared});
     _progress.addAll(prepared);
+    _progressChanges.committed(prepared.keys);
     final workIds = <String>{};
     for (final id in changed.keys) {
       workIds.add(_episodeParents[id]!);
