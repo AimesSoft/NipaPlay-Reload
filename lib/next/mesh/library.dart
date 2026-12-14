@@ -16,6 +16,7 @@ import '../media/media_probe.dart';
 import '../danmaku/store.dart';
 import '../danmaku/sidecar.dart';
 import 'runtime.dart';
+import 'peer_work.dart';
 import 'library_codec.dart';
 import 'library_transfer.dart';
 import 'library_worker.dart';
@@ -335,14 +336,15 @@ final class MeshLibrary {
     final before = _changeStamp();
     await _build();
     if (mesh.accountId != null) {
-      // Each peer on its own: one that does not answer (a connect timeout)
-      // must not keep the others' catalogues, and their files, waiting.
-      await Future.wait([
-        for (final peer
-            in mesh.cachedDevices.where((d) => d['deviceId'] != own))
-          if (peers == null || peers.contains(peer['deviceId']))
-            _refreshPeer(peer),
-      ]);
+      // Keep other peers moving past a slow device, but stop taking new
+      // work when backgrounded. CatalogueUpdates refreshes again on resume.
+      await forEachMeshPeer([
+        for (final peer in mesh.cachedDevices)
+          if (peer['deviceId'] != own &&
+              (peers == null || peers.contains(peer['deviceId'])))
+            peer,
+      ], _refreshPeer, cancelled: _refreshCancelled);
+      if (_refreshCancelled()) return;
       final devices = {for (final d in mesh.cachedDevices) d['deviceId']};
       _updates.retain(devices.cast<String>());
       _subscribers.retainAll(devices.cast<String>());
@@ -368,11 +370,12 @@ final class MeshLibrary {
     if (before != _changeStamp() || peers != null) ui.notifyLibraryChanged();
   }
 
+  bool _refreshCancelled() => _closed || !NextForeground.active;
+
   Future<void> _refreshPeer(JsonMap peer) async {
+    if (_refreshCancelled()) return;
     final before = _changeStamp();
-    if (_closed) return;
     final id = peer['deviceId'] as String;
-    if (!NextForeground.active) return;
     if (peer['revoked'] == true) {
       _setOnline(id, false);
       heardTasks(id, null, null);
@@ -396,6 +399,7 @@ final class MeshLibrary {
         'watchId': _watchId,
         if (old?['version'] != null) 'known': old!['version']
       });
+      if (_refreshCancelled()) return;
       _updates.peer(id, push: first['push'] == true);
       heardTasks(id, peer['name'] as String? ?? '另一台设备', first['tasks']);
       heardSubscriptions(id, peer['name'] as String? ?? '另一台设备', first['subscriptions']);
@@ -408,11 +412,12 @@ final class MeshLibrary {
           old?['version'] != first['version']) {
         final records = await readLibrarySnapshot(
             first, (input) => mesh.rpc(id, 'mesh/library/snapshot', input),
-            cancelled: () => _closed);
+            cancelled: _refreshCancelled);
         await _mergeProgress({
           for (final r in records.where((r) => r['kind'] == 'watch'))
             r['id'] as String: r['value'] as JsonMap
         });
+        if (_refreshCancelled()) return;
         records.removeWhere((r) => r['kind'] == 'watch');
         final saved = <String, Object?>{
           'account': mesh.accountId,
@@ -425,8 +430,8 @@ final class MeshLibrary {
         await _save('mesh:peer:$id', saved);
         _peers[id] = saved;
         _peersRevision++;
-        _startArtwork(id, saved);
       }
+      if (_refreshCancelled()) return;
       final current = _peers[id];
       final artworkAt = DateTime.tryParse(
           _peerState[id]?['artworkAttemptAt'] as String? ?? '');
@@ -448,13 +453,17 @@ final class MeshLibrary {
         'lastSuccessAt': DateTime.now().toUtc().toIso8601String()
       };
     } on Failure catch (error) {
+      if (_refreshCancelled()) return;
       _updates.failed(id);
       await _catalogueFailed(id, error);
     } on FormatException catch (error) {
+      if (_refreshCancelled()) return;
       await _catalogueFailed(
           id,
           Failure(FailureCode.invalidInput,
               'Invalid peer catalogue: ${error.message}'));
+    } finally {
+      _peerState[id]?['refreshing'] = false;
     }
     // Shown as soon as this peer is done, not when the slowest one is.
     if (before != _changeStamp()) ui.notifyLibraryChanged();
@@ -475,6 +484,7 @@ final class MeshLibrary {
       if (probe.details['responseReceived'] == true) reachable = true;
       if (probe.details['reason'] == 'not_delivered') reachable = false;
     }
+    if (_refreshCancelled()) return;
     if (reachable != null) _setOnline(id, reachable);
     _peerErrors[id] = error.toJson();
     _peerState[id] = {
