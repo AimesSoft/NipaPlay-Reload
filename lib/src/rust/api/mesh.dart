@@ -6,7 +6,7 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `node`, `nodes`
+// These functions are ignored because they are not marked as `pub`: `mesh_send_json`, `node`, `nodes`
 
 Future<String> meshGenerateKey() =>
     RustLib.instance.api.crateApiMeshMeshGenerateKey();
@@ -64,7 +64,7 @@ Future<void> meshRespond(
     RustLib.instance.api
         .crateApiMeshMeshRespond(id: id, requestId: requestId, body: body);
 
-Future<String> meshSend(
+Future<(String, Uint8List?)> meshSend(
         {required int id,
         required String host,
         required int port,

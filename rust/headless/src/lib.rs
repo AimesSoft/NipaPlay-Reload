@@ -34,7 +34,7 @@ fn dispatch(v: Value) -> Result<Value, String> {
         "mesh_stop" => { mesh::mesh_stop(id()?)?; Value::Null },
         "mesh_next" => { let e = runtime().block_on(mesh::mesh_next(id()?))?; json!({"request_id":e.request_id,"device_id":e.device_id,"body":e.body}) },
         "mesh_respond" => { mesh::mesh_respond(id()?, v["request_id"].as_u64().ok_or("invalid request_id")?, string(&v,"body")?)?; Value::Null },
-        "mesh_send" => json!(runtime().block_on(mesh::mesh_send(id()?,string(&v,"host")?,integer(&v,"port")?.try_into().map_err(|_|"invalid port")?,string(&v,"device")?,string(&v,"body")?))?),
+        "mesh_send" => json!(runtime().block_on(mesh::mesh_send_json(id()?,string(&v,"host")?,integer(&v,"port")?.try_into().map_err(|_|"invalid port")?,string(&v,"device")?,string(&v,"body")?))?),
         "torrent_init" => { torrent::torrent_init_session(string(&v,"download_dir")?, Some(string(&v,"session_dir")?))?; Value::Null },
         "torrent_list" => json!(torrent::torrent_list(string(&v,"download_dir")?)?),
         "torrent_limits" => match torrent::bandwidth(v["download"].as_i64().ok_or("invalid download")?, v["upload"].as_i64().ok_or("invalid upload")?)? {

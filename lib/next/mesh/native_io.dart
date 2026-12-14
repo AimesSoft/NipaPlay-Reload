@@ -24,6 +24,6 @@ final class MeshNative {
     return MeshMessage(BigInt.from(event['request_id'] as int), event['device_id'] as String, event['body'] as String);
   }
   Future<void> respond(int id, BigInt requestId, String body) async { await bridge.call('mesh_respond', {'id': id, 'request_id': requestId.toInt(), 'body': body}); }
-  Future<String> send(int id, String host, int port, String peer, String body) async =>
-      await bridge.call('mesh_send', {'id': id, 'host': host, 'port': port, 'device': peer, 'body': body}) as String;
+  Future<(String, List<int>?)> send(int id, String host, int port, String peer, String body) async =>
+      (await bridge.call('mesh_send', {'id': id, 'host': host, 'port': port, 'device': peer, 'body': body}) as String, null);
 }

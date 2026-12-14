@@ -115,7 +115,7 @@ pub async fn mesh_send(
     port: u16,
     device: String,
     body: String,
-) -> Result<String, String> {
+) -> Result<(String, Option<Vec<u8>>), String> {
     // Bounded reads release their socket even if the Dart receiver stalls.
     // Action calls keep the existing write deadline; a timeout never implies
     // cancellation of an operation that the receiver already executed.
@@ -124,7 +124,7 @@ pub async fn mesh_send(
     let file_read = method.as_deref() == Some("mesh/library/read");
     let bounded_read = matches!(method.as_deref(), Some("mesh/library/read" |
         "mesh/library/snapshot" | "mesh/library/file" | "mesh/response/chunk" |
-        "mesh/describe" | "mesh/presence" | "tools/list"));
+        "mesh/describe" | "mesh/presence" | "tools/list" | "ping"));
     let node = node(id)?;
     let response = if bounded_read {
         node.send_with_timeout(&host, port, &device, &body,
@@ -135,10 +135,18 @@ pub async fn mesh_send(
     } else {
         node.send(&host, port, &device, &body).await?
     };
-    if let Some(bytes) = response.strip_prefix("\0mesh-bytes\n") {
-        let (header, data) = bytes.split_once('\n').ok_or("invalid byte response")?;
-        let mut envelope: serde_json::Value = serde_json::from_slice(&B64.decode(header).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        envelope["result"]["data"] = data.into();
-        Ok(envelope.to_string())
-    } else { Ok(response) }
+    Ok((response.body, response.data))
+}
+
+// The headless/tvOS C ABI is JSON only. Flutter carries bytes separately.
+#[allow(dead_code)]
+pub(crate) async fn mesh_send_json(
+    id: u32, host: String, port: u16, device: String, body: String,
+) -> Result<String, String> {
+    let (header, data) = mesh_send(id, host, port, device, body).await?;
+    let Some(bytes) = data else { return Ok(header) };
+    let mut envelope: serde_json::Value = serde_json::from_str(&header).map_err(|e| e.to_string())?;
+    let result = envelope["result"].as_object_mut().ok_or("invalid byte response")?;
+    result.insert("data".into(), base64::engine::general_purpose::STANDARD.encode(bytes).into());
+    Ok(envelope.to_string())
 }

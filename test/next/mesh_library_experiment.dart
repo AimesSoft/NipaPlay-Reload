@@ -5,7 +5,10 @@ Future<void> x47LibraryExperiment(_Rig rig) async {
   await mac.refreshDevices();
   await source.refreshDevices();
   sqfliteFfiInit();
-  final a = await x47Data(rig, mac), b = await x47Data(rig, source);
+  // Publish the complete fixture together; a startup snapshot taken while
+  // we are writing the entities can legitimately have no poster yet.
+  final a = await x47Data(rig, mac, background: false);
+  final b = await x47Data(rig, source, background: false);
   final video = File('${source.root.path}/X47 CC0 S01E04.mp4');
   final encoded = await Process.run(ffmpegExecutable, [
     '-v',
@@ -351,7 +354,8 @@ Future<void> x47LibraryExperiment(_Rig rig) async {
       'X47 evidence: 1 merged work; 12 episodes; local duplicate preferred; ${await video.length()} real video bytes; Range 206 / suffix / HEAD / 416; ffprobe ${probed.stdout}; seek 8s decoded MD5 ${sought.stdout}; LWW .75 -> .25; rejected batch unchanged; offline retained artwork/catalogue.');
 }
 
-Future<UiDataService> x47Data(_Rig rig, MeshRuntime node) async {
+Future<UiDataService> x47Data(_Rig rig, MeshRuntime node,
+    {bool background = true}) async {
   final jobs =
       await SqliteJobStore.open(node.root, factory: databaseFactoryFfi);
   final identities = IdentityStore(jobs.database, node.identity!.deviceId);
@@ -377,7 +381,7 @@ Future<UiDataService> x47Data(_Rig rig, MeshRuntime node) async {
       probe: (_) async => {'subtitles': <JsonMap>[]});
   ui.meshLibrary = MeshLibrary(ui, node);
   registerMergedLibrary(state, ui.meshLibrary!);
-  await ui.meshLibrary!.start();
+  await ui.meshLibrary!.start(background: background);
   await ui.start();
   addTearDown(() async {
     await ui.close();

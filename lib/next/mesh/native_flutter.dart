@@ -64,7 +64,7 @@ final class MeshNative {
   Future<void> respond(int id, BigInt requestId, String body) =>
       _television?.respond(id, requestId, body) ??
       ffi.meshRespond(id: id, requestId: requestId, body: body);
-  Future<String> send(
+  Future<(String, List<int>?)> send(
           int id, String host, int port, String peer, String body) =>
       _television?.send(id, host, port, peer, body) ??
       ffi.meshSend(id: id, host: host, port: port, device: peer, body: body);

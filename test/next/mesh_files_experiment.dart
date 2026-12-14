@@ -431,3 +431,44 @@ Future<void> x47CatalogueEvolution(_Rig rig) async {
   print(
       'X47c catalogue: two works became one after accepted TMDB identity; old work/episode IDs survive identity change and cache restart; merged metadataFacts reads canonical IDs; NaN progress leaves cache unchanged; removed peer file does not replace local playable source.');
 }
+
+/// Opt-in, two real nodes on loopback. Keep elapsed time out of CI assertions.
+Future<void> _meshLanBenchmark(_Rig rig) async {
+  final reader = await rig.node('reader'), source = await rig.node('source');
+  await reader.refreshDevices();
+  await source.refreshDevices();
+  sqfliteFfiInit();
+  final library = (await x47Data(rig, reader)).meshLibrary!;
+  await x47Data(rig, source);
+  final peer = source.identity!.deviceId;
+  final file = File('${source.root.path}/benchmark.bin');
+  const mib = 1024 * 1024;
+  final out = file.openWrite();
+  for (var i = 0; i < 32; i++) {
+    out.add(List.filled(mib, i));
+  }
+  await out.close();
+  final link = await library.fileReadable(peer, {'path': file.path});
+  final client = HttpClient()..findProxy = (_) => 'DIRECT';
+  try {
+    for (var round = 0; round < 3; round++) {
+      final times = <int>[];
+      for (var i = 0; i < 200; i++) {
+        final watch = Stopwatch()..start();
+        await reader.rpc(peer, 'ping', {});
+        times.add(watch.elapsedMicroseconds);
+      }
+      times.sort();
+      final request = await client.getUrl(Uri.parse(link['url'] as String));
+      final watch = Stopwatch()..start();
+      final response = await request.close();
+      final count = await response.fold<int>(0, (n, bytes) => n + bytes.length);
+      watch.stop();
+      expect(count, 32 * mib);
+      stdout.writeln('Mesh loopback ping p50=${times[99]}us p95=${times[189]}us '
+          'HTTP 32 MiB=${watch.elapsedMilliseconds}ms');
+    }
+  } finally {
+    client.close(force: true);
+  }
+}

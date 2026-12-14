@@ -19,7 +19,7 @@ missing = []
 with zipfile.ZipFile(args.bundle, 'a', zipfile.ZIP_DEFLATED) as archive:
     for pattern in ['rust/headless/Cargo.toml', 'rust/headless/Cargo.lock',
                     'rust/headless/src/*.rs', 'rust/mesh/Cargo.toml',
-                    'rust/src/api/mesh.rs', 'rust/src/api/torrent.rs', 'rust/src/mesh_transport.rs',
+                    'rust/src/api/mesh.rs', 'rust/src/api/torrent.rs', 'rust/src/mesh_transport.rs', 'rust/src/mesh_pool.rs',
                     'rust/third_party/librqbit-dualstack-sockets/**']:
         for file in root.glob(pattern):
             if file.is_file(): archive.write(file, Path('native') / file.relative_to(root))

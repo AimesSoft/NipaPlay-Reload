@@ -261,14 +261,14 @@ final class MeshLibrary {
       try {
         while (!_closed && _announceAgain) {
           _announceAgain = false;
-          for (final peer in [..._subscribers]) {
-            if (_closed) break;
+          await forEachMeshPeer([..._subscribers], (peer) async {
+            if (_closed || !_subscribers.contains(peer)) return;
             try {
               await mesh.rpc(peer, 'mesh/library/changed', const {});
             } catch (_) {
               // Retain the subscription: a reconnect re-announces missed facts.
             }
-          }
+          });
         }
       } finally {
         _announcing = false;
@@ -975,7 +975,10 @@ final class MeshLibrary {
       String peer, JsonMap source, String tag, int offset, int length) async {
     final result = await mesh.rpc(peer, 'mesh/library/read',
         {...source, 'tag': tag, 'offset': offset, 'length': length});
-    final bytes = base64Decode(result['data'] as String);
+    // Flutter receives native bytes. The JSON-only headless and TV bridges
+    // retain their original representation.
+    final data = result['data'];
+    final bytes = data is List<int> ? data : base64Decode(data as String);
     if (bytes.length != length) {
       throw const Failure(FailureCode.conflict, 'Incomplete source file range.',
           details: {'reason': 'file_range_incomplete', 'stage': 'file_read'});
@@ -1428,15 +1431,31 @@ final class MeshLibrary {
         }, onError: (Object _) {
           disconnected = true;
         }, cancelOnError: true);
-        for (var offset = start; offset <= end; offset += 1048576) {
-          if (_closed || disconnected) break;
-          final bytes = await _bytes(
-              record['deviceId'] as String,
-              record['source'] as JsonMap,
-              record['tag'] as String,
-              offset,
-              math.min(1048576, end - offset + 1));
-          if (_closed || disconnected) break;
+        const block = 1024 * 1024;
+        bool stopped() => _closed || disconnected || !_streams.contains(output);
+        Future<List<int>> read(int offset) => _bytes(
+            record['deviceId'] as String,
+            record['source'] as JsonMap,
+            record['tag'] as String,
+            offset,
+            math.min(block, end - offset + 1));
+
+        // Wait for the first write before speculating: probes and cancelled
+        // seeks often need just one block. Thereafter keep at most two reads
+        // in flight, and do not advance the window until output.flush().
+        Future<List<int>>? next;
+        for (var offset = start; offset <= end; offset += block) {
+          if (stopped()) break;
+          final current = next ?? read(offset);
+          next = null;
+          if (offset != start && offset + block <= end && _streams.length <= 2) {
+            next = read(offset + block);
+            // The stream may be abandoned or fail before the next await.
+            // Awaiting this same future still propagates its error in order.
+            next.ignore();
+          }
+          final bytes = await current;
+          if (stopped()) break;
           output.add(bytes);
           await output.flush();
         }

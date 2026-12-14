@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nipa_harness/nipa_harness.dart' hide Invocation;
 import 'package:nipaplay/next/mesh/coordinator.dart';
@@ -81,14 +82,14 @@ final class _Transport extends RustLibApi {
       case #crateApiMeshMeshSend:
         calls++;
         if (args[#device] == 'peer' && args[#port] != peerPort) {
-          return Future<String>.error(
+          return Future<(String, Uint8List?)>.error(
               const SocketException('connect: refused'));
         }
         final frame = jsonDecode(args[#body] as String) as Map;
-        return Future<String>.value(jsonEncode({
+        return Future<(String, Uint8List?)>.value((jsonEncode({
           'jsonrpc': '2.0', 'id': frame['id'], 'result': {},
           if (frame['method'] == 'mesh/presence') 'deliveryPending': peerHasDelivery,
-        }));
+        }), null));
     }
     return super.noSuchMethod(invocation);
   }
@@ -126,6 +127,15 @@ void main() {
     }));
     await File('${root.path}/mesh-devices.json')
         .writeAsString(jsonEncode(roster));
+    // A cached candidate has no authenticated route yet.
+    await File('${root.path}/mesh-routes.json').writeAsString(jsonEncode({
+      'candidates': {
+        'peer': [
+          {'kind': 'lan', 'host': '192.168.1.10', 'port': 2000}
+        ]
+      }
+    }));
+    var enumerations = 0;
     final replay = File('${root.path}/mesh-replay.jsonl');
     await replay.writeAsString('{"keys":["unfinished');
     var reportsFail = true;
@@ -171,7 +181,11 @@ void main() {
         authorize: (_, __) async => null,
         coordinatorRetryDelay: const Duration(milliseconds: 40),
         candidateLookupBase: const Duration(milliseconds: 25),
-        interfaceProvider: () async => const []);
+        networkChanges: const Stream.empty(),
+        interfaceProvider: () async {
+          enumerations++;
+          return const [];
+        });
     runtime.attach(Harness([]));
     try {
       await runtime.join(
@@ -190,8 +204,14 @@ void main() {
       }
       expect(transport.calls, 0,
           reason: 'coordinator recovery is silent for offline peers');
+      final snapshots = enumerations;
       await runtime.devices(deviceIds: ['peer'], includeCatalog: false);
       expect(runtime.cachedDevices.last['online'], isTrue);
+      expect(queryCount, 0, reason: 'a working LAN candidate skips lookup');
+      for (var i = 0; i < 8; i++) {
+        await runtime.rpc('peer', 'ping', {});
+      }
+      expect(enumerations, snapshots, reason: 'RPCs reuse the network snapshot');
       transport.peerPort = 3000;
       queriesFail = true;
       await runtime.devices(deviceIds: ['peer'], includeCatalog: false);
@@ -278,7 +298,37 @@ void main() {
       await runtime.refreshDevices();
       expect(runtime.deviceDeliveryFact('peer').failure, '目标设备已不在账号设备名单中');
       expect(runtime.deviceRemoved('peer'), isTrue);
+      // Hold the read at its first await (loading routes). Stop the node
+      // before candidate selection and check for a leaked 20-second timer
+      // without waiting for an uncaught error later in another test.
+      final resume = <void Function()>[];
+      final deadlines = <Timer>[];
+      var paused = true;
+      final read = runZoned(
+          () => runtime.rpc(own, 'mesh/library/read', const {}),
+          zoneSpecification: ZoneSpecification(
+            scheduleMicrotask: (self, parent, zone, task) {
+              if (paused) {
+                resume.add(() => parent.scheduleMicrotask(zone, task));
+              } else {
+                parent.scheduleMicrotask(zone, task);
+              }
+            },
+            createTimer: (self, parent, zone, duration, task) {
+              final timer = parent.createTimer(zone, duration, task);
+              if (duration == const Duration(seconds: 20)) deadlines.add(timer);
+              return timer;
+            },
+          ));
+      paused = false;
+      expect(resume, isNotEmpty);
       await runtime.stop();
+      for (final release in resume) {
+        release();
+      }
+      await expectLater(read, throwsA(isA<Failure>().having(
+          (f) => f.details['reason'], 'reason', 'not_delivered')));
+      expect(deadlines, isEmpty);
       final stoppedReports = reports;
       await Future<void>.delayed(const Duration(milliseconds: 100));
       expect(reports, stoppedReports);

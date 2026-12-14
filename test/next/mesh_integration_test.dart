@@ -7,6 +7,7 @@ import 'dart:convert';
 import 'dart:ffi' show DynamicLibrary;
 import 'dart:io';
 import 'dart:ui' as ui;
+import 'package:flutter/widgets.dart' show WidgetsFlutterBinding;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show ExternalLibrary;
@@ -34,6 +35,7 @@ import 'package:nipaplay/next/media/metadata_provider.dart' show ExternalRef;
 import 'package:nipaplay/next/headless/ports.dart';
 import 'package:nipaplay/next/state/query.dart';
 import 'package:nipaplay/next/state/change_history.dart';
+import 'package:nipaplay/next/system/foreground.dart';
 import 'package:nipaplay/next/system/operation_observations.dart';
 import 'package:nipaplay/next/state/views.dart';
 import 'package:nipaplay/next/settings/registry.dart';
@@ -41,6 +43,7 @@ import 'package:nipaplay/next/danmaku/service.dart';
 import 'package:nipaplay/next/danmaku/store.dart';
 import 'package:nipaplay/next/subtitles/library.dart';
 import 'package:nipaplay/next/tasks/sqlite_job_store.dart';
+import 'package:nipaplay/next/tasks/device_identity.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'media_test_support.dart';
 import 'support/platform.dart';
@@ -288,6 +291,7 @@ final class _Rig {
 }
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
   final reuseX47Evidence = Platform.environment['NIPAPLAY_X47_REUSE_EVIDENCE'] == '1' ? '按任务要求沿用已记录的 X47 实验，不重复运行' : false;
   late Directory caDirectory;
   late MeshNative native;
@@ -394,6 +398,150 @@ void main() {
 
   test('X47c local file primitives work before joining and redact payload journal', () => x47LocalFilesConstraint(rig));
 
+  test('a stalled device does not delay probing the rest of the roster', () async {
+    final reader = await rig.node('reader');
+    final slow = await rig.node('slow'), fast = await rig.node('fast');
+    await reader.refreshDevices();
+    final slowId = slow.identity!.deviceId, fastId = fast.identity!.deviceId;
+    final ids = [slowId, fastId];
+    final expected = reader.cachedDevices
+        .map((d) => d['deviceId'])
+        .where(ids.contains)
+        .toList();
+    final first = expected.first == slowId ? slow : fast;
+    final second = identical(first, slow) ? fast : slow;
+    final entered = Completer<void>(), answered = Completer<void>();
+    final release = Completer<JsonMap>();
+    first.describeSelf = () {
+      if (!entered.isCompleted) entered.complete();
+      return release.future;
+    };
+    second.describeSelf = () async {
+      if (!answered.isCompleted) answered.complete();
+      return {};
+    };
+    final listing = reader.devices(deviceIds: ids, includeCatalog: false);
+    try {
+      await Future.wait([entered.future, answered.future])
+          .timeout(const Duration(seconds: 3));
+    } finally {
+      release.complete({});
+    }
+    final rows = ((await listing)['devices'] as List).cast<JsonMap>();
+    expect(rows.map((row) => row['deviceId']), expected);
+    expect(rows.map((row) => row['online']), everyElement(true));
+    final cached = jsonDecode(
+        await File('${reader.root.path}/mesh-host-facts.json').readAsString()) as Map;
+    expect(cached.keys, containsAll(ids));
+  });
+
+  test('backgrounding a paged refresh skips probes and allows a clean resume',
+      () async {
+    final reader = await rig.node('reader'), source = await rig.node('source');
+    await reader.refreshDevices();
+    await source.refreshDevices();
+    sqfliteFfiInit();
+    final ui = await x47Data(rig, reader, background: false);
+    final library = ui.meshLibrary!;
+    final peer = source.identity!.deviceId;
+    final offsets = <int>[];
+    final pageTwo = Completer<void>(), release = Completer<void>();
+    var resumed = false;
+    source.libraryRequest = (method, input, _) async {
+      if (method != 'mesh/library/snapshot') return {};
+      final offset = input['offset'] as int;
+      offsets.add(offset);
+      if (offset == 1) {
+        pageTwo.complete();
+        await release.future;
+      }
+      return {
+        'version': resumed ? 'complete' : 'partial',
+        'records': <JsonMap>[],
+        if (!resumed && offset < 2) 'next': offset + 1,
+      };
+    };
+    final refresh = library.refresh();
+    try {
+      await pageTwo.future.timeout(const Duration(seconds: 5));
+      final observations = OperationObservations.current;
+      final before = observations.read({'peerId': peer})['next'];
+      NextForeground.setActive(false);
+      release.complete();
+      await refresh;
+      expect(offsets, [0, 1]);
+      final status = (library.refreshStatus['peers'] as List).single as Map;
+      expect(status['refreshing'], false);
+      expect(status['catalogue'], 'not_refreshed');
+      expect(status['error'], isNull);
+      final observed = observations.read({'peerId': peer, 'after': before});
+      final calls = (observed['records'] as List).cast<Map>();
+      expect(calls.where((r) => r['method'] == 'mesh/presence'), isEmpty);
+    } finally {
+      if (!release.isCompleted) release.complete();
+      NextForeground.setActive(true);
+    }
+    resumed = true;
+    await library.refresh();
+    expect(offsets, [0, 1, 0]);
+    final status = (library.refreshStatus['peers'] as List).single as Map;
+    expect(status['version'], 'complete');
+  });
+
+  test('Range prefetch is bounded, writes in order and leaves control RPCs free',
+      () async {
+    final reader = await rig.node('stream-reader');
+    final source = await rig.node('stream-owner');
+    await reader.refreshDevices();
+    await source.refreshDevices();
+    sqfliteFfiInit();
+    final data = await x47Data(rig, reader, background: false);
+    await x47Data(rig, source, background: false);
+    final peer = source.identity!.deviceId;
+    const block = 1024 * 1024, start = 127, end = 3 * block + 333;
+    final file = File('${source.root.path}/blocks.bin');
+    final out = file.openWrite();
+    for (var i = 0; i < 4; i++) {
+      out.add(List.filled(block, i));
+    }
+    await out.close();
+    final link = await data.meshLibrary!.fileReadable(peer, {'path': file.path});
+    final handle = source.libraryRequest!;
+    final offsets = <int>[];
+    final third = Completer<void>(), release = Completer<void>();
+    source.libraryRequest = (method, input, device) async {
+      if (method == 'mesh/library/read') {
+        final offset = input['offset'] as int;
+        offsets.add(offset);
+        if (offset == start + block) await release.future;
+        if (offset == start + 2 * block && !third.isCompleted) third.complete();
+      }
+      return handle(method, input, device);
+    };
+    final client = HttpClient()..findProxy = (_) => 'DIRECT';
+    try {
+      final request = await client.getUrl(Uri.parse(link['url'] as String));
+      request.headers.set('Range', 'bytes=$start-$end');
+      final response = await request.close();
+      expect(response.statusCode, 206);
+      final digest = sha256.bind(response).single;
+      await third.future.timeout(const Duration(seconds: 5));
+      await reader.rpc(peer, 'ping', {}).timeout(const Duration(seconds: 2));
+      expect(offsets, unorderedEquals([start, start + block, start + 2 * block]));
+      release.complete();
+      expect(await digest, await sha256.bind(file.openRead(start, end + 1)).single);
+      expect(offsets.last, start + 3 * block);
+      expect(offsets.length, 4);
+    } finally {
+      if (!release.isCompleted) release.complete();
+      client.close(force: true);
+      source.libraryRequest = handle;
+    }
+  });
+
+  test('Mesh LAN loopback benchmark', () => _meshLanBenchmark(rig),
+      skip: Platform.environment['NIPAPLAY_MESH_BENCH'] != '1');
+
   test('X47c proxy random tokens fixed port and occupied fallback', () => x47ProxyReview(rig));
 
   test('X47c files outside library and destructive decisions', () => x47FilesExperiment(rig), skip: reuseX47Evidence);
@@ -403,8 +551,10 @@ void main() {
   test('library status is readable while a remote catalogue request is still running', () async {
     final a = await rig.node('status-reader'), b = await rig.node('status-owner');
     await a.refreshDevices();
-    final data = await x47Data(rig, a);
-    await x47Data(rig, b);
+    // Keep the first snapshot under test control. Startup refresh could
+    // otherwise complete before the blocking handler was installed.
+    final data = await x47Data(rig, a, background: false);
+    await x47Data(rig, b, background: false);
     final entered = Completer<void>(), release = Completer<void>();
     final original = b.libraryRequest!;
     b.libraryRequest = (method, input, peer) async {
