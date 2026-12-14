@@ -61,7 +61,7 @@ final class ConversationTurn {
 
   static const omitted = '［部分非文本内容未交接］';
   static const incomplete = '［工具调用未完成，未重新执行］';
-  static const truncated = '［较早的对话未纳入新运行器的上下文］';
+  static const truncated = '［部分对话或工具记录未交接。继续前请核对原任务、授权范围和执行回执。］';
   static const missingTool = '［运行器未提供原始工具记录］';
 
   static ConversationJson? displayItem(Map item) => switch (item['type']) {
@@ -183,26 +183,138 @@ final class HandoverPayload {
   final List<List<ConversationJson>> context;
   final bool wasTruncated;
 
+  static int _bytes(Object value) => utf8.encode(jsonEncode(value)).length;
+
   static HandoverPayload build(List<ConversationTurn> turns,
       {int byteLimit = 12000}) {
     final accepted = <List<ConversationJson>>[];
-    var remaining = byteLimit;
+    var used = 2; // Outer JSON array.
     for (final turn in turns.reversed) {
       final items = _paired(turn.items);
       if (items.isEmpty) continue;
-      remaining -= utf8.encode(jsonEncode(items)).length;
-      if (remaining < 0) break;
-      accepted.add(items);
+      final cost = _bytes(items) + (accepted.isEmpty ? 0 : 1);
+      if (used + cost <= byteLimit) {
+        accepted.add(items);
+        used += cost;
+        continue;
+      }
+
+      final notice = [
+        ConversationTurn.message('assistant', ConversationTurn.truncated)
+      ];
+      // Reserve the notice and delimiters as well. Even a deliberately tiny
+      // test budget must convey that history was omitted.
+      final available = byteLimit - _bytes([notice]) - 1;
+      while (accepted.isNotEmpty && used - 2 > available) {
+        used -= _bytes(accepted.removeLast()) + (accepted.isEmpty ? 0 : 1);
+      }
+      if (accepted.isEmpty ||
+          !accepted.expand((t) => t).any((item) => item['role'] == 'user')) {
+        final brief = _excerpt(turns, available);
+        if (brief.isNotEmpty) {
+          accepted
+            ..clear()
+            ..add(brief);
+        }
+      }
+      return HandoverPayload(turns, [notice, ...accepted.reversed], true);
     }
-    final truncated = remaining < 0;
-    return HandoverPayload(
-        turns,
-        [
-          if (truncated)
-            [ConversationTurn.message('assistant', ConversationTurn.truncated)],
-          ...accepted.reversed,
-        ],
-        truncated);
+    return HandoverPayload(turns, accepted.reversed.toList(), false);
+  }
+
+  // An oversized final turn used to evict even the user's latest request.
+  // Only use the already filtered history. Never reinterpret tool output as a
+  // message, cut a tool pair in half, or change the stored transcript.
+  static List<ConversationJson> _excerpt(
+      List<ConversationTurn> turns, int budget) {
+    if (budget <= 2) return [];
+    ConversationJson? user, assistant;
+    List<ConversationJson> following = const [];
+    for (final turn in turns.reversed) {
+      final items = _paired(turn.items);
+      for (final item in items.reversed) {
+        if (item['role'] == 'user') {
+          user = item;
+          break;
+        }
+        if (item['role'] == 'assistant' &&
+            ConversationTurn.text(item['content'], {'output_text'}) !=
+                ConversationTurn.truncated) {
+          assistant ??= item;
+        }
+      }
+      if (user != null) {
+        final start = items.lastIndexOf(user);
+        following = items.sublist(start + 1);
+        break;
+      }
+    }
+    final result = <ConversationJson>[];
+    if (user != null) {
+      final request = _fitMessage(user, budget - 2);
+      if (request == null) return [];
+      result.add(request);
+    }
+    var remaining = budget - _bytes(result);
+    // Pick complete pairs newest first, then restore their original order.
+    // A long log from one tool must not evict another tool's short receipt.
+    final calls = {
+      for (final item in following)
+        if (item['type'] == 'function_call') item['call_id']: item,
+    };
+    final keep = <ConversationJson>{};
+    for (final output in following.reversed) {
+      if (output['type'] != 'function_call_output') continue;
+      final call = calls[output['call_id']];
+      if (call == null) continue;
+      final cost = _bytes(call) + _bytes(output) + 2;
+      if (cost > remaining) continue;
+      remaining -= cost;
+      keep.addAll([call, output]);
+    }
+    final reply = assistant == null
+        ? null
+        : _fitMessage(assistant, remaining - (result.isEmpty ? 0 : 1));
+    for (final item in following) {
+      if (keep.contains(item)) result.add(item);
+      if (reply != null && identical(item, assistant)) result.add(reply);
+    }
+    if (reply != null && !following.contains(assistant)) result.add(reply);
+    return result;
+  }
+
+  static ConversationJson? _fitMessage(ConversationJson item, int budget) {
+    if (budget <= 0) return null;
+    if (_bytes(item) <= budget) return item;
+    final role = item['role'] as String;
+    final text =
+        ConversationTurn.text(item['content'], {'input_text', 'output_text'});
+    // Count actual JSON bytes including escapes. Preserve both ends so that
+    // a constraint at the end of a long request survives the handover.
+    // Even a multi-megabyte message needs at most budget code points from
+    // either end. Do not expand the entire string into an integer array.
+    final prefix = text.runes.take(budget).toList();
+    final suffix = <int>[];
+    final iterator = RuneIterator.at(text, text.length);
+    while (suffix.length < budget && iterator.movePrevious()) {
+      suffix.add(iterator.current);
+    }
+    var low = 1, high = prefix.length;
+    ConversationJson? best;
+    while (low <= high) {
+      final count = (low + high) ~/ 2;
+      final head = String.fromCharCodes(prefix, 0, (count + 1) ~/ 2);
+      final tail =
+          String.fromCharCodes(suffix.take(count ~/ 2).toList().reversed);
+      final candidate = ConversationTurn.message(role, '$head［中间内容已省略］$tail');
+      if (_bytes(candidate) <= budget) {
+        best = candidate;
+        low = count + 1;
+      } else {
+        high = count - 1;
+      }
+    }
+    return best;
   }
 
   static List<ConversationJson> _paired(List<ConversationJson> items) {
