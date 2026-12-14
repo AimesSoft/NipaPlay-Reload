@@ -1,6 +1,6 @@
 mod mesh_pool;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine as _};
-use mesh_pool::{Connection, Pool, KEEP_ALIVE, SERVER_IDLE};
+use mesh_pool::{Connection, Pool, KEEP_ALIVE, LEGACY_KEEP_ALIVE, SERVER_IDLE};
 use ring::{
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair},
@@ -31,6 +31,39 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 pub const MAX_FRAME: usize = 1024 * 1024;
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(3600);
+// The first byte of a request length is always zero (MAX_FRAME = 1 MiB).
+// Only a /2 connection between completed requests accepts this control byte.
+const PROBE: u8 = 0xff;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn configure_tcp(tcp: &TcpStream) {
+    let _ = tcp.set_nodelay(true);
+    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(5));
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "android",
+        target_os = "linux",
+        windows
+    ))]
+    let keepalive = keepalive
+        .with_interval(Duration::from_secs(2))
+        .with_retries(3);
+    // Some platforms restrict per-socket tuning. Probe deadlines do not
+    // depend on the kernel accepting these options.
+    let _ = socket2::SockRef::from(tcp).set_tcp_keepalive(&keepalive);
+}
+
+async fn probe(tls: &mut Connection) -> io::Result<()> {
+    tls.write_u8(PROBE).await?;
+    tls.flush().await?;
+    if tls.read_u8().await? != PROBE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid mesh probe reply",
+        ));
+    }
+    Ok(())
+}
 
 async fn accept_with_retry<T, F, A>(mut accept: A) -> T
 where
@@ -297,8 +330,10 @@ impl Node {
         let single_use = TlsAcceptor::from(Arc::new(server.clone()));
         let mut client = client_config(&ca, &certificate, &private)?;
         if keep_alive {
-            server.alpn_protocols.push(KEEP_ALIVE.to_vec());
-            client.alpn_protocols.push(KEEP_ALIVE.to_vec());
+            for protocol in [KEEP_ALIVE, LEGACY_KEEP_ALIVE] {
+                server.alpn_protocols.push(protocol.to_vec());
+                client.alpn_protocols.push(protocol.to_vec());
+            }
         }
         let client = Arc::new(client);
         let listener = TcpListener::bind(bind).await.map_err(|e| e.to_string())?;
@@ -424,12 +459,14 @@ impl Node {
         tx: mpsc::Sender<Request>,
     ) -> Result<(), String> {
         let changes = self.changes.subscribe();
-        let _ = tcp.set_nodelay(true);
+        configure_tcp(&tcp);
         let mut tls = timeout(NETWORK_TIMEOUT, acceptor.accept(tcp))
             .await
             .map_err(|_| "TLS handshake timeout")?
             .map_err(|e| e.to_string())?;
-        let reusable = tls.get_ref().1.alpn_protocol() == Some(KEEP_ALIVE);
+        let protocol = tls.get_ref().1.alpn_protocol();
+        let probes = protocol == Some(KEEP_ALIVE);
+        let reusable = probes || protocol == Some(LEGACY_KEEP_ALIVE);
         let peer = self.check_identity(peer_cert(tls.get_ref().1.peer_certificates())?, None)?;
         if self.check_device(&peer).is_err() {
             if self.stopped.load(Ordering::SeqCst)
@@ -470,6 +507,15 @@ impl Node {
                         Ok(Err(error)) if wait == SERVER_IDLE && error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                         Ok(Err(error)) => return Err(error.to_string()),
                         Ok(Ok(_)) => {}
+                    }
+                    if probes && wait == SERVER_IDLE && first[0] == PROBE {
+                        self.valid_for(peer_cert(tls.get_ref().1.peer_certificates())?)?;
+                        self.check_device(&peer)?;
+                        tls.write_u8(PROBE).await.map_err(|e| e.to_string())?;
+                        tls.flush().await.map_err(|e| e.to_string())?;
+                        // One probe only. The next frame must be the actual request.
+                        wait = NETWORK_TIMEOUT;
+                        continue;
                     }
                     let body = timeout(NETWORK_TIMEOUT, read_frame(&mut tls, first[0]))
                         .await.map_err(|_| "request timeout")??;
@@ -600,20 +646,33 @@ impl Node {
         body: &str,
         call_timeout: Duration,
     ) -> Result<Reply, String> {
-        self.check_device(device)?;
+        self.check_device(device)
+            .map_err(|e| format!("connect: {e}"))?;
         let changes = self.changes.subscribe();
-        tokio::select! {
+        let mut writing = false;
+        let result = tokio::select! {
             _ = self.cancelled(device, changes) => Err("device revoked".into()),
             result = timeout(call_timeout, async {
-                let mut tls = match self.pool.take(device, host, port).await {
-                    Some(tls) => tls,
-                    None => self.connect(host, port, device).await?,
+                let (mut tls, reused) = match self.pool.take(device, host, port).await {
+                    Some(tls) => (tls, true),
+                    None => (self.connect(host, port, device).await?, false),
                 };
                 let cert = peer_cert(tls.get_ref().1.peer_certificates())?;
                 self.check(cert, Some(device))?;
-                let valid = self.valid_for(cert)?;
+                let mut valid = self.valid_for(cert)?;
+                // A sleeping peer may leave a half-open TCP connection. Check
+                // it before sending a long-running operation. Bounded reads
+                // (including every video block) don't pay an extra round trip.
+                if reused && call_timeout > Duration::from_secs(30) {
+                    timeout(PROBE_TIMEOUT.min(valid), probe(&mut tls)).await
+                        .map_err(|_| "mesh probe timeout")?
+                        .map_err(|e| format!("mesh probe failed: {e}"))?;
+                    self.check_device(device)?;
+                    valid = self.valid_for(peer_cert(tls.get_ref().1.peer_certificates())?)?;
+                }
                 // Never reconnect and replay after write_frame has started:
                 // the peer may have committed a write despite a lost reply.
+                writing = true;
                 let response = timeout(valid, async {
                     write_frame(&mut tls, body).await?;
                     read_response(&mut tls).await
@@ -628,8 +687,9 @@ impl Node {
                     }
                 }
                 Ok(response)
-            }) => result.map_err(|_| "call timeout".to_owned())?,
-        }
+            }) => result.unwrap_or_else(|_| Err("call timeout".to_owned())),
+        };
+        result.map_err(|e| if writing { e } else { format!("connect: {e}") })
     }
 
     async fn connect(&self, host: &str, port: u16, device: &str) -> Result<Connection, String> {
@@ -637,19 +697,16 @@ impl Node {
         self.dials.fetch_add(1, Ordering::SeqCst);
         let tcp = timeout(NETWORK_TIMEOUT, TcpStream::connect((host, port)))
             .await
-            .map_err(|_| "connect: connect timeout".to_owned())?
-            .map_err(|e| format!("connect: {e}"))?;
-        let _ = tcp.set_nodelay(true);
+            .map_err(|_| "connect timeout")?
+            .map_err(|e| e.to_string())?;
+        configure_tcp(&tcp);
         timeout(
             NETWORK_TIMEOUT,
-            TlsConnector::from(self.client.clone()).connect(
-                server_name(device).map_err(|e| format!("connect: {e}"))?,
-                tcp,
-            ),
+            TlsConnector::from(self.client.clone()).connect(server_name(device)?, tcp),
         )
         .await
-        .map_err(|_| "connect: TLS handshake timeout".to_owned())?
-        .map_err(|e| format!("connect: {e}"))
+        .map_err(|_| "TLS handshake timeout")?
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -942,6 +999,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_v1_client_can_still_reuse_without_probes() {
+        let (a, b) = pair().await;
+        let mut legacy = (*a.client).clone();
+        legacy.alpn_protocols = vec![LEGACY_KEEP_ALIVE.to_vec()];
+        let tcp = TcpStream::connect(("127.0.0.1", b.port)).await.unwrap();
+        let mut tls = TlsConnector::from(Arc::new(legacy))
+            .connect(server_name(&b.device_id).unwrap(), tcp)
+            .await
+            .unwrap();
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(LEGACY_KEEP_ALIVE));
+        for body in ["first", "second"] {
+            write_frame(&mut tls, body).await.unwrap();
+            let request = timeout(NETWORK_TIMEOUT, b.next()).await.unwrap().unwrap();
+            assert_eq!(request.body, body);
+            b.respond(request.request_id, body.into()).unwrap();
+            assert_eq!(read_response(&mut tls).await.unwrap().body, body);
+        }
+        a.stop();
+        b.stop();
+    }
+
+    #[tokio::test]
+    async fn a_silent_pooled_connection_fails_before_a_long_call_is_sent() {
+        let (a, b) = pair().await;
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = relay.local_addr().unwrap().port();
+        let (ready, pause) = oneshot::channel();
+        let warm = async {
+            let send = a.send("127.0.0.1", port, &b.device_id, "warm");
+            let serve = async {
+                let message = b.next().await.unwrap();
+                b.respond(message.request_id, "ok".into()).unwrap();
+            };
+            let (reply, ()) = tokio::join!(send, serve);
+            assert_eq!(reply.unwrap().body, "ok");
+            ready.send(()).unwrap();
+        };
+        let bridge = async {
+            let (mut client, _) = relay.accept().await.unwrap();
+            let mut server = TcpStream::connect(("127.0.0.1", b.port)).await.unwrap();
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut client, &mut server) =>
+                    panic!("relay closed before warmup"),
+                _ = pause => {}
+            }
+            (client, server)
+        };
+        let ((), (mut client, mut server)) =
+            timeout(Duration::from_secs(3), async { tokio::join!(warm, bridge) })
+                .await
+                .unwrap();
+
+        // Both TCP sockets remain open and ACK data, but nothing reaches
+        // the peer. OS keepalive alone cannot detect this case.
+        let error = timeout(
+            PROBE_TIMEOUT + Duration::from_secs(1),
+            a.send("127.0.0.1", port, &b.device_id, "write exactly once"),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error, "connect: mesh probe timeout");
+        assert_eq!(a.pool.len(), 0);
+        assert_eq!(a.dials.load(Ordering::SeqCst), 1);
+        // Drain anything the caller wrote, even after its deadline. Neither
+        // the control byte nor the operation may appear in the RPC queue.
+        tokio::io::copy(&mut client, &mut server).await.unwrap();
+        assert!(timeout(Duration::from_millis(100), b.next()).await.is_err());
+        exchange(&a, &b, "other route").await;
+        a.stop();
+        b.stop();
+    }
+
+    #[tokio::test]
+    async fn an_unexpected_pooled_certificate_is_a_connect_error() {
+        let (a, b) = pair().await;
+        exchange(&a, &b, "warm").await;
+        let tls = a
+            .pool
+            .take(&b.device_id, "127.0.0.1", b.port)
+            .await
+            .unwrap();
+        assert!(socket2::SockRef::from(tls.get_ref().0).keepalive().unwrap());
+        // Simulate a stale entry filed under a different allowed device.
+        a.pool
+            .put(&a.device_id, "127.0.0.1", b.port, tls, NETWORK_TIMEOUT);
+        let error = a
+            .send("127.0.0.1", b.port, &a.device_id, "write")
+            .await
+            .unwrap_err();
+        assert_eq!(error, "connect: unexpected device");
+        assert_eq!(a.pool.len(), 0);
+        assert_eq!(a.dials.load(Ordering::SeqCst), 1);
+        a.stop();
+        b.stop();
+    }
+
+    #[tokio::test]
     async fn failed_response_is_never_replayed_or_returned_to_the_pool() {
         let (a, b) = pair().await;
         exchange(&a, &b, "warm").await;
@@ -1050,20 +1205,19 @@ mod tests {
     }
     #[tokio::test]
     async fn send_to_unreachable_port_reports_connect_stage_prefix() {
+        let (a, b) = pair().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let unused_port = listener.local_addr().unwrap().port();
         drop(listener);
-        let result = timeout(
-            NETWORK_TIMEOUT,
-            TcpStream::connect(("127.0.0.1", unused_port)),
-        )
-        .await
-        .map_err(|_| "connect: connect timeout".to_owned())
-        .and_then(|r| r.map_err(|e| format!("connect: {e}")));
-        let err = result.unwrap_err();
+        let err = a
+            .send("127.0.0.1", unused_port, &b.device_id, "write")
+            .await
+            .unwrap_err();
         assert!(
             err.starts_with("connect:"),
             "expected connect: prefix, got {err}"
         );
+        a.stop();
+        b.stop();
     }
 }

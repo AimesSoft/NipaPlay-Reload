@@ -298,7 +298,37 @@ void main() {
       await runtime.refreshDevices();
       expect(runtime.deviceDeliveryFact('peer').failure, '目标设备已不在账号设备名单中');
       expect(runtime.deviceRemoved('peer'), isTrue);
+      // Hold the read at its first await (loading routes). Stop the node
+      // before candidate selection and check for a leaked 20-second timer
+      // without waiting for an uncaught error later in another test.
+      final resume = <void Function()>[];
+      final deadlines = <Timer>[];
+      var paused = true;
+      final read = runZoned(
+          () => runtime.rpc(own, 'mesh/library/read', const {}),
+          zoneSpecification: ZoneSpecification(
+            scheduleMicrotask: (self, parent, zone, task) {
+              if (paused) {
+                resume.add(() => parent.scheduleMicrotask(zone, task));
+              } else {
+                parent.scheduleMicrotask(zone, task);
+              }
+            },
+            createTimer: (self, parent, zone, duration, task) {
+              final timer = parent.createTimer(zone, duration, task);
+              if (duration == const Duration(seconds: 20)) deadlines.add(timer);
+              return timer;
+            },
+          ));
+      paused = false;
+      expect(resume, isNotEmpty);
       await runtime.stop();
+      for (final release in resume) {
+        release();
+      }
+      await expectLater(read, throwsA(isA<Failure>().having(
+          (f) => f.details['reason'], 'reason', 'not_delivered')));
+      expect(deadlines, isEmpty);
       final stoppedReports = reports;
       await Future<void>.delayed(const Duration(milliseconds: 100));
       expect(reports, stoppedReports);

@@ -9,7 +9,8 @@ use tokio::{io::AsyncReadExt, net::TcpStream, sync::oneshot, task::JoinHandle};
 use tokio_rustls::client::TlsStream;
 
 pub(super) type Connection = TlsStream<TcpStream>;
-pub(super) const KEEP_ALIVE: &[u8] = b"nipaplay-mesh/1";
+pub(super) const KEEP_ALIVE: &[u8] = b"nipaplay-mesh/2";
+pub(super) const LEGACY_KEEP_ALIVE: &[u8] = b"nipaplay-mesh/1";
 pub(super) const SERVER_IDLE: Duration = Duration::from_secs(30);
 // Retire well before the server's idle deadline, including after sleep.
 const CLIENT_IDLE: Duration = Duration::from_secs(10);

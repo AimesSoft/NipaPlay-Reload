@@ -227,6 +227,7 @@ dependencies = [
  "rustls",
  "rustls-pemfile",
  "sha2",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "x509-parser",

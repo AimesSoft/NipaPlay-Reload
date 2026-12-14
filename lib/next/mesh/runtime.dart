@@ -2032,6 +2032,7 @@ final class MeshRuntime implements MeshDeviceSource {
         rethrow;
       }
       if (retryRoute &&
+          _node == node &&
           remembered != null &&
           failure.code == FailureCode.unavailable &&
           failure.retryable &&
@@ -2259,6 +2260,7 @@ final class MeshRuntime implements MeshDeviceSource {
       }());
     };
 
+    if (!canLaunch()) throw meshNotDelivered(peer, 'node stopped');
     if (method == 'mesh/library/read') {
       // Multiple address candidates must not turn a short per-socket timeout
       // into another long wait for one media block.
@@ -2269,7 +2271,6 @@ final class MeshRuntime implements MeshDeviceSource {
               retryable: true,
               details: {'reason': 'read_timeout', 'stage': 'read'})));
     }
-    if (!canLaunch()) throw meshNotDelivered(peer, 'node stopped');
     launchNextIfPossible();
     if (!finished && (candidates.length > 1 || lookup != null || resolving)) {
       staggerTimer = Timer.periodic(candidateStaggerDelay, (timer) {

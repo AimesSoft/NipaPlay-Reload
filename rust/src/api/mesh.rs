@@ -124,7 +124,7 @@ pub async fn mesh_send(
     let file_read = method.as_deref() == Some("mesh/library/read");
     let bounded_read = matches!(method.as_deref(), Some("mesh/library/read" |
         "mesh/library/snapshot" | "mesh/library/file" | "mesh/response/chunk" |
-        "mesh/describe" | "mesh/presence" | "tools/list"));
+        "mesh/describe" | "mesh/presence" | "tools/list" | "ping"));
     let node = node(id)?;
     let response = if bounded_read {
         node.send_with_timeout(&host, port, &device, &body,
