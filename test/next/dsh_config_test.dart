@@ -216,6 +216,32 @@ void main() {
     await tester.pumpAndSettle();
     expect(host.opened, true);
   });
+
+  test('the context window setting edits dsh-config.json in place', () async {
+    final root = await Directory.systemTemp.createTemp('dsh-context-');
+    addTearDown(() => root.delete(recursive: true));
+    final file = File('${root.path}/dsh-config.json');
+    await file.writeAsString(jsonEncode({
+      'schema': 1,
+      'model': {
+        'input': ['text', 'image']
+      }
+    }));
+    final setting = dshContextWindowSetting(root);
+
+    expect(await setting.read(), 0);
+    await setting.write(131072);
+    expect(await setting.read(), 131072);
+    final saved = jsonDecode(await file.readAsString()) as Map;
+    expect(saved['model'], {
+      'input': ['text', 'image'],
+      'contextWindow': 131072
+    });
+
+    await setting.write(0);
+    expect((jsonDecode(await file.readAsString()) as Map)['model'],
+        {'input': ['text', 'image']});
+  });
 }
 
 class _Settings implements NextHostDshConfigSettings {

@@ -45,6 +45,7 @@ import 'tasks/sqlite_job_store.dart';
 import 'tasks/user_consent.dart';
 import 'settings/application_settings.dart';
 import 'settings/download_settings.dart';
+import 'settings/dsh_config_store.dart';
 import 'settings/consent.dart';
 import 'settings/prefs.dart';
 import 'settings/registry.dart';
@@ -364,6 +365,7 @@ final class NextCore {
     await Future<void>.delayed(Duration.zero);
     final meshEntry = meshAddressSetting(mesh);
     final harnessEntry = harnessLocation.setting;
+    final contextWindowEntry = dshContextWindowSetting(root);
     phase('settings entries: mesh harness');
     settings = SettingsRegistry(database, const []);
     await settings.registerChunked([
@@ -373,7 +375,8 @@ final class NextCore {
       ...downloadEntries,
       ...syncEntries,
       meshEntry,
-      harnessEntry
+      harnessEntry,
+      contextWindowEntry
     ]);
     phase('settings registry');
     await Future<void>.delayed(Duration.zero);

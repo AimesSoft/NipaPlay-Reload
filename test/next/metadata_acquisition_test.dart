@@ -338,4 +338,27 @@ void main() {
     expect(coverage['state'], 'detail_partial');
     expect(coverage['unreceivedSections'], ['credits']);
   });
+
+  test('a dandanplay work binding finds its anime snapshot', () {
+    final coverage = metadataSourceCoverage([
+      {'provider': 'dandanplay', 'objectType': 'work', 'externalId': '19308'}
+    ], {
+      'sources': [
+        {
+          'provider': 'dandanplay',
+          'objectType': 'anime',
+          'externalId': '19308',
+          'language': 'zh-CN',
+          'fields': {'title': '学生会也有洞！'},
+          'acquisition': {
+            'kind': 'detail',
+            'fetchedAt': '2026-12-13T16:41:47Z',
+            'sections': {'core': 'received'}
+          },
+        },
+      ]
+    }).single;
+    expect(coverage['state'], 'detail_fetched');
+    expect(coverage['storedFields'], ['title']);
+  });
 }

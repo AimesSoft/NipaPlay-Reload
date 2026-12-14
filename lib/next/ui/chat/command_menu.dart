@@ -31,10 +31,17 @@ class _CommandMenuViewState extends State<CommandMenuView> {
   @override
   void didUpdateWidget(CommandMenuView old) {
     super.didUpdateWidget(old);
-    if (old.selected != widget.selected || old.matches != widget.matches) {
+    // The list is rebuilt on every frame of the composer, so compare names:
+    // otherwise any rebuild (a streaming reply) undoes the user's scrolling.
+    if (old.selected != widget.selected ||
+        !_sameNames(old.matches, widget.matches)) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _reveal());
     }
   }
+
+  static bool _sameNames(List<ChatCommand> a, List<ChatCommand> b) =>
+      a.length == b.length &&
+      Iterable<int>.generate(a.length).every((i) => a[i].name == b[i].name);
 
   /// Keeps the picked row in sight as the arrows move past the edge.
   void _reveal() {
