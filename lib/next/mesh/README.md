@@ -46,8 +46,16 @@ DNS 标签使用公钥 SHA-256 摘要的十六进制，格式为 d-前32字符.�
 设备公钥摘要和最新设备快照的允许集合。证书到期或允许集合变更会关闭相关会话。
 私有证书扩展 OID 不参与身份验证。
 
-每个 TLS 连接传输一个 JSON-RPC 请求和响应：4 字节网络字节序长度，随后 UTF-8 JSON，
-上限 1 MiB。文件读取响应另有下述二进制格式。initialize、ping、tools/list、tools/call 与回环 MCP 使用相同分派逻辑。
+双方在 TLS 1.3 握手时用 ALPN 协商 `nipaplay-mesh/1`。协商成功后，每条连接可依次处理多次
+RPC，每次独占连接，收完响应后才允许下一次请求。任一端未启用该协议时，每次调用仍独立建连，
+新旧客户端可双向互通。服务端共有 64 个连接名额，其中最多 32 个可用于长连接。
+
+每个节点按设备 ID、主机地址和端口取用空闲连接，每台对端最多保留 3 条，全节点最多保留
+24 条。发送端空闲 10 秒释放，接收端空闲 30 秒释放。忙碌的连接不阻塞其他请求。连接失效、
+证书过期、撤销设备或节点停止都会阻止后续复用。每次调用仍校验设备名单及请求的重放凭据。
+发送过程中取消、超时或读到不完整帧都会丢弃连接。传输层不会在写出请求后自动重发。
+
+JSON-RPC 帧以 4 字节网络字节序长度开头，随后是 UTF-8 JSON，上限 1 MiB。文件读取响应另有下述二进制格式。initialize、ping、tools/list、tools/call 与回环 MCP 使用相同分派逻辑。
 Mesh 的 tools/call 保留完整 structuredContent，text 只指出结构化结果位置，避免重复
 转义整个结果而耗尽帧。`mesh.devices` 可传 deviceIds 筛选、includeCatalog:false
 省略完整 schema；省略参数仍返回原来的完整设备目录。它仍受 1 MiB 响应上限约束。
@@ -108,8 +116,13 @@ receiver/trusted-devices 的第二次审批；tools/list、tools/call 和回传�
 `mesh/library/file` 接受 `path`（源设备绝对路径）、`fileId` 或 `assetId`，返回大小与
 mtime 标记；`mesh/library/read` 携带标记和 offset/length，每次最多 1 MiB。
 Rust 在同一 mTLS 连接返回：高位为 1 的 u32 JSON 头长度、JSON 头、u32 字节数、原始
-字节。普通 JSON 响应长度高位为 0。Dart/Rust adapter 内部的 base64 不经过网络 JSON
-帧；视频不会装进 1 MiB JSON。每段重检文件标记，源文件改变时拒绝后续段。
+字节。普通 JSON 响应长度高位为 0。Flutter Rust Bridge 将 JSON 头和字节数组分开交给 Dart。
+无界面和 tvOS 的本机 JSON 接口保留 Base64。网络上传输的都是原始字节。
+每段重检文件标记，源文件改变时拒绝后续段。
+
+播放器发起 Range 请求时，代理先取第一块并写给播放器。后续每个请求最多预读一块，
+按偏移顺序写回，等待本机输出完成再继续。超过两个同时播放的请求时暂停新的预读。
+播放器断开后停止发起后续读取，已发出的读取仍受单块超时限制。
 
 播放端只监听 **127.0.0.1**，默认随机端口，提供进程生命周期内 HTTP GET/HEAD/Range
 转换地址（206、suffix range、416）。不对外开放明文 HTTP。每段数据直接从源节点
@@ -174,9 +187,13 @@ mesh.invoke 拒绝 destructive，mesh.invoke_destructive 只接受 destructive�
 恢复后补做续证和名单刷新。证书只在剩余有效期不足一天时续；缓存证书已过期则必须先联网续证。
 设备名单只在三种时机向协调服务要：心跳、收到同账号设备的“名单变了”通知、陌生同账号设备连入时的核实；
 通知里的吊销计数比本机新则立即刷新，其余通知至多每 30 秒一次，窗口内的通知合并成一次延后刷新。
-`mesh.devices` 不请求协调服务。对端地址有可用的记忆路由时不查协调服务；没有缓存、或连通过的对端失败（地址多半变了）时
-查一次，其余按退避（30 秒起，答案不变就翻倍，上限 10 分钟），协调服务已知不可达时直接用上次缓存的候选地址，
-这样离线的对端不会把每账号每小时 60 次的地址查询额度耗尽。
+`mesh.devices` 使用已有设备名单，每批最多并行探测 4 台，按原名单顺序返回。目录变更推送也最多
+并行通知 4 台。路由排序复用网络监控和发现服务最近一次成功读取的网卡地址，RPC 无需再枚举网卡。
+
+优先尝试最近验证成功的路由。没有已验证路由时，立即尝试局域网发现线索和缓存候选。
+首批候选失败或超过默认 250 毫秒仍未应答，再向协调服务查询地址。没有任何候选时直接查询。
+查询遵循原有的退避和限流，间隔从 30 秒起，答案不变就翻倍，上限 10 分钟。
+协调服务已知不可达时仍可用本地候选。
 `tools/list` 按 MCP 的 cursor/nextCursor 分页（每页至多 400 KiB）：Next 界面注册的 Action 的完整 schema 超过 1 MiB 的帧上限。
 启动重新同步设备快照；心跳每 900 秒或服务端更长间隔加 0–10% 抖动。
 每次心跳上报网卡/手填地址并同步吊销计数和设备列表；更新允许集合立即终止已吊销会话，
@@ -289,6 +306,16 @@ Release 忽略该变量，仅使用内置信任常量 meshProductionIssuerPem：
 此测试构建 Rust 库和协调服务，调用协调服务 --generate-ca（旧名 --generate-dev-ca 仍可用），在同一进程启动两个节点，
 并连接真实协调服务进程与本机模拟网关。协调服务启动环境不继承宿主环境、无需 AppSecret；
 模拟网关检查 `/dandanplay` 前缀与无应用签名头。没有真实令牌或线上请求。
+
+本机回环基准每轮串行发出 200 次 `ping`，再通过本地 HTTP 代理读取 32 MiB，共三轮。
+它包含 Flutter、Rust、mTLS 和文件读取开销，无法反映实际 Wi-Fi 的延迟和丢包。两次对比应使用
+相同的构建模式。修改 Flutter Rust Bridge 后需要一起重建 Dart 和 Rust。
+
+~~~sh
+cargo test --locked --manifest-path rust/mesh/Cargo.toml
+NIPAPLAY_MESH_BENCH=1 flutter test --no-pub -r expanded \
+  test/next/mesh_integration_test.dart --plain-name 'Mesh LAN loopback'
+~~~
 
 macOS Debug 构建完成后，可用同一测试验证实际包内 Rust framework：
 

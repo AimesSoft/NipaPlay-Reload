@@ -22,6 +22,7 @@ import 'identity.dart';
 import 'install_id.dart';
 import 'message.dart';
 import 'native.dart';
+import 'peer_work.dart';
 import 'presence.dart';
 import 'replay_log.dart';
 import 'response_chunks.dart';
@@ -275,6 +276,7 @@ final class MeshRuntime implements MeshDeviceSource {
     },
   );
   bool _hostFactsLoaded = false;
+  Future<void> _hostFactsWrites = Future.value();
   bool _routesLoaded = false;
   Future<void> _routeWrites = Future.value();
   Future<void>? _refreshingDevices;
@@ -319,12 +321,19 @@ final class MeshRuntime implements MeshDeviceSource {
   Future<void> _loadHostFacts() async {
     if (_hostFactsLoaded) return;
     final file = File('${root.path}/mesh-host-facts.json');
-    if (await file.exists()) {
-      final facts = jsonDecode(await file.readAsString()) as JsonMap;
-      for (final entry in facts.entries) {
-        _descriptions[entry.key] =
-            Map<String, Object?>.from(entry.value as Map);
+    try {
+      final facts = jsonDecode(await file.readAsString());
+      if (facts is JsonMap) {
+        for (final entry in facts.entries) {
+          if (entry.value case final JsonMap row) {
+            _descriptions.putIfAbsent(entry.key, () => row);
+          }
+        }
       }
+    } on FileSystemException {
+      // New installation or unavailable cache: live probes still work.
+    } on FormatException {
+      // Older versions could leave a partial file after concurrent updates.
     }
     _hostFactsLoaded = true;
   }
@@ -369,11 +378,11 @@ final class MeshRuntime implements MeshDeviceSource {
     _settingsRefreshAt = now;
     final peers = [for (final d in _devices) Map<String, Object?>.from(d)];
     bool current() => !_closed && _node != null && _generation == generation;
-    var next = 0;
-    Future<void> worker() async {
-      while (current() && next < peers.length) {
-        final peer = peers[next++];
-        if (peer['revoked'] == true) continue;
+    // The event queue lets the snapshot return before probing starts.
+    final work = Future<void>(() async {
+      await _joinWork;
+      await forEachMeshPeer(peers, (peer) async {
+        if (!current() || peer['revoked'] == true) return;
         try {
           await _describe(peer,
               includeCatalog: false,
@@ -383,16 +392,7 @@ final class MeshRuntime implements MeshDeviceSource {
           // fail the settings page or turn an unrelated error into offline.
         }
         if (current() && !_hostChanges.isClosed) _hostChanges.add(null);
-      }
-    }
-
-    // Bound concurrent probes and coalesce the resulting host-change reads.
-    // The event queue lets the snapshot return before probing starts.
-    final work = Future<void>(() async {
-      await _joinWork;
-      await Future.wait([
-        for (var i = 0; i < min(4, peers.length); i++) worker(),
-      ]);
+      });
     });
     _settingsRefresh = work;
     unawaited(work.whenComplete(() {
@@ -475,6 +475,7 @@ final class MeshRuntime implements MeshDeviceSource {
     await _stopNode();
     _responseChunks.clear();
     await _routeWrites;
+    await _hostFactsWrites;
     _coordinator?.close();
     _coordinator = null;
     _loginIdentity = null;
@@ -709,11 +710,11 @@ final class MeshRuntime implements MeshDeviceSource {
       'port': candidate['port'],
     };
     final current = _routes[peer];
-    _routes[peer] = normalized;
     if (current == null ||
         current['host'] != normalized['host'] ||
         current['port'] != normalized['port'] ||
         current['kind'] != normalized['kind']) {
+      _routes[peer] = normalized;
       await _persistRoutes();
     }
   }
@@ -883,7 +884,12 @@ final class MeshRuntime implements MeshDeviceSource {
           _closed ||
           !identical(_discovery, discovery) ||
           signature == _observedAddresses &&
-              (_publishedAddresses == null || signature == _publishedAddresses)) {
+              // Repeated observations of the same change must not keep
+              // resetting the debounce timer on fast polling networks.
+              (_networkDebounce?.isActive == true ||
+                  _networkReport?.isActive == true ||
+                  _publishedAddresses == null ||
+                  signature == _publishedAddresses)) {
         return;
       }
       final previous = _observedAddresses;
@@ -1627,17 +1633,23 @@ final class MeshRuntime implements MeshDeviceSource {
         'devices': <Object?>[]
       };
     await _joinWork;
+    await _loadHostFacts();
+    final peers = [
+      for (final device in _devices)
+        if (deviceIds == null || deviceIds.contains(device['device_id'])) device,
+    ];
+    final rows = List<JsonMap>.filled(peers.length, const {});
+    await forEachMeshPeer(peers.indexed.toList(), (entry) async {
+      final (i, device) = entry;
+      rows[i] = {
+        ...await _describe(device, includeCatalog: includeCatalog),
+        ..._joinFacts(device['device_id'] as String),
+      };
+    });
     return {
       'status': status,
       if (discoveryNotice != null) 'discoveryNotice': discoveryNotice,
-      'devices': [
-        for (final device in _devices)
-          if (deviceIds == null || deviceIds.contains(device['device_id']))
-            {
-              ...await _describe(device, includeCatalog: includeCatalog),
-              ..._joinFacts(device['device_id'] as String),
-            },
-      ],
+      'devices': rows,
       'runtime': runtimeFacts,
     };
   }
@@ -1664,7 +1676,7 @@ final class MeshRuntime implements MeshDeviceSource {
       if (current != null && !current()) return device;
       _reachability[id] = true;
       presence.record(id, description['presence']);
-      _descriptions[id] = {
+      final facts = <String, Object?>{
         'roles': description['roles'] ??
             [
               if (description['host'] != null) description['host'],
@@ -1678,8 +1690,15 @@ final class MeshRuntime implements MeshDeviceSource {
         // last seen.
         if (description['agent'] is Map) 'agent': description['agent'],
       };
-      await File('${root.path}/mesh-host-facts.json')
-          .writeAsString(jsonEncode(_descriptions), flush: true);
+      if (jsonEncode(_descriptions[id]) != jsonEncode(facts)) {
+        _descriptions[id] = facts;
+        // Parallel probes must not truncate each other's cache writes.
+        _hostFactsWrites = _hostFactsWrites
+            .then((_) => _writeAtomic(
+                'mesh-host-facts.json', jsonEncode(_descriptions)))
+            .catchError((Object _) {});
+        await _hostFactsWrites;
+      }
       return {
         ...device,
         'deviceId': id,
@@ -1933,7 +1952,9 @@ final class MeshRuntime implements MeshDeviceSource {
   }
 
   Future<JsonMap> _rpc(String peer, String method, JsonMap params,
-      {JsonMap? replayFrame, bool ungated = false}) async {
+      {required JsonMap replayFrame,
+      bool ungated = false,
+      bool retryRoute = true}) async {
     final node = _node;
     if (node == null) {
       throw const Failure(FailureCode.unavailable, 'Mesh is offline.');
@@ -1970,43 +1991,22 @@ final class MeshRuntime implements MeshDeviceSource {
             FailureCode.unavailable, 'Mesh device is revoked or unknown.');
       }
     }
-    final frame = replayFrame ??
-        {
-          'jsonrpc': '2.0',
-          'id': _nonce(),
-          'method': method,
-          'params': params,
-          'mesh': {
-            'chunkedResponses': true,
-            'invocationId': _nonce(),
-            'nonce': _nonce(),
-            'deadline': DateTime.now().millisecondsSinceEpoch + const Duration(minutes: 55).inMilliseconds
-          },
-        };
     await _loadRoutes();
     final remembered = _routes[peer];
-    final localAddresses = await (_discovery?.localLanAddresses() ??
-        Future.value(const <InternetAddress>[]));
-    final localHosts = [for (final addr in localAddresses) addr.address];
-    final rawCandidates = <JsonMap>[
+    final self = peer == identity!.deviceId;
+    final candidates = rankMeshCandidates([
       if (remembered != null) {...remembered, 'priority': 1000},
-      if (peer == identity!.deviceId)
+      if (self)
         {'kind': 'lan', 'host': '127.0.0.1', 'port': port, 'priority': 2000},
-      ...(_discovery?.hints(peer) ?? const <JsonMap>[]),
-      if (peer != identity!.deviceId)
-        // A remembered route never waits on the coordinator; its other cached
-        // candidates are the fallback if the route went stale.
-        ...(remembered == null
-            ? await _coordinatorCandidatesFor(peer)
-            : _peerCandidates[peer] ?? const <JsonMap>[]),
-    ];
-    final candidates =
-        rankMeshCandidates(rawCandidates, localHosts: localHosts);
-    if (candidates.isEmpty) {
-      if (remembered != null) {
-        await _removeRoute(peer);
-        return _rpc(peer, method, params, replayFrame: frame, ungated: ungated);
-      }
+      ...?_discovery?.hints(peer),
+      if (!self) ...?_peerCandidates[peer],
+    ], localHosts: _discovery?.localHosts ?? const []);
+    // Use local routes immediately. Resolve with the coordinator only if
+    // an unverified route fails or has not answered by the first stagger.
+    final lookup = !self && remembered == null
+        ? () => _coordinatorCandidatesFor(peer)
+        : null;
+    if (candidates.isEmpty && lookup == null) {
       throw meshNotDelivered(peer, 'no known address');
     }
 
@@ -2015,8 +2015,9 @@ final class MeshRuntime implements MeshDeviceSource {
         node: node,
         peer: peer,
         method: method,
-        frame: frame,
+        frame: replayFrame,
         candidates: candidates,
+        lookup: lookup,
       );
       await _saveRoute(peer, winner.candidate);
       _addressLookup.reached(peer);
@@ -2025,16 +2026,20 @@ final class MeshRuntime implements MeshDeviceSource {
       if (failure.details['reason'] == 'read_timeout') {
         // Let the next range request resolve a fresh route; do not extend this
         // block's deadline with a recursive retry on the remembered address.
-        if (remembered != null) await _removeRoute(peer);
+        if (remembered != null && identical(_routes[peer], remembered)) {
+          await _removeRoute(peer);
+        }
         rethrow;
       }
-      if (remembered != null &&
+      if (retryRoute &&
+          remembered != null &&
           failure.code == FailureCode.unavailable &&
           failure.retryable &&
           const {'not_delivered', 'outcome_unknown'}
               .contains(failure.details['reason'])) {
-        await _removeRoute(peer);
-        return _rpc(peer, method, params, replayFrame: frame, ungated: ungated);
+        if (identical(_routes[peer], remembered)) await _removeRoute(peer);
+        return _rpc(peer, method, params,
+            replayFrame: replayFrame, ungated: ungated, retryRoute: false);
       }
       rethrow;
     }
@@ -2046,6 +2051,7 @@ final class MeshRuntime implements MeshDeviceSource {
     required String method,
     required JsonMap frame,
     required List<JsonMap> candidates,
+    Future<List<JsonMap>> Function()? lookup,
   }) async {
     final encodedFrame = jsonEncode(frame);
     final completer = Completer<({JsonMap candidate, JsonMap result})>();
@@ -2080,13 +2086,14 @@ final class MeshRuntime implements MeshDeviceSource {
     }
 
     late void Function() launchNextIfPossible;
+    var resolving = false;
+    bool canLaunch() => !finished && _node == node &&
+        !(method == 'tools/call' && hadPostConnectFailure);
 
     void checkCompletion() {
       if (finished) return;
-      if (active == 0) {
-        final canLaunchMore = launched < candidates.length &&
-            !(method == 'tools/call' && hadPostConnectFailure);
-        if (canLaunchMore) {
+      if (active == 0 && (!resolving || !canLaunch())) {
+        if (canLaunch() && (launched < candidates.length || lookup != null)) {
           launchNextIfPossible();
           return;
         }
@@ -2099,15 +2106,46 @@ final class MeshRuntime implements MeshDeviceSource {
           // device may have acted on it.
           finishWithError(meshOutcomeUnknown(peer, method));
         } else {
-          finishWithError(meshNotDelivered(peer, connectCause));
+          finishWithError(meshNotDelivered(
+              peer, candidates.isEmpty ? 'no known address' : connectCause));
         }
       }
     }
 
+    void resolveFallback() {
+      final resolve = lookup;
+      if (resolve == null || !canLaunch()) return;
+      lookup = null;
+      resolving = true;
+      unawaited(() async {
+        try {
+          final fresh = await resolve();
+          if (!canLaunch()) return;
+          final firstNew = candidates.length;
+          final ranked = rankMeshCandidates(fresh,
+              localHosts: _discovery?.localHosts ?? const []);
+          for (final route in ranked) {
+            if (!candidates.any((old) =>
+                old['host'] == route['host'] && old['port'] == route['port'])) {
+              candidates.add(route);
+            }
+          }
+          if (launched == firstNew && candidates.length > firstNew) {
+            launchNextIfPossible();
+          }
+        } catch (error) {
+          if (active == 0) finishWithError(error);
+        } finally {
+          resolving = false;
+          checkCompletion();
+        }
+      }());
+    }
+
     launchNextIfPossible = () {
-      if (finished ||
-          launched >= candidates.length ||
-          (method == 'tools/call' && hadPostConnectFailure)) {
+      if (!canLaunch()) return;
+      if (launched >= candidates.length) {
+        resolveFallback();
         return;
       }
       final index = launched++;
@@ -2115,7 +2153,7 @@ final class MeshRuntime implements MeshDeviceSource {
       active++;
       unawaited(() async {
         try {
-          final body = await native.send(
+          final (body, bytes) = await native.send(
             node,
             candidate['host'] as String,
             candidate['port'] as int,
@@ -2125,6 +2163,9 @@ final class MeshRuntime implements MeshDeviceSource {
           if (finished) return;
           Object? decoded;
           try {
+            if (bytes != null && method != 'mesh/library/read') {
+              throw const FormatException('Unexpected binary Mesh reply.');
+            }
             decoded = jsonDecode(body);
             if (decoded is Map &&
                 decoded['result'] is Map &&
@@ -2187,7 +2228,9 @@ final class MeshRuntime implements MeshDeviceSource {
             _deliveryChecked[peer] = DateTime.now();
             if (decoded['deliveryPending'] == true) _startDeliveryPull(peer);
           }
-          finishWithSuccess(candidate, decoded['result'] as JsonMap);
+          final result = decoded['result'] as JsonMap;
+          if (bytes != null) result['data'] = bytes;
+          finishWithSuccess(candidate, result);
         } catch (error) {
           if (finished) return;
           if (error is Failure) rpcFailure ??= error;
@@ -2226,15 +2269,16 @@ final class MeshRuntime implements MeshDeviceSource {
               retryable: true,
               details: {'reason': 'read_timeout', 'stage': 'read'})));
     }
+    if (!canLaunch()) throw meshNotDelivered(peer, 'node stopped');
     launchNextIfPossible();
-    if (candidates.length > 1 && !finished) {
+    if (!finished && (candidates.length > 1 || lookup != null || resolving)) {
       staggerTimer = Timer.periodic(candidateStaggerDelay, (timer) {
-        if (finished ||
-            launched >= candidates.length ||
-            (method == 'tools/call' && hadPostConnectFailure)) {
+        if (!canLaunch() ||
+            (launched >= candidates.length && lookup == null && !resolving)) {
           timer.cancel();
           return;
         }
+        if (lookup != null) resolveFallback();
         launchNextIfPossible();
       });
     }
@@ -2882,6 +2926,7 @@ final class MeshRuntime implements MeshDeviceSource {
     await Future.wait(_deliveryPulls.values.toList());
     await _replay.idle;
     await _routeWrites;
+    await _hostFactsWrites;
     _coordinator?.close();
     await _hostChanges.close();
     await _rosterChanges.close();

@@ -3,7 +3,7 @@ part of 'mesh_integration_test.dart';
 Future<void> x47HeadlessExperiment(_Rig rig) async {
   final mac = await rig.node('x47c-headless-reader');
   sqfliteFfiInit();
-  final a = await x47Data(rig, mac);
+  final a = await x47Data(rig, mac, background: false);
   final root = await Directory('${rig.directory.path}/real-headless').create();
   final media = await Directory('${rig.directory.path}/real-media').create();
   await File('${root.path}/headless.json').writeAsString(jsonEncode({
@@ -43,6 +43,38 @@ Future<void> x47HeadlessExperiment(_Rig rig) async {
   expect(await enrollment.exitCode, 0);
   await enrollmentOut;
   await enrollmentErr;
+  // Out-of-process SQL writes do not fire a running host's catalogue
+  // notifications. Seed before launch so its first publication is complete.
+  final owner = await loadDeviceIdentity(root);
+  final db = (await SqliteJobStore.open(root, factory: databaseFactoryFfi)).database;
+  final video = File('${media.path}/source.mp4');
+  try {
+    final store = IdentityStore(db, owner);
+    await video.writeAsBytes(List.generate(8193, (i) => i % 251));
+    final fid = await store.ensureFile(video.path);
+    await db.insert('media_entities',
+        {'id': 'work', 'kind': 'work', 'attributes': '{"title":"真实无界面来源"}'});
+    await db.insert('media_entities', {
+      'id': 'release',
+      'kind': 'release',
+      'parent_id': 'work',
+      'attributes': '{"season":1}'
+    });
+    await db.insert('media_entities', {
+      'id': 'episode',
+      'kind': 'episode',
+      'parent_id': 'release',
+      'attributes': '{"number":"1"}'
+    });
+    await db.insert('media_file_episodes', {
+      'file_id': fid,
+      'episode_id': 'episode',
+      'relation': 'exact',
+      'ordinal': 1
+    });
+  } finally {
+    await db.close();
+  }
   final process = await Process.start(
       Platform.environment['NIPAPLAY_X47_HEADLESS_BINARY']!, args,
       environment: {
@@ -62,78 +94,46 @@ Future<void> x47HeadlessExperiment(_Rig rig) async {
         fail('Isolated headless did not start: ${logs.join()}');
       await Future<void>.delayed(const Duration(milliseconds: 50));
     }
-    final owner =
-        (jsonDecode(await File('${root.path}/device.json').readAsString())
-            as Map)['deviceId'] as String;
     final identity = (jsonDecode(
             await File('${root.path}/mesh-identity.json').readAsString())
         as Map)['deviceId'] as String;
-    final db = await databaseFactoryFfi.openDatabase('${root.path}/next.db');
+    await mac.refreshDevices();
+    await a.meshLibrary!.refresh();
+    final work = (await a.library()).single;
+    expect(work.title, '真实无界面来源');
+    final episode = (await a.episodes(work.workId)).single;
+    expect(episode.device!.name, 'real-headless');
+    expect(episode.playable, true);
+    final facts = await a.metadataFacts(work.workId);
+    expect((facts['episodes'] as Map)['total'], 1);
+    final readable = await a.meshLibrary!.files
+        .call('readable', {'deviceId': identity, 'path': video.path});
+    final client = HttpClient()..findProxy = (_) => 'DIRECT';
     try {
-      final store = IdentityStore(db, owner);
-      final video = File('${media.path}/source.mp4');
-      await video.writeAsBytes(List.generate(8193, (i) => i % 251));
-      final fid = await store.ensureFile(video.path);
-      await db.insert('media_entities',
-          {'id': 'work', 'kind': 'work', 'attributes': '{"title":"真实无界面来源"}'});
-      await db.insert('media_entities', {
-        'id': 'release',
-        'kind': 'release',
-        'parent_id': 'work',
-        'attributes': '{"season":1}'
-      });
-      await db.insert('media_entities', {
-        'id': 'episode',
-        'kind': 'episode',
-        'parent_id': 'release',
-        'attributes': '{"number":"1"}'
-      });
-      await db.insert('media_file_episodes', {
-        'file_id': fid,
-        'episode_id': 'episode',
-        'relation': 'exact',
-        'ordinal': 1
-      });
-      await mac.refreshDevices();
-      await a.meshLibrary!.refresh();
-      final work = (await a.library()).single;
-      expect(work.title, '真实无界面来源');
-      final episode = (await a.episodes(work.workId)).single;
-      expect(episode.device!.name, 'real-headless');
-      expect(episode.playable, true);
-      final facts = await a.metadataFacts(work.workId);
-      expect((facts['episodes'] as Map)['total'], 1);
-      final readable = await a.meshLibrary!.files
-          .call('readable', {'deviceId': identity, 'path': video.path});
-      final client = HttpClient()..findProxy = (_) => 'DIRECT';
-      try {
-        final request =
-            await client.getUrl(Uri.parse(readable['url'] as String));
-        request.headers.set('Range', 'bytes=4096-4223');
-        final response = await request.close();
-        expect(response.statusCode, 206);
-        expect(await response.fold<List<int>>([], (a, b) => a..addAll(b)),
-            (await video.readAsBytes()).sublist(4096, 4224));
-      } finally {
-        client.close(force: true);
-      }
-      final destination = '${media.path}/pushed.srt';
-      final upload = await a.meshLibrary!.files.call(
-          'begin', {'deviceId': identity, 'path': destination, 'size': 8});
-      await a.meshLibrary!.files.call('chunk', {
-        'deviceId': identity,
-        'transferId': upload['transferId'],
-        'offset': 0,
-        'data': base64Encode(utf8.encode('subtitle'))
-      });
-      await a.meshLibrary!.files.call(
-          'finish', {'deviceId': identity, 'transferId': upload['transferId']});
-      expect(await File(destination).readAsString(), 'subtitle');
-      print(
-          'X47c headless evidence: separate Dart AOT process + C ABI Rust library; authenticated catalogue contains one work/episode; canonical metadataFacts readable; direct TLS Range bytes4096-4223 match; subtitle pushed and published in source media directory. No GUI, keychain or workstation node involved.');
+      final request =
+          await client.getUrl(Uri.parse(readable['url'] as String));
+      request.headers.set('Range', 'bytes=4096-4223');
+      final response = await request.close();
+      expect(response.statusCode, 206);
+      expect(await response.fold<List<int>>([], (a, b) => a..addAll(b)),
+          (await video.readAsBytes()).sublist(4096, 4224));
     } finally {
-      await db.close();
+      client.close(force: true);
     }
+    final destination = '${media.path}/pushed.srt';
+    final upload = await a.meshLibrary!.files.call(
+        'begin', {'deviceId': identity, 'path': destination, 'size': 8});
+    await a.meshLibrary!.files.call('chunk', {
+      'deviceId': identity,
+      'transferId': upload['transferId'],
+      'offset': 0,
+      'data': base64Encode(utf8.encode('subtitle'))
+    });
+    await a.meshLibrary!.files.call(
+        'finish', {'deviceId': identity, 'transferId': upload['transferId']});
+    expect(await File(destination).readAsString(), 'subtitle');
+    print(
+        'X47c headless evidence: separate Dart AOT process + C ABI Rust library; authenticated catalogue contains one work/episode; canonical metadataFacts readable; direct TLS Range bytes4096-4223 match; subtitle pushed and published in source media directory. No GUI, keychain or workstation node involved.');
     await File('${root.path}/stop.request').writeAsString('${process.pid}');
     expect(await process.exitCode.timeout(const Duration(seconds: 15)), 0);
     expect(logs.any((line) => line.contains('"status":"stopped"')), true);

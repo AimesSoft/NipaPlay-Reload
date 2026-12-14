@@ -8,6 +8,7 @@ import 'dart:ffi' show DynamicLibrary;
 import 'dart:io';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show ExternalLibrary;
+import 'package:flutter/widgets.dart' show WidgetsFlutterBinding;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nipa_harness/nipa_harness.dart';
 import 'package:nipaplay/next/danmaku/service.dart';
@@ -225,6 +226,7 @@ Future<void> _until(bool Function() ready) async {
 }
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
   late Directory caDirectory;
   late MeshNative native;
   late String caPem;

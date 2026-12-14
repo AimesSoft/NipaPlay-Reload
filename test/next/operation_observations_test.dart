@@ -37,6 +37,22 @@ void main() {
     expect(observed.read({})['absenceMeans'], 'unknown');
   });
 
+  test('a refreshed observation survives until its own expiry', () {
+    var now = DateTime.utc(2026, 10, 28);
+    final observed = OperationObservations(
+        ttl: const Duration(seconds: 5), clock: () => now);
+    observed.record('rpc', 'routing', {});
+    observed.record('old', 'routing', {});
+    now = now.add(const Duration(seconds: 3));
+    observed.record('rpc', 'response_received', {});
+    now = now.add(const Duration(seconds: 3));
+    final page = observed.read({});
+    expect((page['records'] as List).single['key'], 'rpc');
+    expect(page['historyGap'], isTrue);
+    now = now.add(const Duration(seconds: 3));
+    expect(observed.read({})['records'], isEmpty);
+  });
+
   test(
       'a running action and returned failure remain correlated without secret parameters',
       () async {

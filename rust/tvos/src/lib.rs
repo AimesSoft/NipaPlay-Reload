@@ -77,7 +77,7 @@ fn dispatch(v: Value) -> Result<Value, String> {
             )?;
             Value::Null
         }
-        "mesh_send" => json!(runtime().block_on(mesh::mesh_send(
+        "mesh_send" => json!(runtime().block_on(mesh::mesh_send_json(
             id()?,
             string(&v, "host")?,
             v["port"]

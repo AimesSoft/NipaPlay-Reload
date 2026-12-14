@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nipa_harness/nipa_harness.dart' hide Invocation;
 import 'package:nipaplay/next/mesh/coordinator.dart';
@@ -81,14 +82,14 @@ final class _Transport extends RustLibApi {
       case #crateApiMeshMeshSend:
         calls++;
         if (args[#device] == 'peer' && args[#port] != peerPort) {
-          return Future<String>.error(
+          return Future<(String, Uint8List?)>.error(
               const SocketException('connect: refused'));
         }
         final frame = jsonDecode(args[#body] as String) as Map;
-        return Future<String>.value(jsonEncode({
+        return Future<(String, Uint8List?)>.value((jsonEncode({
           'jsonrpc': '2.0', 'id': frame['id'], 'result': {},
           if (frame['method'] == 'mesh/presence') 'deliveryPending': peerHasDelivery,
-        }));
+        }), null));
     }
     return super.noSuchMethod(invocation);
   }
@@ -126,6 +127,15 @@ void main() {
     }));
     await File('${root.path}/mesh-devices.json')
         .writeAsString(jsonEncode(roster));
+    // A cached candidate has no authenticated route yet.
+    await File('${root.path}/mesh-routes.json').writeAsString(jsonEncode({
+      'candidates': {
+        'peer': [
+          {'kind': 'lan', 'host': '192.168.1.10', 'port': 2000}
+        ]
+      }
+    }));
+    var enumerations = 0;
     final replay = File('${root.path}/mesh-replay.jsonl');
     await replay.writeAsString('{"keys":["unfinished');
     var reportsFail = true;
@@ -171,7 +181,11 @@ void main() {
         authorize: (_, __) async => null,
         coordinatorRetryDelay: const Duration(milliseconds: 40),
         candidateLookupBase: const Duration(milliseconds: 25),
-        interfaceProvider: () async => const []);
+        networkChanges: const Stream.empty(),
+        interfaceProvider: () async {
+          enumerations++;
+          return const [];
+        });
     runtime.attach(Harness([]));
     try {
       await runtime.join(
@@ -190,8 +204,14 @@ void main() {
       }
       expect(transport.calls, 0,
           reason: 'coordinator recovery is silent for offline peers');
+      final snapshots = enumerations;
       await runtime.devices(deviceIds: ['peer'], includeCatalog: false);
       expect(runtime.cachedDevices.last['online'], isTrue);
+      expect(queryCount, 0, reason: 'a working LAN candidate skips lookup');
+      for (var i = 0; i < 8; i++) {
+        await runtime.rpc('peer', 'ping', {});
+      }
+      expect(enumerations, snapshots, reason: 'RPCs reuse the network snapshot');
       transport.peerPort = 3000;
       queriesFail = true;
       await runtime.devices(deviceIds: ['peer'], includeCatalog: false);

@@ -197,16 +197,23 @@ final class MeshDiscovery {
           (name: interface.name, addresses: interface.addresses),
       ];
 
+  // Ranking is advisory. Use the last successful network-watch/Bonjour
+  // snapshot, never block an authenticated RPC on interface enumeration.
+  List<String> _localHosts = const [];
+  List<String> get localHosts => _localHosts;
+
   Future<List<InternetAddress>> localLanAddresses() async {
     final interfaces = await (_interfaces?.call() ?? _systemInterfaces());
     final seen = <String>{};
-    return [
+    final addresses = [
       for (final interface in interfaces)
         if (!isVirtualNetworkInterface(interface.name))
           for (final address in interface.addresses)
             if (isUsableLanAddress(address) && seen.add(address.address))
               address,
     ];
+    _localHosts = List.unmodifiable(seen);
+    return addresses;
   }
 
   Future<List<JsonMap>> localCandidates() async => [

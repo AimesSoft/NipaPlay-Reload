@@ -22,13 +22,22 @@ final class OperationObservations {
   late final String session =
       'process-${_clock().toUtc().microsecondsSinceEpoch}';
 
-  void _expire() {
-    final cutoff = _clock().subtract(ttl);
+  // Several stages are recorded per Mesh RPC. Keep a lower bound on the
+  // oldest update so bursts do not parse every timestamp on every stage.
+  DateTime? _oldest;
+
+  void _expire(DateTime now) {
+    final cutoff = now.subtract(ttl);
+    if (_oldest == null || !_oldest!.isBefore(cutoff)) return;
+    _oldest = null;
     _records.removeWhere((_, row) {
-      final expired =
-          DateTime.parse(row['updatedAt'] as String).isBefore(cutoff);
-      if (expired) _discarded(row);
-      return expired;
+      final updated = DateTime.parse(row['updatedAt'] as String);
+      if (updated.isBefore(cutoff)) {
+        _discarded(row);
+        return true;
+      }
+      if (_oldest == null || updated.isBefore(_oldest!)) _oldest = updated;
+      return false;
     });
   }
 
@@ -38,12 +47,14 @@ final class OperationObservations {
   }
 
   void record(String key, String stage, JsonMap facts) {
-    _expire();
+    final now = _clock().toUtc();
+    _expire(now);
+    if (_oldest == null || now.isBefore(_oldest!)) _oldest = now;
     final old = _records.remove(key);
     while (_records.length >= capacity) {
       _discarded(_records.remove(_records.keys.first)!);
     }
-    final at = _clock().toUtc().toIso8601String();
+    final at = now.toIso8601String();
     // Only schema-selected facts enter here; never parameters, URLs or tokens.
     final safe = publicHarnessFacts(facts) as JsonMap;
     final bounded = utf8.encode(jsonEncode(safe)).length <= 8192
@@ -66,7 +77,7 @@ final class OperationObservations {
   }
 
   JsonMap read(JsonMap input) {
-    _expire();
+    _expire(_clock());
     final sessionChanged =
         input['session'] != null && input['session'] != session;
     final after = sessionChanged ? 0 : input['after'] as int? ?? 0;
