@@ -27,6 +27,36 @@ void main() {
         isFalse);
   });
 
+  test('network URLs from VIEW intents need a stream scheme and a host', () {
+    expect(FileAssociationService.isNetworkUrl('https://a.example/v.m3u8'),
+        isTrue);
+    expect(FileAssociationService.isNetworkUrl(' HTTP://a.example/v.mp4 '),
+        isTrue);
+    expect(
+        FileAssociationService.isNetworkUrl('rtsp://192.168.1.2/live'), isTrue);
+    expect(FileAssociationService.isNetworkUrl('https:///v.mp4'), isFalse);
+    expect(
+        FileAssociationService.isNetworkUrl('file:///sdcard/v.mp4'), isFalse);
+    expect(
+        FileAssociationService.isNetworkUrl('/sdcard/Movies/v.mp4'), isFalse);
+    expect(FileAssociationService.isNetworkUrl('http://[bad'), isFalse);
+  });
+
+  test('content and network URIs skip the local file check', () async {
+    expect(
+        await FileAssociationService.validateFilePath(
+            'content://media/external/video/media/18'),
+        isTrue);
+    expect(
+        await FileAssociationService.validateFilePath(
+            'https://a.example/v.m3u8'),
+        isTrue);
+    expect(
+        await FileAssociationService.validateFilePath(
+            '/definitely/missing/v.mp4'),
+        isFalse);
+  });
+
   test('iOS cold and warm opens drain native file and error queues', () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     final pendingFiles = Queue<String>.of([

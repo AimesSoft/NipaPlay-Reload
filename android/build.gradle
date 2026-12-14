@@ -1,7 +1,7 @@
 ext.android_ndk_version = '29.0.14206865'
 
 buildscript {
-    ext.kotlin_version = '2.3.21'
+    ext.kotlin_version = '2.4.20'
     repositories {
         google()
         mavenCentral()
@@ -9,7 +9,7 @@ buildscript {
     }
 
     dependencies {
-        classpath 'com.android.tools.build:gradle:8.9.1'
+        classpath 'com.android.tools.build:gradle:9.1.0'
         classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version"
     }
 }
@@ -41,6 +41,16 @@ subprojects { subproject ->
         if (subproject.plugins.hasPlugin("com.android.application") ||
                 subproject.plugins.hasPlugin("com.android.library")) {
             subproject.android.ndkVersion = rootProject.ext.android_ndk_version
+        }
+        // Compose 1.12 brings AndroidX dependencies that require compileSdk 37.
+        // Plugin modules often pin an older compileSdk (desktop_drop used 33),
+        // so align every Android library with the app.
+        if (subproject.plugins.hasPlugin("com.android.library")) {
+            try {
+                subproject.android.compileSdkVersion(37)
+            } catch (Exception ignored) {
+                // Some modules expose a read-only compileSdk; leave them as is.
+            }
         }
     }
 }

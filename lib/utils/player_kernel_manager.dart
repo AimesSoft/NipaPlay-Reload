@@ -149,11 +149,13 @@ class PlayerKernelManager {
     final currentProgress = videoPlayerState.progress;
     final currentPlaybackRate = videoPlayerState.playbackRate;
     final wasPlaying = videoPlayerState.status == PlayerStatus.playing;
+    final recovering = videoPlayerState.status == PlayerStatus.error;
 
     // 1.1 主动写进度到 PlaybackPositionStore：initializePlayer 内部
     // _getVideoPosition 会 flush + 读同一个 store，确保切换后从精确
     // 位置恢复，不依赖周期性保存的 ~650ms 误差。
-    if (currentPath != null && currentPath.isNotEmpty) {
+    // A failed open has no reliable position. Do not overwrite resume data.
+    if (!recovering && currentPath != null && currentPath.isNotEmpty) {
       await videoPlayerState.persistCurrentPositionForHotSwap(
         path: currentPath,
         positionMs: currentPosition.inMilliseconds,
@@ -205,7 +207,7 @@ class PlayerKernelManager {
 
     // 3. 停止旧播放器：resetPlayer 把内核置 stopped 空态、断开 media 与纹理，
     // 旧内核不再解码/占音频。
-    await videoPlayerState.resetPlayer();
+    await videoPlayerState.resetPlayer(switchingKernel: true);
     if (videoPlayerState.isDisposed) {
       return;
     }
@@ -264,7 +266,7 @@ class PlayerKernelManager {
         videoPlayerState.player.setPlaybackRate(currentPlaybackRate);
         debugPrint('[PlayerKernelManager] 恢复播放速度设置: ${currentPlaybackRate}x');
       }
-      if (!wasPlaying) {
+      if (!wasPlaying && !recovering) {
         videoPlayerState.pause();
       }
       debugPrint(

@@ -261,7 +261,8 @@ class LocalMediaManagementApi {
     }
 
     try {
-      final files = await _collectWebDavVideoFiles(connection, folderPath);
+      final files =
+          await _webdavService.collectLibraryVideos(connection, folderPath);
       if (files.isEmpty) {
         return _jsonOk({
           'success': true,
@@ -428,7 +429,8 @@ class LocalMediaManagementApi {
 
     try {
       await SMBProxyService.instance.initialize();
-      final files = await _collectSmbVideoFiles(connection, folderPath);
+      final files =
+          await _smbService.collectLibraryVideos(connection, folderPath);
       if (files.isEmpty) {
         return _jsonOk({
           'success': true,
@@ -474,52 +476,8 @@ class LocalMediaManagementApi {
     return null;
   }
 
-  Future<List<WebDAVFile>> _collectWebDavVideoFiles(
-    WebDAVConnection connection,
-    String folderPath,
-  ) async {
-    final List<WebDAVFile> videoFiles = [];
-    try {
-      final files = await _webdavService.listDirectory(connection, folderPath);
-      for (final file in files) {
-        if (file.isDirectory) {
-          final subFiles =
-              await _collectWebDavVideoFiles(connection, file.path);
-          videoFiles.addAll(subFiles);
-        } else if (_webdavService.isVideoFile(file.name)) {
-          videoFiles.add(file);
-        }
-      }
-    } catch (e) {
-      debugPrint('获取WebDAV视频文件失败: ${e.runtimeType}');
-    }
-    return videoFiles;
-  }
-
-  Future<List<SMBFileEntry>> _collectSmbVideoFiles(
-    SMBConnection connection,
-    String folderPath,
-  ) async {
-    final List<SMBFileEntry> videoFiles = [];
-    try {
-      final files = await _smbService.listDirectory(connection, folderPath);
-      for (final file in files) {
-        if (file.isDirectory) {
-          final nested = await _collectSmbVideoFiles(connection, file.path);
-          videoFiles.addAll(nested);
-        } else if (_smbService.isVideoFile(file.name)) {
-          videoFiles.add(file);
-        }
-      }
-    } catch (e) {
-      debugPrint('获取SMB视频文件失败: ${e.runtimeType}');
-    }
-    return videoFiles;
-  }
-
-
   Future<Map<String, int>> scrapeWebDav(WebDAVConnection connection, String folderPath) async {
-    final files = await _collectWebDavVideoFiles(connection, folderPath);
+    final files = await _webdavService.collectLibraryVideos(connection, folderPath);
     final result = await _scrapeRemoteFiles(sourceLabel: 'WebDAV', migrateProgress: true,
       candidates: [for (final file in files) _RemoteScrapeCandidate(
         filePath: MediaSourceUtils.buildWebDavPath(connection.id, file.path),
@@ -530,7 +488,7 @@ class LocalMediaManagementApi {
 
   Future<Map<String, int>> scrapeSmb(SMBConnection connection, String folderPath) async {
     await SMBProxyService.instance.initialize();
-    final files = await _collectSmbVideoFiles(connection, folderPath);
+    final files = await _smbService.collectLibraryVideos(connection, folderPath);
     final result = await _scrapeRemoteFiles(sourceLabel: 'SMB', migrateProgress: true,
       candidates: [for (final file in files) _RemoteScrapeCandidate(
         filePath: MediaSourceUtils.buildSmbPath(connection.id, file.path),

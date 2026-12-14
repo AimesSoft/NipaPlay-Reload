@@ -26,6 +26,8 @@ import 'package:nipaplay/themes/cupertino/widgets/cupertino_app_page_actions.dar
 import 'package:nipaplay/themes/cupertino/widgets/cupertino_page_actions_scope.dart';
 import 'package:nipaplay/themes/cupertino/widgets/cupertino_bounce_wrapper.dart';
 import 'package:nipaplay/themes/cupertino/widgets/cupertino_vertical_glass_tab_bar.dart';
+import 'package:nipaplay/themes/cupertino/widgets/android_liquid_nav.dart';
+import 'package:nipaplay/utils/android_storage_helper.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/background_with_blur.dart';
 import 'package:nipaplay/utils/app_accent_color.dart';
 import 'package:nipaplay/utils/globals.dart' as globals;
@@ -75,6 +77,7 @@ class _CupertinoMainPageState extends State<CupertinoMainPage> {
   String _selectedPageId = AppPageIds.home;
   bool _showWebDAV = false;
   bool _showDownloader = false;
+  int _androidSdkVersion = 0;
   bool _didApplyInitialPage = false;
   final Map<String, CupertinoPageActionsController> _pageActionControllers = {};
   CupertinoPageActionsController _actionsFor(String id) =>
@@ -119,6 +122,19 @@ class _CupertinoMainPageState extends State<CupertinoMainPage> {
       ..ensureStarted()
       ..traits.addListener(_handleWindowTraitsChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) => _initialize());
+    unawaited(_loadAndroidSdkVersion());
+  }
+
+  Future<void> _loadAndroidSdkVersion() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      final sdk = await AndroidStorageHelper.getAndroidSDKVersion();
+      if (mounted && sdk != _androidSdkVersion) {
+        setState(() => _androidSdkVersion = sdk);
+      }
+    } catch (_) {
+      // Keep the Flutter liquid-glass fallback when the SDK probe fails.
+    }
   }
 
   Future<void> _initialize() async {
@@ -332,6 +348,12 @@ class _CupertinoMainPageState extends State<CupertinoMainPage> {
   Widget build(BuildContext context) {
     final pages = _pages;
     final selectedIndex = _selectedIndex;
+    // Android 13+ uses the native Compose glass bar; older Android and every
+    // other platform keep the existing Flutter liquid-glass implementation.
+    final useNativeAndroidLiquidNav = !kIsWeb &&
+        Platform.isAndroid &&
+        _androidSdkVersion >= 33 &&
+        pages.length <= 5;
     final selectedPage = pages[selectedIndex];
     final bottomNavigationColors = resolveCupertinoBottomNavigationColors(
       brightness: CupertinoTheme.brightnessOf(context),
@@ -533,21 +555,43 @@ class _CupertinoMainPageState extends State<CupertinoMainPage> {
                 Positioned(
                   left: 0,
                   right: 0,
-                  bottom: glassTabBarBottom,
-                  child: GlassTabBar.bottom(
-                    tabs: _buildGlassTabs(context, pages),
-                    selectedIndex: selectedIndex,
-                    onTabSelected: _selectIndex,
-                    horizontalPadding: 12,
-                    verticalPadding: 0,
-                    barHeight: cupertinoGlassTabBarHeight,
-                    settings: glassTabBarSettings,
-                    selectedIconColor: bottomNavigationColors.selected,
-                    selectedLabelColor: bottomNavigationColors.selected,
-                    unselectedIconColor: bottomNavigationColors.unselected,
-                    unselectedLabelColor: bottomNavigationColors.unselected,
-                    quality: GlassQuality.standard,
-                  ),
+                  bottom: useNativeAndroidLiquidNav ? 0 : glassTabBarBottom,
+                  child: useNativeAndroidLiquidNav
+                      ? AndroidLiquidNav(
+                          items: [
+                            for (final page in pages)
+                              AndroidLiquidNavItem(
+                                label: page.title(context.l10n),
+                                symbol: page.phoneActiveSymbol,
+                              ),
+                          ],
+                          selectedIndex: selectedIndex,
+                          onSelected: _selectIndex,
+                          primaryColor: bottomNavigationColors.selected,
+                          onSurfaceColor: bottomNavigationColors.unselected,
+                          surfaceColor: CupertinoDynamicColor.resolve(
+                            CupertinoColors.secondarySystemBackground,
+                            context,
+                          ),
+                          dark: CupertinoTheme.brightnessOf(context) ==
+                              Brightness.dark,
+                        )
+                      : GlassTabBar.bottom(
+                          tabs: _buildGlassTabs(context, pages),
+                          selectedIndex: selectedIndex,
+                          onTabSelected: _selectIndex,
+                          horizontalPadding: 12,
+                          verticalPadding: 0,
+                          barHeight: cupertinoGlassTabBarHeight,
+                          settings: glassTabBarSettings,
+                          selectedIconColor: bottomNavigationColors.selected,
+                          selectedLabelColor: bottomNavigationColors.selected,
+                          unselectedIconColor:
+                              bottomNavigationColors.unselected,
+                          unselectedLabelColor:
+                              bottomNavigationColors.unselected,
+                          quality: GlassQuality.standard,
+                        ),
                 ),
             ],
           ),
