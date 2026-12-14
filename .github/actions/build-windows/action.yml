@@ -132,6 +132,8 @@ runs:
         cd ..
     
     - name: Pre-download FVP mdk-sdk (workaround symlink extraction issue)
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
       shell: pwsh
       run: |
         # FVP's deps.cmake extracts mdk-sdk into CMAKE_CURRENT_SOURCE_DIR, which
@@ -589,6 +591,9 @@ runs:
         DisableWelcomePage=yes
         WizardStyle=modern
         PrivilegesRequired=admin
+        CloseApplications=force
+        CloseApplicationsFilter={#MyAppExeName}
+        RestartApplications=no
         LicenseFile="$licensePath"
 
         [Languages]

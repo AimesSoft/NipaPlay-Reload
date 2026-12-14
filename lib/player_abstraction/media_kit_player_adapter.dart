@@ -276,7 +276,8 @@ class MediaKitPlayerAdapter
 
   @override
   ValueListenable<bool> get buffering => _buffering;
-  List<int> _activeSubtitleTracks = [];
+  final _activeSubtitleTracks = ValueNotifier<List<int>>(const []);
+  Listenable get subtitleTrackChanges => _activeSubtitleTracks;
   List<int> _activeAudioTracks = [];
 
   String? _lastKnownActiveSubtitleId;
@@ -462,14 +463,18 @@ class MediaKitPlayerAdapter
       final index = subtitles.firstOrNull;
       if (index == null) {
         await _player.setSubtitleTrack(SubtitleTrack.no());
-        _activeSubtitleTracks = [];
+        if (!_isDisposed && activeSubtitleTracks.isNotEmpty) {
+          _activeSubtitleTracks.value = const [];
+        }
       } else if (index >= 0 && index < infos.length) {
         final id = infos[index].metadata['id'];
         final track =
             _player.state.tracks.subtitle.where((t) => t.id == id).firstOrNull;
         if (track != null) {
           await _player.setSubtitleTrack(track);
-          _activeSubtitleTracks = [index];
+          if (!_isDisposed && !listEquals(activeSubtitleTracks, [index])) {
+            _activeSubtitleTracks.value = List.unmodifiable([index]);
+          }
         }
       }
     }
@@ -1779,6 +1784,7 @@ class MediaKitPlayerAdapter
   }
 
   void _performSubtitleSyncLogic(String? activeMpvSid) {
+    if (_isDisposed) return;
     //debugPrint('MediaKitAdapter: _performSubtitleSyncLogic CALLED. Using MPV SID: "${activeMpvSid ?? "null"}"');
     try {
       // It's crucial to call _ensureDefaultTracksSelected *before* we potentially clear _activeSubtitleTracks
@@ -1825,32 +1831,11 @@ class MediaKitPlayerAdapter
         //debugPrint('MediaKitAdapter: _performSubtitleSyncLogic - MPV SID is "${activeMpvSid ?? "null"}" (null, no, auto, or empty). Clearing active tracks.');
       }
 
-      bool hasChanged = false;
-      if (newActiveTrackIndices.length != _activeSubtitleTracks.length) {
-        hasChanged = true;
-      } else {
-        for (int i = 0; i < newActiveTrackIndices.length; i++) {
-          if (newActiveTrackIndices[i] != _activeSubtitleTracks[i]) {
-            hasChanged = true;
-            break;
-          }
-        }
+      if (!listEquals(activeSubtitleTracks, newActiveTrackIndices)) {
+        _activeSubtitleTracks.value = List.unmodifiable(newActiveTrackIndices);
       }
-
-      //debugPrint('MediaKitAdapter: _performSubtitleSyncLogic - Calculated newActiveTrackIndices: $newActiveTrackIndices, Current _activeSubtitleTracks: $_activeSubtitleTracks, HasChanged: $hasChanged');
-
-      if (hasChanged) {
-        _activeSubtitleTracks = List<int>.from(newActiveTrackIndices);
-        //debugPrint('MediaKitAdapter: _activeSubtitleTracks UPDATED (by _performSubtitleSyncLogic). New state: $_activeSubtitleTracks, Based on MPV SID: $activeMpvSid');
-      } else {
-        //debugPrint('MediaKitAdapter: _activeSubtitleTracks UNCHANGED (by _performSubtitleSyncLogic). Current state: $_activeSubtitleTracks, Based on MPV SID: $activeMpvSid');
-      }
-    } catch (e, s) {
-      //debugPrint('MediaKitAdapter: Error in _performSubtitleSyncLogic: $e\nStack trace:\n$s');
-      if (_activeSubtitleTracks.isNotEmpty) {
-        _activeSubtitleTracks = [];
-        //debugPrint('MediaKitAdapter: _activeSubtitleTracks cleared due to error in _performSubtitleSyncLogic.');
-      }
+    } catch (_) {
+      if (activeSubtitleTracks.isNotEmpty) _activeSubtitleTracks.value = const [];
     }
   }
 
@@ -1919,7 +1904,7 @@ class MediaKitPlayerAdapter
         _player.state.track.subtitle.id == 'no') {
       if (_mediaInfo.subtitle != null &&
           _mediaInfo.subtitle!.isNotEmpty &&
-          _activeSubtitleTracks.isEmpty) {
+          activeSubtitleTracks.isEmpty) {
         //debugPrint('MediaKitAdapter: _ensureDefaultTracksSelected - Attempting to select a default subtitle track as current selection is "${_player.state.track.subtitle.id}" and _activeSubtitleTracks is empty.');
         int preferredSubtitleIndex = -1;
         int firstSimplifiedChineseIndex = -1;
@@ -2088,7 +2073,7 @@ class MediaKitPlayerAdapter
   PlayerMediaInfo get mediaInfo => _mediaInfo;
 
   @override
-  List<int> get activeSubtitleTracks => _activeSubtitleTracks;
+  List<int> get activeSubtitleTracks => _activeSubtitleTracks.value;
 
   @override
   set activeSubtitleTracks(List<int> value) {
@@ -2392,7 +2377,7 @@ class MediaKitPlayerAdapter
 
     // --- Original logic for Main Video/Audio Media ---
     _currentMedia = path;
-    _activeSubtitleTracks = [];
+    _activeSubtitleTracks.value = const [];
     _activeAudioTracks = [];
     _lastKnownActiveSubtitleId = null;
     _mediaInfo = PlayerMediaInfo(duration: 0);
@@ -2737,6 +2722,7 @@ class MediaKitPlayerAdapter
     await _positionSubscription?.cancel();
     await _bufferingSubscription?.cancel();
     _buffering.dispose();
+    _activeSubtitleTracks.dispose();
     _jellyfinRetryTimer?.cancel();
     _chapterRetryTimer?.cancel();
     if (_textureIdListenerAttached && _controller != null) {
@@ -2811,6 +2797,17 @@ class MediaKitPlayerAdapter
   @override
   String? getProperty(String name) {
     return _properties[name];
+  }
+
+  Future<void> removeNativeSubtitleSidecar(String id) async {
+    if (_isDisposed ||
+        !_player.state.tracks.subtitle
+            .any((track) => track.id == id && track.isExternal)) {
+      return;
+    }
+    // Target the auto-loaded sidecar by ID. A pending embedded selection
+    // may already be queued in mpv and must keep its own sid.
+    await (_player.platform as dynamic).command(['sub-remove', id]);
   }
 
   /// 直读 mpv 实时属性（绕过本地缓存）。media_kit 的 platform.getProperty

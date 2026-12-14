@@ -77,8 +77,32 @@ pluginManagement {
 
 plugins {
     id "dev.flutter.flutter-plugin-loader" version "1.0.0"
-    id "com.android.application" version "8.9.1" apply false
-    id "org.jetbrains.kotlin.android" version "2.3.21" apply false
+    id "com.android.application" version "9.1.0" apply false
+    id "org.jetbrains.kotlin.android" version "2.4.20" apply false
+    id "org.jetbrains.kotlin.plugin.compose" version "2.4.20" apply false
 }
 
 include ":app"
+
+// AGP 9 skips the Kotlin plugin for plugin modules that expect built-in Kotlin
+// (screen_brightness_android, for example). This project keeps the legacy
+// Kotlin Gradle plugin, so apply it before those build scripts configure
+// `kotlin { }`.
+gradle.beforeProject { project ->
+    project.plugins.withId("com.android.library") {
+        if (!project.plugins.hasPlugin("org.jetbrains.kotlin.android")) {
+            project.plugins.apply("org.jetbrains.kotlin.android")
+        }
+        // Match Java's target so AGP 9's JVM-target validation passes for
+        // plugins that relied on built-in Kotlin aligning the two.
+        project.tasks.configureEach { task ->
+            if (task.hasProperty("kotlinOptions")) {
+                def target = project.extensions.findByName("android")
+                    ?.compileOptions?.targetCompatibility
+                if (target != null) {
+                    task.kotlinOptions.jvmTarget = target.toString()
+                }
+            }
+        }
+    }
+}

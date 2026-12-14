@@ -436,6 +436,21 @@ extension VideoPlayerStateInitialization on VideoPlayerState {
     String path, {
     bool restartCompleted = true,
   }) async {
+    // A missing or corrupt history store must not prevent media playback.
+    try {
+      return await _readVideoPosition(path, restartCompleted: restartCompleted);
+    } catch (error, stack) {
+      debugPrint(
+        '[PlayerSetup] resume unavailable (${error.runtimeType}), starting at zero\n$stack',
+      );
+      return 0;
+    }
+  }
+
+  Future<int> _readVideoPosition(
+    String path, {
+    bool restartCompleted = true,
+  }) async {
     if (restartCompleted) {
       final history =
           await WatchHistoryDatabase.instance.getHistoryByFilePath(path);

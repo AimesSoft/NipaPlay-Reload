@@ -329,13 +329,26 @@ class VideoPlayerState extends ChangeNotifier implements WindowListener {
   Future<void> Function(String path, int? index, String? external)? nextSubtitleSelection;
   late Player _player;
   ValueListenable<bool>? _playerBuffering;
+  Listenable? _subtitleTrackChanges;
 
   Player get player => _player;
   set player(Player value) {
     _playerBuffering?.removeListener(_onPlayerBufferingChanged);
+    _subtitleTrackChanges?.removeListener(_onPlayerSubtitleTrackChanged);
+    if (!identical(value, _erikaPlayerToConfigure)) {
+      _erikaPlayerToConfigure = null;
+    }
     _player = value;
     _playerBuffering = value.buffering;
     _playerBuffering!.addListener(_onPlayerBufferingChanged);
+    _subtitleTrackChanges = value.subtitleTrackChanges;
+    _subtitleTrackChanges?.addListener(_onPlayerSubtitleTrackChanged);
+  }
+
+  void _onPlayerSubtitleTrackChanged() {
+    if (_isDisposed) return;
+    applyEmbeddedSubtitleOverlayKernelState();
+    _notifyListeners();
   }
 
   bool get isBuffering => player.isBuffering;
@@ -585,8 +598,10 @@ int _exactEndStreak = 0;
       _isCapturingScreenshot && !_screenshotCaptureIncludesSubtitles;
 
   // 添加重置标志，防止在重置过程中更新历史记录
-  bool _isResetting = false;
   Future<void>? _playerResetFuture;
+  ({int generation, bool switchingKernel})? _pendingPlayerExit;
+  bool get _isResetting => _pendingPlayerExit != null;
+  Player? _erikaPlayerToConfigure;
   final String _lastVideoKey = 'last_video_path';
   final String _lastPositionKey = 'last_video_position';
   final String _videoPositionsKey = 'video_positions';
@@ -1993,6 +2008,8 @@ int _exactEndStreak = 0;
     _isDisposed = true;
     _playerBuffering?.removeListener(_onPlayerBufferingChanged);
     _playerBuffering = null;
+    _subtitleTrackChanges?.removeListener(_onPlayerSubtitleTrackChanged);
+    _subtitleTrackChanges = null;
     _cancelDfmStartupGate();
 
     if (_currentVideoPath != null) {
