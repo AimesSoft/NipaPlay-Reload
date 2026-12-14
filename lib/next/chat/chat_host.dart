@@ -96,6 +96,7 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
       this.extensions,
       this.environment = const {},
       this.protectedPaths = const [],
+      this.turnAckTimeout = const Duration(seconds: 30),
       Duration memoryStaleWindow = const Duration(seconds: 2)})
       : assert(dsh == null || dshPlugins != null),
         sessionId = 'nipa-${DateTime.now().microsecondsSinceEpoch}-'
@@ -115,6 +116,8 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
   final String? codexExecutable;
   final Future<ModelLaunch> Function()? modelLaunch;
   final bool probe;
+  /// Only the app-server acknowledgement, never the model's generation time.
+  final Duration turnAckTimeout;
 
   /// Replaces the runtime's own base instructions, which are written for a
   /// coding agent, with NipaPlay's description of Nipa's place and her turns.
@@ -206,6 +209,7 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
       threadLiveness.putIfAbsent(id, ChatLiveness.new);
   @override
   bool busyFor(String id) =>
+      _starting.containsKey(id) ||
       const {'inProgress', 'starting'}.contains(livenessFor(id).status);
   @override
   final threadOrigins = <String, String>{};
@@ -250,6 +254,7 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
   bool _closing = false;
   bool _transportClosed = false;
   Future<void> _controls = Future.value();
+  final _starting = <String, Completer<void>>{};
   Future<void>? _closeFuture;
   int _nextId = 0;
   String? threadId;
@@ -291,11 +296,20 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
   int? get processId => _process?.pid;
   bool get busy => threadLiveness.keys.any(busyFor);
 
-  Future<T> _control<T>(Future<T> Function() operation) {
+  Future<T> _control<T>(Future<T> Function() operation, {Future<void>? sent}) {
     final result = _controls.then((_) => operation());
-    _controls =
+    final settled =
         result.then<void>((_) {}, onError: (Object error, StackTrace stack) {});
+    _controls = sent == null ? settled : Future.any([sent, settled]);
     return result;
+  }
+
+  // Serialize selection, model setup and writes to the process. Once the
+  // request is on the wire only its own thread needs to wait for the reply.
+  // A skipped start or pre-send error releases the queue through settled.
+  Future<T> _turnControl<T>(Future<T> Function(void Function() sent) operation) {
+    final sent = Completer<void>();
+    return _control(() => operation(() => sent.complete()), sent: sent.future);
   }
 
   Future<void> _launchWindows() async {
@@ -734,6 +748,9 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
             available) {
       return;
     }
+    // A model restart is process-wide. In particular a failed start may
+    // never emit turn/completed, so wait for outstanding replies first.
+    await Future.wait([for (final start in _starting.values) start.future]);
     // A helper may still be running when the foreground is idle. Preserve it.
     while (threadLiveness.keys.any(busyFor)) {
       if (!available) break;
@@ -817,6 +834,13 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
         final decoded = line.decoded!;
         final wireMethod = decoded['method'] as String? ?? '';
         final wireParams = decoded['params'] as Map?;
+        // A late reply must not appear in the public event streams or be
+        // attributed to a later turn. Server requests can share numeric IDs.
+        if (decoded['id'] is int &&
+            (decoded.containsKey('result') || decoded.containsKey('error')) &&
+            !_pending.containsKey(decoded['id'])) {
+          continue;
+        }
         if (wireMethod == 'nipa/webReady' && dsh?.webBin != null) {
           final uri = Uri.tryParse(wireParams?['url'] as String? ?? '');
           if (uri != null && uri.scheme == 'http' && uri.host == '127.0.0.1' &&
@@ -980,6 +1004,7 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
         completer.completeError(StateError('app-server connection closed'));
       }
       _pending.clear();
+      _accountRequests.clear();
       _privateRequests.clear();
       _requestThreads.clear();
       _flushReasoning();
@@ -1082,7 +1107,8 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
 
   void _send(ChatMessage message) =>
       _process!.stdin.writeln(jsonEncode(message));
-  Future<ChatMessage> _request(String method, ChatMessage params) async {
+  Future<ChatMessage> _request(String method, ChatMessage params,
+      {void Function()? sent}) async {
     if (modelLaunch != null && method == 'thread/resume') {
       final id = params['threadId'] as String;
       params = {
@@ -1103,8 +1129,28 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
     if (params['threadId'] case final String target) {
       _requestThreads[id] = target;
     }
-    _send({'id': id, 'method': method, 'params': params});
-    final response = await result.future;
+    final ChatMessage response;
+    try {
+      _send({'id': id, 'method': method, 'params': params});
+      sent?.call();
+      if (method == 'turn/start') {
+        response = await result.future.timeout(turnAckTimeout,
+            onTimeout: () => throw TimeoutException(
+                '回合启动确认超时，执行结果未知。请先查看对话记录。', turnAckTimeout));
+      } else if (const {
+        'thread/start', 'thread/resume', 'thread/read',
+        'thread/name/set', 'turn/steer', 'turn/interrupt',
+      }.contains(method)) {
+        response = await result.future.timeout(const Duration(seconds: 60));
+      } else {
+        response = await result.future;
+      }
+    } finally {
+      _pending.remove(id);
+      _requestThreads.remove(id);
+      _accountRequests.remove(id);
+      _privateRequests.remove(id);
+    }
     if (!probe && (method == 'thread/start' || method == 'thread/resume')) {
       await _rememberRollout(response['thread'] as Map);
     }
@@ -1269,8 +1315,9 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
 
   @override
   Future<ChatMessage> startThreadTurn(String id, String text) =>
-      _control(() => _startThreadTurn(id, text));
-  Future<ChatMessage> _startThreadTurn(String id, String text) async {
+      _turnControl((sent) => _startThreadTurn(id, text, sent));
+  Future<ChatMessage> _startThreadTurn(
+      String id, String text, void Function() sent) async {
     if (busyFor(id)) throw StateError('Use steer for an active turn');
     await _applyModel();
     if (modelLaunch != null && !_loaded.contains(id)) {
@@ -1290,7 +1337,21 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
       }
     }
     final live = livenessFor(id);
+    if (live.status == 'startUnknown') {
+      // An acknowledgement deadline does not cancel work on the runner.
+      // Before a new input, recover any active turn that we never observed.
+      final history = await _readNativeThread(id);
+      final active = (history['turns'] as List).whereType<Map>()
+          .where((turn) => turn['status'] == 'inProgress').lastOrNull;
+      if (active != null && live.status == 'startUnknown') {
+        live.turnId = active['id'] as String;
+        live.status = 'inProgress';
+        live.endedAt = null;
+      }
+      if (busyFor(id)) throw StateError('Use steer for an active turn');
+    }
     live.starting(DateTime.now());
+    final pending = _starting[id] = Completer<void>();
     _freshThreads.remove(id);
     try {
       final change = await memory?.changesFor(id);
@@ -1299,8 +1360,8 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
         'threadId': id,
         ..._turnModelParams(selected),
         'input': _input(change == null ? text : '$text\n\n$change')
-      }));
-      _nextModels.remove(id);
+      }, sent: sent));
+      if (identical(_nextModels[id], selected)) _nextModels.remove(id);
       if (id == threadId) {
         model = selected?.model ?? _modelDefaults['model'] as String? ?? model;
         provider = selected?.provider ?? _modelDefaults['modelProvider'] as String? ?? provider;
@@ -1308,9 +1369,16 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
       }
       return response;
     } catch (error) {
-      live.status = 'startFailed';
-      live.endedAt = DateTime.now();
+      // The runner may have emitted turn/started or even turn/completed
+      // before its response. Those events remain authoritative.
+      if (live.status == 'starting') {
+        live.status = error is TimeoutException ? 'startUnknown' : 'startFailed';
+        live.endedAt = DateTime.now();
+      }
       rethrow;
+    } finally {
+      _starting.remove(id);
+      pending.complete();
     }
   }
 
@@ -1464,13 +1532,13 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
     return _public(await _request(method, params));
   }
   Future<ChatMessage> startTurn(String text) =>
-      _control(() => _startTurn(text));
-  Future<ChatMessage> _startTurn(String text) async {
+      _turnControl((sent) => _startTurn(text, sent));
+  Future<ChatMessage> _startTurn(String text, void Function() sent) async {
     if (threadId == null) await _mainSession();
     if (liveness.status == 'inProgress' || liveness.status == 'starting') {
       throw StateError('Use steer for an active turn');
     }
-    return _startThreadTurn(threadId!, text);
+    return _startThreadTurn(threadId!, text, sent);
   }
 
   @override
@@ -1546,7 +1614,7 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
       });
 
   Future<ChatMessage?> startFollowup(String id, String text) =>
-      _control(() async {
+      _turnControl((sent) async {
         if (busyFor(id)) return null;
         final history = await readThread(id, withProcess: false);
         if ((history['turns'] as List)
@@ -1554,7 +1622,7 @@ final class ChatHost implements ConversationHistory, DelegationChat, GuestChat {
             .any((turn) => turn['status'] == 'inProgress')) {
           return null;
         }
-        return _startThreadTurn(id, text);
+        return _startThreadTurn(id, text, sent);
       });
 
   /// Puts a followup's text into the turn that is running on [id] (the main

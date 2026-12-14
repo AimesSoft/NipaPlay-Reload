@@ -50,7 +50,8 @@ void main() {
       await File('${temp.path}/codex-home/config.toml').create(recursive: true);
     });
 
-    Future<ChatHost> host({String resumeError = 'missing'}) async {
+    Future<ChatHost> host({String resumeError = 'missing',
+        Duration turnAckTimeout = const Duration(seconds: 30)}) async {
       await stub.writeAsString('#!/usr/bin/env python3\n'
           'log = ${jsonEncode(calls.path)}\n'
           'state = ${jsonEncode('${temp.path}/state.json')}\n'
@@ -62,6 +63,7 @@ void main() {
           repository: temp,
           labRoot: temp,
           sessions: sessions,
+          turnAckTimeout: turnAckTimeout,
           codexExecutable: stub.path,
           modelLaunch: () async => ModelLaunch(revision: revision));
       addTearDown(host.close);
@@ -74,6 +76,57 @@ void main() {
         .map((line) => jsonDecode(line) as Map)
         .where((request) => request['method'] == method)
         .toList();
+
+    test('a delayed turn acknowledgement only blocks its own thread',
+        () async {
+      final chat = await host();
+      final first = (await chat.startThread())['thread']['id'] as String;
+      final second = (await chat.startThread())['thread']['id'] as String;
+      final held = chat.startThreadTurn(first, 'hold');
+      try {
+        final response = await chat.startTurn('foreground')
+            .timeout(const Duration(seconds: 3));
+        expect(response['turn']['id'], 'turn-$second');
+        expect(chat.busyFor(first), isTrue);
+        await expectLater(chat.startThreadTurn(first, 'again'),
+            throwsA(isA<StateError>()));
+        expect(await chat.startFollowup(first, 'later'), isNull);
+        expect(requests('turn/start'), hasLength(2));
+      } finally {
+        await chat.listThreads(limit: 42);
+        expect((await held)['turn']['id'], 'turn-$first');
+      }
+      expect(chat.threadId, second);
+    }, skip: Platform.isWindows);
+
+    for (final started in [false, true]) {
+      test('lost ack keeps observed turn state, started=$started', () async {
+        final chat = await host(turnAckTimeout: const Duration(milliseconds: 400));
+        final id = (await chat.startThread())['thread']['id'] as String;
+        final replies = <Map>[];
+        final listener = chat.events.listen((m) {
+          if (m['result']?['turn'] != null) replies.add(m);
+        });
+        addTearDown(listener.cancel);
+        await expectLater(chat.startTurn(started ? 'hold-started' : 'hold'),
+            throwsA(isA<TimeoutException>()));
+        expect(chat.livenessFor(id).status,
+            started ? 'inProgress' : 'startUnknown');
+        await chat.listThreads(limit: 42);
+        await pumpEventQueue();
+        expect(replies, isEmpty, reason: 'late reply was already retired');
+        expect(requests('turn/start'), hasLength(1));
+        expect(chat.busyFor(id), started);
+        if (!started) {
+          await expectLater(chat.startTurn('after timeout'),
+              throwsA(isA<StateError>()));
+          expect(chat.livenessFor(id).turnId, 'turn-$id');
+          expect(requests('turn/start'), hasLength(1));
+        }
+        await chat.startThread();
+        expect((await chat.startTurn('next'))['turn']['id'], 'turn-thread-2');
+      }, skip: Platform.isWindows);
+    }
 
     test('a stored main thread the runner never wrote is replaced once',
         () async {
@@ -307,12 +360,24 @@ for line in sys.stdin:
         id = params['threadId']
         if id in known['written']:
             result = thread(id)
+            if 'held' in globals():
+                result['thread']['turns'] = [held['result']['turn']]
         else:
             error = {'code': -32600, 'message': 'thread not loaded: ' + id}
     elif method == 'turn/start':
         known['written'].append(params['threadId'])
         save()
         result = {'turn': {'id': 'turn-' + params['threadId'], 'status': 'inProgress'}}
+        text = params['input'][0]['text']
+        if text in ('hold', 'hold-started'):
+            held = {'id': request['id'], 'result': result}
+            if text == 'hold-started':
+                print(json.dumps({'method': 'turn/started', 'params': {
+                    'threadId': params['threadId'], 'turn': result['turn']}}), flush=True)
+            continue
+    elif method == 'thread/list' and params['limit'] == 42:
+        print(json.dumps(held), flush=True)
+        result = {'data': []}
     reply = {'id': request['id']}
     if error is None:
         reply['result'] = result
