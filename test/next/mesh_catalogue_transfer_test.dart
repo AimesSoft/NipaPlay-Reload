@@ -4,8 +4,39 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nipa_harness/nipa_harness.dart';
 import 'package:nipaplay/next/mesh/library_transfer.dart';
+import 'package:nipaplay/next/mesh/peer_work.dart';
+import 'package:nipaplay/next/system/foreground.dart';
 
 void main() {
+  test('backgrounding stops queued peers and subsequent catalogue pages',
+      () async {
+    addTearDown(() => NextForeground.setActive(true));
+    final started = <int>[];
+    final release = Completer<void>();
+    var fetches = 0;
+    bool cancelled() => !NextForeground.active;
+    final source = EncodedLibrarySnapshot('v1', [
+      {'data': 'x' * 500000}
+    ]);
+    final work = forEachMeshPeer(List.generate(10, (i) => i), (id) async {
+      started.add(id);
+      await expectLater(
+          readLibrarySnapshot(source.page(0), (input) async {
+            fetches++;
+            await release.future;
+            return source.page(input['offset'] as int);
+          }, cancelled: cancelled),
+          throwsA(isA<Failure>().having(
+              (e) => e.details['reason'], 'reason', 'cancelled')));
+    }, cancelled: cancelled);
+    expect(started, [0, 1, 2, 3]);
+    NextForeground.setActive(false);
+    release.complete();
+    await work;
+    expect(started, [0, 1, 2, 3]);
+    expect(fetches, 4);
+  });
+
   test('a work larger than the native frame transfers full multibyte credits',
       () async {
     final original = <JsonMap>[
