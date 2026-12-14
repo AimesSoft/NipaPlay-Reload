@@ -7,6 +7,7 @@ import 'dart:convert';
 import 'dart:ffi' show DynamicLibrary;
 import 'dart:io';
 import 'dart:ui' as ui;
+import 'package:flutter/widgets.dart' show WidgetsFlutterBinding;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show ExternalLibrary;
@@ -288,6 +289,7 @@ final class _Rig {
 }
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
   final reuseX47Evidence = Platform.environment['NIPAPLAY_X47_REUSE_EVIDENCE'] == '1' ? '按任务要求沿用已记录的 X47 实验，不重复运行' : false;
   late Directory caDirectory;
   late MeshNative native;
@@ -403,8 +405,10 @@ void main() {
   test('library status is readable while a remote catalogue request is still running', () async {
     final a = await rig.node('status-reader'), b = await rig.node('status-owner');
     await a.refreshDevices();
-    final data = await x47Data(rig, a);
-    await x47Data(rig, b);
+    // Keep the first snapshot under test control. Startup refresh could
+    // otherwise complete before the blocking handler was installed.
+    final data = await x47Data(rig, a, background: false);
+    await x47Data(rig, b, background: false);
     final entered = Completer<void>(), release = Completer<void>();
     final original = b.libraryRequest!;
     b.libraryRequest = (method, input, peer) async {
@@ -430,6 +434,38 @@ void main() {
       release.complete();
       await pending;
     }
+  });
+
+  test('TLS catalogue reader only acknowledges successfully merged progress',
+      () async {
+    final reader = await rig.node('progress-reader');
+    final source = await rig.node('progress-source');
+    await reader.refreshDevices();
+    await source.refreshDevices();
+    sqfliteFfiInit();
+    final ui = await x47Data(rig, reader, background: false);
+    final library = ui.meshLibrary!;
+    final seen = <Object?>[];
+    source.libraryRequest = (method, input, peer) async {
+      if (method != 'mesh/library/snapshot') return {};
+      seen.add(input['knownProgress']);
+      return {
+        'version': 'v1',
+        'unchanged': true,
+        if (seen.length != 4) 'progressCursor': 'origin:${seen.length}',
+        'progress': {
+          'e1': {
+            'writer': 'origin',
+            'at': '2026-01-01T00:00:0${seen.length}Z',
+            'progress': seen.length == 2 ? 2.0 : .5,
+          }
+        },
+      };
+    };
+    for (var i = 0; i < 5; i++) {
+      await library.refresh();
+    }
+    expect(seen, [null, 'origin:1', 'origin:1', 'origin:3', null]);
   });
 
   test('large rich metadata crosses real TLS without repeating the operation', () async {
