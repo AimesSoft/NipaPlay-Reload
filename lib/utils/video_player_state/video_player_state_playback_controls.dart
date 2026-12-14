@@ -410,8 +410,13 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
   void _requestPlaybackErrorDialog() {
     if (_playbackErrorDialogRequested || _isDisposed) return;
     _playbackErrorDialogRequested = true;
+    final request = _sourceResolutionGeneration;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_isDisposed) return;
+      if (_isDisposed ||
+          request != _sourceResolutionGeneration ||
+          _status != PlayerStatus.error) {
+        return;
+      }
       final callback = onSeriousPlaybackErrorAndShouldPop;
       if (callback != null) {
         callback();

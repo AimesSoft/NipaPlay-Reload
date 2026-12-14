@@ -1,55 +1,6 @@
 part of video_player_state;
 
 extension VideoPlayerStatePreferences on VideoPlayerState {
-  // 设置错误状态
-  void _setError(String error) {
-    //debugPrint('视频播放错误: $error');
-    _error = error;
-    _status = PlayerStatus.error;
-
-    // 添加错误消息
-    _statusMessages = ['播放出错，正在尝试恢复...'];
-    _notifyListeners();
-
-    // 尝试恢复播放
-    _tryRecoverFromError();
-  }
-
-  Future<void> _tryRecoverFromError() async {
-    try {
-      // 使用屏幕方向管理器重置屏幕方向
-      if (globals.isMobilePlatform) {
-        await ScreenOrientationManager.instance.resetOrientation();
-      }
-
-      // 重置播放器状态
-      if (player.state != PlaybackState.stopped) {
-        player.state = PlaybackState.stopped;
-      }
-
-      // 如果有当前视频路径，尝试重新初始化
-      if (_currentVideoPath != null) {
-        final path = _currentVideoPath!;
-        final actualUrl = _currentActualPlayUrl;
-        _currentVideoPath = null; // 清空路径，避免重复初始化
-        _danmakuOverlayKey = 'idle'; // 临时重置弹幕覆盖层key
-        await Future.delayed(const Duration(seconds: 1)); // 等待一秒
-        await initializePlayer(
-          path,
-          actualPlayUrl: actualUrl,
-          playbackDetailContext: _playbackDetailContext,
-          resetManualDanmakuOffset: false,
-          episodeFileSelectionHandled: true,
-        );
-      } else {
-        _setStatus(PlayerStatus.idle, message: '请重新选择视频');
-      }
-    } catch (e) {
-      //debugPrint('恢复播放失败: $e');
-      _setStatus(PlayerStatus.idle, message: '播放器恢复失败，请重新选择视频');
-    }
-  }
-
   // 加载最小化进度条设置
   Future<void> _loadMinimalProgressBarSettings() async {
     final prefs = await SharedPreferences.getInstance();

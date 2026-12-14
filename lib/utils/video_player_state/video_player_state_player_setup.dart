@@ -15,6 +15,19 @@ String preferredPlaybackErrorDetail({
   return fallback.toString();
 }
 
+enum _SetupStage {
+  reset,
+  prepare,
+  texture,
+  metadata,
+  subtitles,
+  resume,
+  seek,
+  history,
+  danmaku,
+  ready,
+}
+
 extension VideoPlayerStatePlayerSetup on VideoPlayerState {
   Future<void> initializePlayer(
     String videoPath, {
@@ -31,6 +44,7 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
     bool preserveEmbyAccountKey = false,
     bool manualMatchHandled = false,
     bool episodeFileSelectionHandled = false,
+    bool allowAutomaticRetry = true,
   }) async {
     final resolutionGeneration = ++_sourceResolutionGeneration;
     final previousPlaybackGeneration = _playbackGeneration;
@@ -104,8 +118,6 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
                 EmbyService.instance.userId,
               ))
         : null;
-    var mediaPrepareStarted = false;
-    var mediaPrepareCompleted = false;
     // 每次切换新视频时，重置自动连播倒计时状态，防止高强度测试下卡死
     try {
       AutoNextEpisodeService.instance.cancelAutoNext();
@@ -150,6 +162,15 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
     _clearPreviousVideoState(); // 清理旧状态
     _currentEmbyTrackSelection = embyTrackSelection;
     final initializationGeneration = _playbackGeneration;
+    final surfaceGeneration = _playerSurfaceGeneration;
+    final swapRequest = _playerKernelSwapRequested;
+    bool superseded() =>
+        _isDisposed ||
+        initializationGeneration != _playbackGeneration ||
+        resolutionGeneration != _sourceResolutionGeneration ||
+        surfaceGeneration != _playerSurfaceGeneration ||
+        swapRequest != _playerKernelSwapRequested;
+
     _playbackDetailContext = resolvedDetailContext.withMediaLibraryScope(
       mediaLibraryScope ?? resolvedDetailContext.mediaLibraryScope,
     );
@@ -411,6 +432,7 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
       debugPrint('VideoPlayerState: 准备流媒体URL: $resolvedActualPlayUrl');
     }
 
+    if (superseded()) return;
     // 更新字幕管理器的视频路径
     _subtitleManager.setCurrentVideoPath(videoPath);
 
@@ -474,6 +496,7 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
         }
       }
     }
+    var stage = _SetupStage.reset;
     try {
       debugPrint(
         'VideoPlayerState: initializePlayer CALLED for path: $videoPath',
@@ -483,6 +506,7 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
       //debugPrint('1. 开始初始化播放器...');
       // 加载保存的token
       await DandanplayService.loadToken();
+      if (superseded()) return;
 
       // _setStatus(PlayerStatus.loading, message: '正在初始化播放器...');
       // notice: 往上10行已经有进入loading状态了，这里再更改信息不妥
@@ -508,11 +532,13 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
       }
       // 等待纹理完全释放
       await Future.delayed(const Duration(milliseconds: 500));
+      if (superseded()) return;
       // 重置播放器状态
       if (!isMediaKitKernel) {
         player.media = '';
       }
       await Future.delayed(const Duration(milliseconds: 100));
+      if (superseded()) return;
       final bool shouldPrewarmPlatformVideoSurface =
           player.prefersPlatformVideoSurface;
       _currentVideoPath = shouldPrewarmPlatformVideoSurface ? videoPath : null;
@@ -556,7 +582,7 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
 
       // 应用自定义 User-Agent（须在打开媒体前设置；空字符串 = 用内核默认 UA）。
       // 优先用一次性 UA（串流菜单设置，仅本次有效，用后即清），否则用持久 UA。
-      if (_isDisposed || initializationGeneration != _playbackGeneration) return;
+      if (superseded()) return;
       PlayerFactory.applyUserAgentForNextOpen(player.setUserAgent);
 
       player.media = playUrl;
@@ -567,13 +593,13 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
         _syncErikaDanmakuConfig();
       }
       await applyErikaUpscalerModeToCurrentPlayer();
-      if (_isDisposed || initializationGeneration != _playbackGeneration) return;
+      if (superseded()) return;
 
       //debugPrint('4. 准备播放器...');
       // 准备播放器
-      mediaPrepareStarted = true;
+      stage = _SetupStage.prepare;
       await player.prepare();
-      if (_isDisposed || initializationGeneration != _playbackGeneration) return;
+      if (superseded()) return;
       debugPrint('[PlayerSetup] prepare 完成 kernel=${player.getPlayerKernelName()} '
           'state=${player.state}');
       // 内核 setMedia+prepare 后通常自动进入播放（mdk/media_kit 默认）。
@@ -593,15 +619,14 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
           timeout:
               Duration(seconds: isMediaServer ? 30 : (isNetworkMedia ? 6 : 5)),
         );
-        if (_isDisposed || initializationGeneration != _playbackGeneration) {
-          return;
-        }
+        if (superseded()) return;
 
         if (!mediaReady && isNetworkMedia) {
           for (var attempt = 2;
               !mediaReady && attempt <= networkMediaLoadMaxAttempts;
               attempt++) {
             final retried = await player.retryCurrentMediaLoad();
+            if (superseded()) return;
             if (!retried) {
               // Metadata may have arrived between the deadline and retry
               // decision. Do not turn that recovery into an error.
@@ -612,10 +637,7 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
             mediaReady = await player.waitUntilMediaReady(
               timeout: const Duration(seconds: 10),
             );
-            if (_isDisposed ||
-                initializationGeneration != _playbackGeneration) {
-              return;
-            }
+            if (superseded()) return;
           }
         }
 
@@ -640,22 +662,20 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
         // 触发静默的错误恢复级联（issue #1010）。详见 waitForPlaybackReady。
         await waitForPlaybackReady(
           player,
-          cancelled: () =>
-              _isDisposed || initializationGeneration != _playbackGeneration,
+          cancelled: superseded,
         );
         // 被新的播放任务取代时就绪门静默返回，这里必须中止，不能继续对
         // 已换成新媒体的播放器做 updateTexture / 设置 ready。
-        if (_isDisposed || initializationGeneration != _playbackGeneration) {
-          return;
-        }
+        if (superseded()) return;
       }
       debugPrint('[PlayerSetup] 媒体就绪检查完成 state=${player.state} '
           '进入纹理阶段');
-      mediaPrepareCompleted = true;
 
       //debugPrint('5. 获取视频纹理...');
       // 获取视频纹理
+      stage = _SetupStage.texture;
       await player.updateTexture();
+      if (superseded()) return;
       //debugPrint('获取到纹理ID: $textureId');
 
       // !!!!! 在这里启动或重启UI更新定时器（已包含位置保存功能）!!!!!
@@ -669,6 +689,8 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
 
       //debugPrint('6. 分析媒体信息...');
       // 分析并打印媒体信息，特别是字幕轨道
+      if (superseded()) return;
+      stage = _SetupStage.metadata;
       MediaInfoHelper.analyzeMediaInfo(player.mediaInfo);
 
       // 设置视频宽高比
@@ -705,6 +727,7 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
         // 更新当前解码器信息
         // 获取解码器信息（异步方式）
         final activeDecoder = await getActiveDecoder();
+        if (superseded()) return;
         SystemResourceMonitor().setActiveDecoder(activeDecoder);
         debugPrint('当前视频解码器: $activeDecoder');
 
@@ -714,12 +737,13 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
             debugPrint('检测到使用软解但硬件解码已启用，尝试强制启用硬件解码...');
             // 延迟执行以避免干扰视频初始化
             Future.delayed(const Duration(seconds: 2), () async {
-              await forceEnableHardwareDecoder();
+              if (!superseded()) await forceEnableHardwareDecoder();
             });
           }
         }
       }
 
+      stage = _SetupStage.subtitles;
       // 优先选择中文相关的字幕轨道，根据程序语言设置决定优先级
       if (player.mediaInfo.subtitle != null) {
         final subtitles = player.mediaInfo.subtitle!;
@@ -841,6 +865,7 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
 
       //debugPrint('7. 更新视频状态...');
       // 更新状态
+      if (superseded()) return;
       _currentVideoPath = videoPath;
       _danmakuOverlayKey = 'video_${videoPath.hashCode}'; // 为每个视频生成唯一的稳定key
 
@@ -868,8 +893,10 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
       bool isEmbyStream = videoPath.startsWith('emby://');
       if (isJellyfinStream || isEmbyStream) {
         await _initializeWatchHistory(videoPath);
+        if (superseded()) return;
       }
 
+      stage = _SetupStage.resume;
       // 获取上次播放位置
       final lastPosition = await _getVideoPosition(
         videoPath,
@@ -879,6 +906,8 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
         'VideoPlayerState: lastPosition for $videoPath = $lastPosition (raw value from _getVideoPosition)',
       );
 
+      if (superseded()) return;
+      stage = _SetupStage.seek;
       // 如果有上次的播放位置，恢复播放位置
       if (lastPosition > 0) {
         //debugPrint('8. 恢复上次播放位置...');
@@ -901,6 +930,7 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
         // the first play command and leave the surface without a current frame
         // until the user seeks again.
         await player.seekAndWait(position: lastPosition);
+        if (superseded()) return;
         //  Bug-8-2 修复：player.seek() 只调用底层 API，不更新锚点字段，
         // 导致 Ticker 首帧锚定到 playbackTimeMs=0  弹幕从头播放 + 回弹。
         // 手动更新所有锚点字段，与 seekTo() 保持一致。
@@ -951,9 +981,12 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
       // }
       // notice: 前面还在初始化状态，后面会进入ready状态，在此时修改状态到play/pause不妥
 
+      if (superseded()) return;
+      stage = _SetupStage.history;
       // 对于非流媒体，在获取播放位置后初始化观看记录
       if (!isJellyfinStream && !isEmbyStream) {
         await _initializeWatchHistory(videoPath);
+        if (superseded()) return;
       }
 
       // Streaming servers provide external subtitle tracks independently of
@@ -1025,6 +1058,8 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
         }
       }
 
+      if (superseded()) return;
+      stage = _SetupStage.danmaku;
       //debugPrint('10. 开始识别视频和加载弹幕...');
       Future<void> loadInitialDanmaku() async {
         final danmakuLoadGeneration = _playbackGeneration;
@@ -1173,15 +1208,11 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
         if (player.state == PlaybackState.playing) {
           unawaited(player.pauseDirectly());
         }
-        if (_isDisposed || initializationGeneration != _playbackGeneration) {
-          return;
-        }
+        if (superseded()) return;
         final gateToken = _beginDfmStartupGate();
         _setStatus(PlayerStatus.loading, message: '正在预热弹幕字形...');
         final prewarmReady = await _waitForDfmStartupGate(gateToken);
-        if (_isDisposed || initializationGeneration != _playbackGeneration) {
-          return;
-        }
+        if (superseded()) return;
         if (prewarmReady) {
           // Keep the final completion marker visible for at least one frame
           // before the loading layer gives way to playback.
@@ -1189,6 +1220,7 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
         }
       }
 
+      if (superseded()) return;
       if (forceDfmDanmakuBeforePlayback) {
         _finishDfmStartupMessage(successful: _danmakuList.isNotEmpty);
       }
@@ -1199,6 +1231,7 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
 
       //debugPrint('11. 设置准备就绪状态...');
       // 设置状态为准备就绪
+      stage = _SetupStage.ready;
       _setStatus(PlayerStatus.ready, message: '准备就绪');
 
       // 新视频加载后应用超分辨率/CRT 等设置（避免播放中切换导致卡顿）
@@ -1237,6 +1270,7 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
         }
       }
 
+      if (superseded()) return;
       //debugPrint('12. 设置最终播放状态 (在可能的横屏切换之后)...');
       if (lastPosition == 0) {
         // 从头播放
@@ -1286,6 +1320,7 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
 
       // 等待一小段时间确保播放器状态稳定
       await Future.delayed(const Duration(milliseconds: 300));
+      if (superseded()) return;
 
       // 应用保存的播放速度设置
       if (hasVideo && _playbackRate != 1.0) {
@@ -1321,11 +1356,16 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
         // _status 为 ready 时：play() 异步尚未完成，不干预，让底层自然过渡到播放。
         // 若底层最终未进入播放，Ticker 的异常检测会捕获并设置 error 状态。
       }
-    } catch (e) {
-      if (_isDisposed || initializationGeneration != _playbackGeneration) {
-        return;
-      }
-      //debugPrint('初始化视频播放器时出错: $e');
+    } catch (e, stack) {
+      if (superseded()) return;
+      // FormatException can include the entire input, including remote URLs.
+      final detail = e is FormatException ? e.message : e.toString();
+      final safeDetail = detail.contains('://') ? '[URL omitted]' : detail;
+      debugPrint(
+        '[PlayerSetup] failed stage=${stage.name} kernel=${player.getPlayerKernelName()} '
+        'attempt=${allowAutomaticRetry ? 1 : 2} error=${e.runtimeType}: '
+        '$safeDetail\n$stack',
+      );
       if (kIsWeb) {
         final errorText = e.toString();
         final bool isUnsupportedFormat = e is PlatformException &&
@@ -1342,16 +1382,13 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
           return;
         }
       }
-      if (mediaPrepareStarted && !mediaPrepareCompleted) {
+      if (stage == _SetupStage.prepare) {
         final detail = preferredPlaybackErrorDetail(
           specificError: player.mediaInfo.specificErrorMessage,
           mediaLoadError: player.mediaLoadError,
           fallback: e,
         );
         final message = '播放器打开媒体失败: $detail';
-        debugPrint(
-          '[VideoPlayerState] Media prepare failed for $videoPath: $detail',
-        );
         _error = message;
         _setStatus(PlayerStatus.error, message: message);
         _notifySeriousPlaybackErrorAfterFrame(
@@ -1360,9 +1397,56 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
         return;
       }
       _error = '初始化视频播放器时出错: $e';
-      _setStatus(PlayerStatus.error, message: '播放器初始化失败');
-      // 尝试恢复
-      _tryRecoverFromError();
+      // Keep the path for an explicit kernel swap. Never restart a video
+      // because an optional step failed after playback already began.
+      final retry = allowAutomaticRetry && stage != _SetupStage.ready;
+      _currentVideoPath = videoPath;
+      _setStatus(
+        PlayerStatus.error,
+        message: retry ? '播放器初始化失败，正在重试' : '播放器初始化失败',
+      );
+      if (superseded() || _status != PlayerStatus.error) return;
+      try {
+        if (globals.isMobilePlatform) {
+          await ScreenOrientationManager.instance.resetOrientation();
+          if (superseded() || _status != PlayerStatus.error) return;
+        }
+        if (player.state != PlaybackState.stopped) {
+          player.state = PlaybackState.stopped;
+        }
+      } catch (cleanupError, cleanupStack) {
+        debugPrint(
+          '[PlayerSetup] cleanup failed: ${cleanupError.runtimeType}\n$cleanupStack',
+        );
+      }
+      if (superseded() || _status != PlayerStatus.error) return;
+      if (!retry) {
+        _requestPlaybackErrorDialog();
+        return;
+      }
+      await Future<void>.delayed(const Duration(seconds: 1));
+      if (superseded() ||
+          _status != PlayerStatus.error ||
+          _currentVideoPath != videoPath) {
+        return;
+      }
+      await initializePlayer(
+        videoPath,
+        historyItem: historyItem,
+        historyFilePath: historyFilePath,
+        actualPlayUrl: actualPlayUrl,
+        playbackSession: playbackSession,
+        embyTrackSelection: embyTrackSelection,
+        playbackDetailContext: resolvedDetailContext,
+        mediaLibraryScope: mediaLibraryScope,
+        restartCompleted: restartCompleted,
+        mediaKey: mediaKey,
+        resetManualDanmakuOffset: false,
+        preserveEmbyAccountKey: preserveEmbyAccountKey,
+        manualMatchHandled: manualMatchHandled,
+        episodeFileSelectionHandled: true,
+        allowAutomaticRetry: false,
+      );
     }
   }
 
