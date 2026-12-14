@@ -3,6 +3,7 @@
 #include <optional>
 
 #include "clipboard_image.h"
+#include "launch_at_login.h"
 #include "flutter/generated_plugin_registrant.h"
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -27,6 +28,7 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
   RegisterClipboardImageChannel(flutter_controller_->engine()->messenger());
+  RegisterLaunchAtLoginChannel(flutter_controller_->engine()->messenger());
   HWND flutter_view = flutter_controller_->view()->GetNativeWindow();
   SetChildContent(flutter_view);
   windows_native_video_plugin_ = std::make_unique<WindowsNativeVideoPlugin>(

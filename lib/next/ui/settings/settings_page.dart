@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart' show InputDecoration, TextField;
 import 'package:flutter/widgets.dart';
+import 'package:nipaplay/settings/launch_at_login_setting.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/tvos_remote_text_input_scope.dart';
 
 import '../data/settings_data.dart';
@@ -214,6 +215,20 @@ class _SettingsPageState extends State<SettingsPage> implements SettingsDebug {
         if (!_more.remove(s)) _more.add(s);
       });
 
+  Widget _launchAtLogin() => LaunchAtLoginSetting(
+        builder: (enabled, failed, onChanged) => SettingsRow(
+          title: '开机自启',
+          subtitle: failed
+              ? '无法访问启动快捷方式，请检查 Windows 启动文件夹'
+              : '登录 Windows 后自动启动 NipaPlay',
+          trailing: NextToggle(
+            label: '开机自启',
+            value: enabled,
+            onChanged: onChanged,
+          ),
+        ),
+      );
+
   Widget _body(SettingsSection section) {
     final model = _model!;
     final data = model.data;
@@ -308,7 +323,12 @@ class _SettingsPageState extends State<SettingsPage> implements SettingsDebug {
           model: model,
           more: _isMore(section),
           onMore: () => _toggleMore(section),
-          highlight: _highlight),
+          highlight: _highlight,
+          extra: {
+            if (section == SettingsSection.general &&
+                LaunchAtLoginSetting.supported)
+              '': [_launchAtLogin()],
+          }),
     };
   }
 
@@ -335,6 +355,9 @@ class _SettingsPageState extends State<SettingsPage> implements SettingsDebug {
         for (final k in HostKey.values)
           if (k.words.contains(q) || k.title.toLowerCase().contains(q)) k
     ];
+    final showLaunchAtLogin = LaunchAtLoginSetting.supported &&
+        '开机自启 开机启动 自动启动 登录 windows 启动项 launch at login'.contains(q);
+    if (showLaunchAtLogin) found.putIfAbsent(SettingsSection.general, () => []);
     if (places.isEmpty && found.isEmpty && keys.isEmpty) {
       return Padding(
         padding: const EdgeInsets.only(top: 8),
@@ -357,6 +380,8 @@ class _SettingsPageState extends State<SettingsPage> implements SettingsDebug {
           SettingsCard(title: section.title, children: [
             for (final s in found[section] ?? const <UiSetting>[])
               RegistryRow(key: ValueKey(s.key), setting: s, model: model),
+            if (showLaunchAtLogin && section == SettingsSection.general)
+              _launchAtLogin(),
             for (final k in keys)
               if (k.section == section) HostKeyRow(keys: _keys!, which: k),
           ]),

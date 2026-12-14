@@ -318,6 +318,7 @@ Section "Uninstall"
   
   ; 删除快捷方式
   Delete "$DESKTOP\NipaPlay.lnk"
+  Delete "$SMSTARTUP\NipaPlay (Login).lnk"
   Delete "$SMPROGRAMS\NipaPlay\NipaPlay.lnk"
   Delete "$SMPROGRAMS\NipaPlay\卸载 NipaPlay.lnk"
   RMDir "$SMPROGRAMS\NipaPlay"

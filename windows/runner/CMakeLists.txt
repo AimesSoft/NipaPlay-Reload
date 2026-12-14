@@ -8,6 +8,7 @@ project(runner LANGUAGES CXX)
 # Any new source files that you add to the application should be added here.
 add_executable(${BINARY_NAME} WIN32
   "clipboard_image.cpp"
+  "launch_at_login.cpp"
   "flutter_window.cpp"
   "main.cpp"
   "utils.cpp"
@@ -43,7 +44,7 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")
 target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app)
 target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib")
 target_link_libraries(${BINARY_NAME} PRIVATE "comctl32.lib")
-target_link_libraries(${BINARY_NAME} PRIVATE "gdiplus.lib" "ole32.lib")
+target_link_libraries(${BINARY_NAME} PRIVATE "gdiplus.lib" "ole32.lib" "shell32.lib" "uuid.lib")
 target_link_libraries(${BINARY_NAME} PRIVATE
   "${CMAKE_BINARY_DIR}/libmpv/libmpv.dll.a"
   "opengl32.lib"

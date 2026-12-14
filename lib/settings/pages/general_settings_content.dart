@@ -10,6 +10,7 @@ import 'package:nipaplay/services/desktop_player_window_service.dart';
 import 'package:nipaplay/services/desktop_startup_window_preferences.dart';
 import 'package:nipaplay/settings/adaptive_settings_widgets.dart';
 import 'package:nipaplay/settings/common_setting_tiles.dart';
+import 'package:nipaplay/settings/launch_at_login_setting.dart';
 import 'package:nipaplay/themes/cupertino/cupertino_adaptive_platform_ui.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/blur_dialog.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/blur_dropdown.dart';
@@ -98,6 +99,31 @@ class _GeneralSettingsContentState extends State<GeneralSettingsContent> {
               },
               dropdownKey: _desktopExitBehaviorDropdownKey,
             ),
+            if (LaunchAtLoginSetting.supported)
+              LaunchAtLoginSetting(
+                builder: (enabled, failed, onChanged) =>
+                    AdaptiveSettingsTile<bool>.toggle(
+                  title: _text(context, '开机自启', '開機自啟', 'Launch at login'),
+                  subtitle: failed
+                      ? _text(
+                          context,
+                          '无法访问启动快捷方式，请检查 Windows 启动文件夹',
+                          '無法存取啟動捷徑，請檢查 Windows 啟動資料夾',
+                          'Cannot access the shortcut. Check the Windows Startup folder.',
+                        )
+                      : _text(
+                          context,
+                          '登录 Windows 后自动启动 NipaPlay',
+                          '登入 Windows 後自動啟動 NipaPlay',
+                          'Start NipaPlay when you sign in to Windows.',
+                        ),
+                  icon: Ionicons.power_outline,
+                  phoneIcon: cupertino.CupertinoIcons.power,
+                  enabled: onChanged != null,
+                  value: enabled,
+                  onChanged: onChanged ?? (_) {},
+                ),
+              ),
             AdaptiveSettingsTile<DesktopStartupWindowState>.dropdown(
               title: _text(
                 context,
