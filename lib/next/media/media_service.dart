@@ -2,12 +2,12 @@ import 'dart:async';
 import 'management.dart' show associationImpact, associationPlan;
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math' as math;
 
-import 'package:crypto/crypto.dart';
 import 'package:nipa_harness/nipa_harness.dart';
 import 'package:path/path.dart' as p;
 
+import '../../utils/dart_file_head.dart'
+    if (dart.library.ui) '../../utils/file_hash.dart' show computeFileHeadMd5;
 import 'classic_metadata_port.dart';
 import 'projection.dart';
 import 'media_probe.dart';
@@ -310,16 +310,16 @@ final class MediaService {
   Future<JsonMap> probe(String locator,
       {bool includeDuration = true, Future<void>? stopRequested}) async {
     try {
+      var stopped = false;
+      if (stopRequested != null) {
+        unawaited(stopRequested.then((_) => stopped = true));
+      }
       final path = await authorizedPath(locator);
       final file = File(path);
       final before = await file.stat();
-      final stream = await file.open();
-      final List<int> bytes;
-      try {
-        bytes = await stream.read(math.min(before.size, 16 * 1024 * 1024));
-      } finally {
-        await stream.close();
-      }
+      if (stopped) throw const Failure(FailureCode.unavailable, 'Probe stopped.');
+      final hash = await computeFileHeadMd5(path, stat: before);
+      if (stopped) throw const Failure(FailureCode.unavailable, 'Probe stopped.');
       final info = !includeDuration
           ? <String, Object?>{}
           : durationProbe == probeMediaDuration
@@ -333,7 +333,7 @@ final class MediaService {
       return {
         'size': after.size,
         'modifiedAt': after.modified.toUtc().toIso8601String(),
-        'headMd5': md5.convert(bytes).toString(),
+        'headMd5': hash,
         'durationMs': info['durationMs'],
         if (info.containsKey('technical')) 'technical': info['technical'],
         if (info.containsKey('subtitles')) 'subtitles': info['subtitles'],

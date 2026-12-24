@@ -312,9 +312,33 @@ List<StateView> publicStateViews(
     required MeshDeviceSource mesh,
     required StateSources sources}) {
   final db = media.store.database;
+  const bindingSql =
+      'SELECT b.id AS bindingId,b.entity_id AS entityId,b.object_id AS objectId,'
+      'o.provider,o.object_type AS objectType,o.external_id AS externalId,o.scope,'
+      'b.scope AS episodeScope,b.relation,b.status,b.source,b.bound_by AS boundBy,b.revision,'
+      'b.invocation_id AS invocationId,b.job_id AS jobId,b.created_at AS createdAt '
+      'FROM media_bindings b JOIN media_external_objects o ON o.id=b.object_id';
+  JsonMap binding(JsonMap row) =>
+      {...row, 'episodeScope': decodeMediaJson(row['episodeScope'])};
+  Future<Map<Object?, List<JsonMap>>> pageBindings(
+      List<JsonMap> rows, String? key) async {
+    final grouped = <Object?, List<JsonMap>>{};
+    if (key == null || rows.isEmpty) return grouped;
+    final ids = {for (final row in rows) row[key]}.toList();
+    final slice = Slicer();
+    for (final row in await db.rawQuery(
+        '$bindingSql WHERE b.entity_id IN (SELECT value FROM json_each(?)) ORDER BY b.id',
+        [jsonEncode(ids)])) {
+      (grouped[row['entityId']] ??= []).add(binding(row));
+      await slice();
+    }
+    return grouped;
+  }
+
   StateView sql(
           String name, String description, ObjectSchema fields, String query,
           {Future<JsonMap> Function(JsonMap)? transform,
+          String? bindingKey,
           Map<String, StateRelation> relations = const {}}) =>
       StateView(
           name: name,
@@ -326,9 +350,14 @@ List<StateView> publicStateViews(
             final rows =
                 await db.rawQuery('$query LIMIT ? OFFSET ?', [limit, offset]);
             if (transform == null) return rows;
+            final groups = await pageBindings(rows, bindingKey);
             final slice = Slicer(), result = <JsonMap>[];
             for (final row in rows) {
-              result.add(await transform(row));
+              final value = await transform(row);
+              if (bindingKey != null) {
+                value['bindings'] = groups[row[bindingKey]] ?? const <JsonMap>[];
+              }
+              result.add(value);
               await slice();
             }
             return result;
@@ -394,19 +423,6 @@ List<StateView> publicStateViews(
     };
   }
 
-  const bindingSql =
-      'SELECT b.id AS bindingId,b.entity_id AS entityId,b.object_id AS objectId,'
-      'o.provider,o.object_type AS objectType,o.external_id AS externalId,o.scope,'
-      'b.scope AS episodeScope,b.relation,b.status,b.source,b.bound_by AS boundBy,b.revision,'
-      'b.invocation_id AS invocationId,b.job_id AS jobId,b.created_at AS createdAt '
-      'FROM media_bindings b JOIN media_external_objects o ON o.id=b.object_id';
-  JsonMap binding(JsonMap row) =>
-      {...row, 'episodeScope': decodeMediaJson(row['episodeScope'])};
-  Future<List<JsonMap>> bindings(String id) async => [
-        for (final row in await db
-            .rawQuery('$bindingSql WHERE b.entity_id=? ORDER BY b.id', [id]))
-          binding(row)
-      ];
   final entities = ObjectSchema({
     'id': _id,
     'parentId': _id,
@@ -446,7 +462,6 @@ List<StateView> publicStateViews(
       ...row,
       ...attrs,
       'title': (metadata['fields'] as Map)['title'] ?? attrs['title'],
-      'bindings': await bindings(row['id'] as String),
       'metadataView': metadata,
       'metadata': [
         for (final field in values.keys)
@@ -472,6 +487,7 @@ List<StateView> publicStateViews(
         entities,
         'SELECT id,parent_id AS parentId,kind,revision,attributes FROM media_entities ORDER BY id',
         transform: entity,
+        bindingKey: 'id',
         relations: {
           'bindings': const StateRelation('media.bindings', 'id', 'entityId'),
           'locations': const StateRelation('library.files', 'id', 'fileId')
@@ -511,13 +527,14 @@ List<StateView> publicStateViews(
         entities,
         workQuery,
         transform: entity,
+        bindingKey: 'id',
         relations: {
           'seasons': const StateRelation('library.seasons', 'id', 'workId'),
           'episodes': const StateRelation('library.episodes', 'id', 'workId'),
           'files': const StateRelation('library.files', 'id', 'workId')
         }),
     sql('library.seasons', 'Next releases/seasons belonging to works.',
-        entities, releaseQuery, transform: entity, relations: {
+        entities, releaseQuery, transform: entity, bindingKey: 'id', relations: {
       'episodes': const StateRelation('library.episodes', 'id', 'releaseId')
     }),
     sql(
@@ -526,6 +543,7 @@ List<StateView> publicStateViews(
         entities,
         episodeQuery,
         transform: entity,
+        bindingKey: 'id',
         relations: {
           'files': const StateRelation('library.files', 'id', 'episodeId'),
           'bindings': const StateRelation('media.bindings', 'id', 'entityId')
@@ -562,6 +580,7 @@ List<StateView> publicStateViews(
             'FROM media_entities f LEFT JOIN media_locations l ON l.file_id=f.id '
             'LEFT JOIN media_file_episodes fe ON fe.file_id=f.id LEFT JOIN media_entities e ON e.id=fe.episode_id '
             'LEFT JOIN media_entities r ON r.id=e.parent_id WHERE f.kind=\'file\' ORDER BY f.id,l.id,fe.ordinal',
+        bindingKey: 'fileId',
         transform: (row) async {
       final locator = row['locator'] as String?;
       var visible = true;
@@ -585,7 +604,6 @@ List<StateView> publicStateViews(
         'available': row['available'] == 1,
         'bindingRevision':
             decodeMediaJson(row['attributes'])['bindingRevision'],
-        'bindings': await bindings(row['fileId'] as String),
         'progress': watched == null ? null : progress(watched),
         'historyStatus': sources.history == null
             ? 'unavailable'

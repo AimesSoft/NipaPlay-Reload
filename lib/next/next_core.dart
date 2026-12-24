@@ -794,10 +794,19 @@ final class NextCore {
       );
       _startupIndexed = true;
     });
+    var firstCatalogueRun = true;
     startup.register('library', '媒体目录', () async {
       final library = uiData.meshLibrary!;
-      await library.start(background: false);
-      await library.rebuild();
+      if (firstCatalogueRun) {
+        firstCatalogueRun = false;
+        // The first home page may already be preparing this same catalogue.
+        // Both callers can join the worker's initial build and publication.
+        await library.prepareIndex();
+      } else {
+        // Recovery must recheck files even if only permissions changed.
+        await library.rebuild();
+      }
+      _startupPhase?.call('startup: Nipa mesh prepared');
       if (startup.active) library.startPolling();
       if (_televisionCatalogueLost && startup.active) {
         _televisionCatalogueLost = false;
@@ -831,6 +840,7 @@ final class NextCore {
           0) {
         uiData.notifyLibraryChanged();
       }
+      _startupPhase?.call('startup: Nipa indexers');
     } catch (error) {
       danmaku.sidecars.finishBulk(null, error: error);
       subtitles.finishBulk(null, error: error);
