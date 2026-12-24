@@ -71,4 +71,37 @@ void main() {
       expect(settings.skipMatching, isFalse);
     });
   });
+
+  test('remembered and plugin matches respect both selected sources', () {
+    for (final strategy in DanmakuAutoLoadStrategy.values) {
+      for (final handled in [true, false]) {
+        for (final episode in [true, false]) {
+          for (final skip in [true, false]) {
+            final plan = planDanmakuAutoLoad(
+                (strategy: strategy, skipMatching: skip),
+                hasEpisode: episode, matchHandled: handled);
+            final disabled = skip || strategy == DanmakuAutoLoadStrategy.manual;
+            final local = !disabled &&
+                [
+                  DanmakuAutoLoadStrategy.local,
+                  DanmakuAutoLoadStrategy.remoteAndLocal
+                ].contains(strategy);
+            final remote = !disabled &&
+                [
+                  DanmakuAutoLoadStrategy.remote,
+                  DanmakuAutoLoadStrategy.remoteAndLocal
+                ].contains(strategy);
+            final reason =
+                'strategy=$strategy handled=$handled episode=$episode skip=$skip';
+            expect(plan.local, local, reason: reason);
+            expect(plan.remote == DanmakuRemoteLoad.episode, remote && episode,
+                reason: reason);
+            expect(plan.remote == DanmakuRemoteLoad.recognize,
+                remote && !handled && !episode,
+                reason: reason);
+          }
+        }
+      }
+    }
+  });
 }

@@ -4,15 +4,21 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as path;
 
+import 'package:nipaplay/services/dandanplay_cache.dart';
+import 'package:nipaplay/services/dandanplay_comment_loader.dart';
 import 'package:nipaplay/utils/storage_service.dart';
 
-// Legacy payload parsing runs off the UI isolate; new entries have small sidecars.
+Future<Map<String, dynamic>> _readDanmakuFile(String filePath) async {
+  final data = jsonDecode(await io.File(filePath).readAsString());
+  return DandanplayCommentBatch.restore(data as Map<String, dynamic>);
+}
+
 Future<Map<String, dynamic>> _readLegacyDanmakuMetadata(String filePath) async {
-  final data = json.decode(await io.File(filePath).readAsString())
-      as Map<String, dynamic>;
+  final data = await _readDanmakuFile(filePath);
   return {
-    'timestamp': data['timestamp'] as int,
-    'animeId': data['animeId'] as int
+    'timestamp': data['timestamp'],
+    'animeId': data['animeId'],
+    'count': data['count'],
   };
 }
 
@@ -29,25 +35,76 @@ class DanmakuCacheManager {
   static bool _migrationAttempted = false;
 
   static Future<void> _diskOperation = Future.value();
+  static int _storageRevision = StorageService.storageRevision;
+
+  static void _checkStorage() {
+    final current = StorageService.storageRevision;
+    if (_storageRevision == current) return;
+    _storageRevision = current;
+    _memoryCache.clear();
+    _cachedDanmakuDir = null;
+    _directoryInitialization = null;
+    _migrationAttempted = false;
+  }
 
   static Future<T> _serialized<T>(Future<T> Function() operation) {
-    final result = _diskOperation.then((_) => operation());
+    final result = _diskOperation.then((_) {
+      _checkStorage();
+      return operation();
+    });
     _diskOperation =
         result.then<void>((_) {}, onError: (Object _, StackTrace __) {});
     return result;
   }
 
-  static Future<bool> isCacheValid(String episodeId) =>
-      _serialized(() => _isCacheValid(episodeId));
+  static Future<bool> isCacheValid(String episodeId) async =>
+      await cachedCount(episodeId) != null;
+
+  /// A zero count means the service returned an empty pool. A null count
+  /// means there is no current cache for this provider and conversion mode.
+  static Future<int?> cachedCount(String episodeId) => _serialized(() async {
+        final scope = await DandanplayCommentScope.current();
+        final data = await _freshMetadata(scope.key(episodeId));
+        return data?['count'] as int?;
+      });
+
   /// 读取缓存的弹幕。默认只返回仍在新鲜期内的缓存；[allowExpired] 为 true
   /// 时也返回已过新鲜期但尚未清理的缓存，供联网失败时回退。
-  static Future<List<dynamic>?> getDanmakuFromCache(String episodeId,
-          {bool allowExpired = false}) =>
-      _serialized(
-          () => _getDanmakuFromCache(episodeId, allowExpired: allowExpired));
+  static Future<List<dynamic>?> getDanmakuFromCache(
+    String episodeId, {
+    bool allowExpired = false,
+    DandanplayCommentScope? scope,
+  }) =>
+      _serialized(() async {
+        final selection = scope ?? await DandanplayCommentScope.current();
+        return _getDanmakuFromCache(selection.key(episodeId),
+            allowExpired: allowExpired);
+      });
+
   static Future<void> saveDanmakuToCache(
-          String episodeId, int animeId, List<dynamic> comments) =>
-      _serialized(() => _saveDanmakuToCache(episodeId, animeId, comments));
+    String episodeId,
+    int animeId,
+    List<dynamic> comments,
+  ) =>
+      _serialized(() async {
+        if (kIsWeb) return;
+        try {
+          final scope = await DandanplayCommentScope.current();
+          final batch =
+              await DandanplayCommentBatch.fromRows(comments, animeId);
+          await _savePrepared(scope.key(episodeId), batch);
+        } catch (error) {
+          debugPrint('准备弹幕缓存失败 (${error.runtimeType})');
+        }
+      });
+
+  static Future<void> savePrepared(
+    String episodeId,
+    DandanplayCommentBatch batch,
+    DandanplayCommentScope scope,
+  ) =>
+      _serialized(() => _savePrepared(scope.key(episodeId), batch));
+
   static Future<void>? _cleanup;
   static Future<void> clearExpiredCache() async {
     final cleanup = _cleanup ??= _clearExpiredCache();
@@ -59,25 +116,30 @@ class DanmakuCacheManager {
   }
 
   static Future<void> clearAllCache() => _serialized(_clearAllCache);
-  static Future<T> maintainRecoverableCache<T>(Future<T> Function() operation) =>
+  static Future<T> maintainRecoverableCache<T>(
+          Future<T> Function() operation) =>
       _serialized(() async {
         final result = await operation();
         _memoryCache.clear();
         return result;
       });
 
-  static Duration _cacheAge(Map<String, dynamic> data) => DateTime.now()
-      .difference(DateTime.fromMillisecondsSinceEpoch(data['timestamp'] as int));
+  static Duration _cacheAge(Map<String, dynamic> data) =>
+      DateTime.now().difference(
+          DateTime.fromMillisecondsSinceEpoch(data['timestamp'] as int));
 
   static bool _isFresh(Map<String, dynamic> data) {
     final cacheDuration = (data['animeId'] as int) < _oldAnimeThreshold
         ? _oldAnimeCacheDuration
         : _newAnimeCacheDuration;
-    return _cacheAge(data) < cacheDuration;
+    final age = _cacheAge(data);
+    return !age.isNegative && age < cacheDuration;
   }
 
-  static bool _isRetained(Map<String, dynamic> data) =>
-      _cacheAge(data) < _staleRetention;
+  static bool _isRetained(Map<String, dynamic> data) {
+    final age = _cacheAge(data);
+    return !age.isNegative && age < _staleRetention;
+  }
 
   static Future<void> _writeMetadata(
       io.File file, Map<String, dynamic> data) async {
@@ -85,14 +147,15 @@ class DanmakuCacheManager {
     await io.File('${file.path}.meta').writeAsString(json.encode({
       'timestamp': data['timestamp'],
       'animeId': data['animeId'],
+      'count': data['count'],
       'size': stat.size,
       'modified': stat.modified.microsecondsSinceEpoch,
     }));
   }
 
-  static Future<Map<String, dynamic>> _metadata(io.File file) async {
+  static Future<Map<String, dynamic>?> _readSidecar(
+      io.File file, io.FileStat stat) async {
     final meta = io.File('${file.path}.meta');
-    final stat = await file.stat();
     try {
       final data =
           json.decode(await meta.readAsString()) as Map<String, dynamic>;
@@ -103,6 +166,12 @@ class DanmakuCacheManager {
     } catch (_) {
       /* Old or interrupted writes are migrated from their payload. */
     }
+    return null;
+  }
+
+  static Future<Map<String, dynamic>> _metadata(io.File file) async {
+    final meta = await _readSidecar(file, await file.stat());
+    if (meta != null && meta['count'] is int) return meta;
     final data = await compute(_readLegacyDanmakuMetadata, file.path);
     try {
       await _writeMetadata(file, data);
@@ -112,24 +181,32 @@ class DanmakuCacheManager {
 
   static Future<io.Directory>? _directoryInitialization;
   static Future<io.Directory> _getDanmakuCacheDirectory() async {
-    if (_cachedDanmakuDir != null) return _cachedDanmakuDir!;
+    _checkStorage();
+    final cached = _cachedDanmakuDir;
+    if (cached != null && await cached.exists()) return cached;
     final pending = _directoryInitialization ??= _initializeDirectory();
     try {
       return await pending;
     } finally {
-      if (identical(_directoryInitialization, pending))
+      if (identical(_directoryInitialization, pending)) {
         _directoryInitialization = null;
+      }
     }
   }
 
   static Future<io.Directory> _initializeDirectory() async {
+    final revision = StorageService.storageRevision;
     final cacheRoot = await StorageService.getCacheDirectory();
     final danmakuDir = io.Directory('${cacheRoot.path}/danmaku');
     if (!await danmakuDir.exists()) {
       await danmakuDir.create(recursive: true);
     }
-    await _migrateLegacyCacheIfNeeded(danmakuDir);
-    _cachedDanmakuDir = danmakuDir;
+    if (revision == StorageService.storageRevision) {
+      await _migrateLegacyCacheIfNeeded(danmakuDir);
+      if (revision == StorageService.storageRevision) {
+        _cachedDanmakuDir = danmakuDir;
+      }
+    }
     return danmakuDir;
   }
 
@@ -180,154 +257,104 @@ class DanmakuCacheManager {
     }
   }
 
-  static Future<bool> _isCacheValid(String episodeId) async {
-    try {
-      //////debugPrint('检查缓存有效性: $episodeId');
-      // 首先检查内存缓存
-      if (_memoryCache.containsKey(episodeId)) {
-        //////debugPrint('找到内存缓存');
-        final cacheData = _memoryCache[episodeId]!;
-        final timestamp = cacheData['timestamp'] as int;
-        final animeId = cacheData['animeId'] as int;
-        final cacheTime = DateTime.fromMillisecondsSinceEpoch(timestamp);
-        final now = DateTime.now();
+  // Keep recently replayed episodes in memory. Oversized episodes are
+  // available on disk without pushing every smaller episode out of the cache.
+  static const _maxEpisodes = 8;
+  static const _maxComments = 40000;
 
-        final cacheDuration = animeId < _oldAnimeThreshold
-            ? _oldAnimeCacheDuration
-            : _newAnimeCacheDuration;
-
-        final isValid = now.difference(cacheTime) < cacheDuration;
-        //////debugPrint('内存缓存${isValid ? '有效' : '已过期'}');
-        return isValid;
-      }
-
-      final file = io.File(await _getCacheFilePath(episodeId));
-      if (!await file.exists()) {
-        //////debugPrint('缓存文件不存在');
-        return false;
-      }
-
-      //////debugPrint('找到文件缓存');
-      final jsonData = json.decode(await file.readAsString());
-      final timestamp = jsonData['timestamp'] as int;
-      final animeId = jsonData['animeId'] as int;
-      final cacheTime = DateTime.fromMillisecondsSinceEpoch(timestamp);
-      final now = DateTime.now();
-
-      final cacheDuration = animeId < _oldAnimeThreshold
-          ? _oldAnimeCacheDuration
-          : _newAnimeCacheDuration;
-
-      final isValid = now.difference(cacheTime) < cacheDuration;
-      if (isValid) {
-        //////debugPrint('文件缓存有效，保存到内存缓存');
-        _memoryCache[episodeId] = jsonData;
-      } else {
-        //////debugPrint('文件缓存已过期');
-      }
-      return isValid;
-    } catch (e) {
-      //////debugPrint('检查缓存有效性时出错: $e');
-      return false;
+  static void _remember(String key, Map<String, dynamic> data) {
+    _memoryCache.remove(key);
+    final count = data['count'] as int;
+    if (count > _maxComments) return;
+    _memoryCache[key] = data;
+    var rows = _memoryCache.values.fold<int>(
+      0,
+      (sum, entry) => sum + (entry['count'] as int),
+    );
+    while (_memoryCache.length > _maxEpisodes || rows > _maxComments) {
+      final oldest = _memoryCache.remove(_memoryCache.keys.first)!;
+      rows -= oldest['count'] as int;
     }
   }
 
-  static Future<void> _saveDanmakuToCache(
-      String episodeId, int animeId, List<dynamic> comments) async {
-    if (kIsWeb) return;
-    try {
-      // 去除重复弹幕
-      final uniqueComments = _removeDuplicateDanmaku(comments);
-
-      final jsonData = {
-        'timestamp': DateTime.now().millisecondsSinceEpoch,
-        'animeId': animeId,
-        'comments': uniqueComments,
-        'count': uniqueComments.length
-      };
-
-      // 保存到内存缓存
-      _memoryCache[episodeId] = jsonData;
-
-      // 异步保存到文件
-      final file = io.File(await _getCacheFilePath(episodeId));
-      await file.writeAsString(json.encode(jsonData));
-      await _writeMetadata(file, jsonData);
-    } catch (e) {
-      //////debugPrint('保存弹幕缓存失败: $e');
-    }
-  }
-
-  static Future<List<dynamic>?> _getDanmakuFromCache(String episodeId,
-      {bool allowExpired = false}) async {
+  static Future<Map<String, dynamic>?> _freshMetadata(String key) async {
     if (kIsWeb) return null;
     try {
-      //////debugPrint('尝试从缓存获取弹幕: $episodeId');
-      // 首先检查内存缓存
-      if (_memoryCache.containsKey(episodeId)) {
-        //////debugPrint('从内存缓存获取弹幕');
-        final cacheData = _memoryCache[episodeId]!;
-        if (_isFresh(cacheData) || (allowExpired && _isRetained(cacheData))) {
-          final comments = cacheData['comments'] as List<dynamic>;
-          // 对内存缓存中的数据也进行去重
-          final uniqueComments = _removeDuplicateDanmaku(comments);
-          //////debugPrint('内存缓存有效，返回 ${uniqueComments.length} 条弹幕');
-          return uniqueComments;
-        } else {
-          //////debugPrint('内存缓存已过期，移除');
-          _memoryCache.remove(episodeId);
-        }
-      }
-
-      final file = io.File(await _getCacheFilePath(episodeId));
-      if (allowExpired) {
-        if (!await file.exists()) return null;
-      } else if (!await _isCacheValid(episodeId)) {
-        //////debugPrint('缓存无效');
-        return null;
-      }
-
-      //////debugPrint('从文件缓存获取弹幕');
-      final jsonData =
-          _memoryCache[episodeId] ?? json.decode(await file.readAsString());
-      if (allowExpired && !_isRetained(jsonData)) return null;
-      final comments = jsonData['comments'] as List<dynamic>;
-      // 去除重复弹幕
-      final uniqueComments = _removeDuplicateDanmaku(comments);
-
-      // 更新内存缓存，确保后续读取一致
-      final updatedCacheData = {
-        'timestamp': jsonData['timestamp'],
-        'animeId': jsonData['animeId'],
-        'comments': uniqueComments,
-        'count': uniqueComments.length
-      };
-      _memoryCache[episodeId] = updatedCacheData;
-
-      //////debugPrint('返回 ${uniqueComments.length} 条弹幕');
-      return uniqueComments;
-    } catch (e) {
-      //////debugPrint('从缓存获取弹幕时出错: $e');
+      final cached = _memoryCache[key];
+      if (cached != null) return _isFresh(cached) ? cached : null;
+      final file = io.File(await _getCacheFilePath(key));
+      if (!await file.exists()) return null;
+      final data = await _metadata(file);
+      return _isFresh(data) ? data : null;
+    } catch (_) {
       return null;
     }
   }
 
-  /// 去除重复的弹幕
-  static List<dynamic> _removeDuplicateDanmaku(List<dynamic> comments) {
-    final seen = <String>{};
-    final uniqueComments = <dynamic>[];
-
-    for (final comment in comments) {
-      // 将弹幕转换为唯一字符串表示，用于去重
-      final key =
-          '${comment['time']}_${comment['content']}_${comment['type']}_${comment['color']}';
-      if (!seen.contains(key)) {
-        seen.add(key);
-        uniqueComments.add(comment);
+  static Future<void> _savePrepared(
+    String key,
+    DandanplayCommentBatch batch,
+  ) async {
+    if (kIsWeb || batch.bytes == null) return;
+    _remember(key, batch.data);
+    io.File? staging;
+    try {
+      final file = io.File(await _getCacheFilePath(key));
+      // A failed write must not truncate a known-good offline copy.
+      staging = io.File('${file.path}.tmp');
+      await staging.writeAsBytes(batch.bytes!);
+      await staging.rename(file.path);
+      staging = null;
+      await _writeMetadata(file, batch.data);
+    } catch (error) {
+      debugPrint('保存弹幕缓存失败 (${error.runtimeType})');
+    } finally {
+      if (staging != null) {
+        try {
+          await staging.delete();
+        } on io.FileSystemException {
+          // A failed open may not have created the staging file.
+        }
       }
     }
+  }
 
-    return uniqueComments;
+  static Future<List<dynamic>?> _getDanmakuFromCache(
+    String key, {
+    required bool allowExpired,
+  }) async {
+    if (kIsWeb) return null;
+    bool usable(Map<String, dynamic> data) =>
+        allowExpired ? _isRetained(data) : _isFresh(data);
+    try {
+      final cached = _memoryCache.remove(key);
+      if (cached != null) {
+        if (_isRetained(cached)) _memoryCache[key] = cached;
+        return usable(cached) ? List<dynamic>.of(cached['comments']) : null;
+      }
+
+      final file = io.File(await _getCacheFilePath(key));
+      final stat = await file.stat();
+      if (stat.type != io.FileSystemEntityType.file) return null;
+      final meta = await _readSidecar(file, stat);
+      if (meta != null && !usable(meta)) return null;
+      final data = stat.size > 64 * 1024
+          ? await compute(_readDanmakuFile, file.path,
+              debugLabel: 'read-danmaku-cache')
+          : await _readDanmakuFile(file.path);
+      if (!usable(data)) return null;
+      if (meta?['count'] == null) {
+        try {
+          await _writeMetadata(file, data);
+        } on io.FileSystemException {
+          // A read-only cache is still useful for playback.
+        }
+      }
+      _remember(key, data);
+      return List<dynamic>.of(data['comments']);
+    } catch (_) {
+      return null;
+    }
   }
 
   static Future<void> _clearExpiredCache() async {
@@ -346,6 +373,8 @@ class DanmakuCacheManager {
           .toList();
 
       for (var file in files) {
+        if (_storageRevision != StorageService.storageRevision ||
+            _cachedDanmakuDir?.path != directory.path) break;
         if (file is io.File) {
           await _serialized(() async {
             if (!await file.exists()) return;
@@ -386,7 +415,9 @@ class DanmakuCacheManager {
         if (entity is io.File) {
           final fileName = path.basename(entity.path);
           if (fileName.startsWith(_cacheKeyPrefix) &&
-              (fileName.endsWith('.json') || fileName.endsWith('.json.meta'))) {
+              (fileName.endsWith('.json') ||
+                  fileName.endsWith('.json.meta') ||
+                  fileName.endsWith('.json.tmp'))) {
             try {
               await entity.delete();
             } catch (_) {

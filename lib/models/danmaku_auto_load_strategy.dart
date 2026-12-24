@@ -65,3 +65,30 @@ DanmakuAutoLoadSettings resolveDanmakuAutoLoadSettings({
     skipMatching: persistedSkipMatching ?? usesLegacyManualStrategy,
   );
 }
+
+/// A remembered episode avoids matching, but cannot turn on a source that
+/// the viewer excluded. Plugins that already matched (or declined a match)
+/// should not trigger another recognition dialog.
+enum DanmakuRemoteLoad { none, episode, recognize }
+
+({bool local, DanmakuRemoteLoad remote}) planDanmakuAutoLoad(
+  DanmakuAutoLoadSettings settings, {
+  required bool hasEpisode,
+  required bool matchHandled,
+}) {
+  if (settings.skipMatching ||
+      settings.strategy == DanmakuAutoLoadStrategy.manual) {
+    return (local: false, remote: DanmakuRemoteLoad.none);
+  }
+  final remote = settings.strategy == DanmakuAutoLoadStrategy.local
+      ? DanmakuRemoteLoad.none
+      : hasEpisode
+          ? DanmakuRemoteLoad.episode
+          : matchHandled
+              ? DanmakuRemoteLoad.none
+              : DanmakuRemoteLoad.recognize;
+  return (
+    local: settings.strategy != DanmakuAutoLoadStrategy.remote,
+    remote: remote,
+  );
+}

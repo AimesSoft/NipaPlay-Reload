@@ -80,6 +80,7 @@ class WatchHistoryAutoMatchHelper {
       debugPrint('[WatchHistoryAutoMatch] 开始自动匹配: ${item.filePath}');
       final videoInfo = await DanmakuMatchingService.instance.getVideoInfo(
         trimmedPath,
+        includeComments: false,
       );
       final matches = videoInfo['matches'];
 

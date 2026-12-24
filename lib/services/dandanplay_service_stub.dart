@@ -1,10 +1,11 @@
-import 'package:nipaplay/utils/dandanplay_comments.dart';
+import 'package:nipaplay/services/dandanplay_comment_loader.dart';
 import 'package:nipaplay/security/credential_store.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:nipaplay/services/dandanplay_http_client.dart' as http;
+import 'package:nipaplay/services/dandanplay_cache.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:nipaplay/constants/danmaku/mode.dart';
 import 'package:nipaplay/constants/settings_keys.dart';
@@ -14,13 +15,14 @@ import 'package:nipaplay/services/file_picker_service.dart';
 import 'package:nipaplay/services/web_remote_access_service.dart';
 import 'package:nipaplay/services/nipaplay_server_router.dart';
 
+typedef _WebApiRoute = ({String direct, String? relay});
+
 class DandanplayService {
   static const String appId = "nipaplayv1";
   static const String userAgent = "NipaPlay/1.0";
   static const String _linkedBangumiAccountKey =
       'dandanplay_linked_bangumi_account';
   static const String _loginTimestampKey = 'dandanplay_login_timestamp';
-  static const String _videoCacheKey = 'video_recognition_cache';
   static bool _isLoggedIn = false;
   static String? _userName;
   static String? _screenName;
@@ -28,26 +30,12 @@ class DandanplayService {
   static String? _appSecret;
   static Map<String, dynamic>? _linkedBangumiAccount;
   static int? _loginTimestamp;
-  static const String _animeSearchCacheKey = 'dandanplay_anime_search_cache';
-  static const Duration _animeSearchCacheDuration = Duration(days: 7);
-  static const Duration _emptyAnimeSearchCacheDuration = Duration(hours: 12);
-  static const Duration _unmatchedVideoCacheDuration = Duration(days: 3);
-  static const int _filenameFallbackVersion = 2;
-  static const int _animeSearchCacheMaxEntries = 300;
   static const Duration _bangumiDetailsCacheDuration = Duration(hours: 6);
   static const Duration _authorizedBangumiDetailsCacheDuration = Duration(
     minutes: 15,
   );
-  static final Map<String, List<Map<String, dynamic>>> _animeSearchMemoryCache =
-      {};
-  static final Map<String, DateTime> _animeSearchMemoryCacheTime = {};
-  static final Map<String, Future<List<Map<String, dynamic>>?>>
-      _animeSearchInFlight = {};
-  static final Map<int, Map<String, dynamic>> _bangumiDetailsMemoryCache = {};
-  static final Map<int, DateTime> _bangumiDetailsMemoryCacheTime = {};
-  static final Map<int, Future<Map<String, dynamic>>> _bangumiDetailsInFlight =
-      {};
-  static int _bangumiDetailsCacheEpoch = 0;
+  static final _matchCache = DandanplayMatchCache();
+  static final _details = DandanplayDetailsCache();
 
   static bool get isLoggedIn => _isLoggedIn;
   static String? get userName => _userName;
@@ -65,12 +53,10 @@ class DandanplayService {
   }
 
   static Future<bool> canAccessCurrentServer() async {
+    final route = await _ensureApiBaseUrl();
     final hasLocalToken = _token != null && _token!.isNotEmpty;
-    final usesLoggedInWebProxy =
-        _useWebApiProxy && _webApiBaseUrl?.isNotEmpty == true;
-    return !NetworkSettings.isDandanplayServiceUri(
-            Uri.parse(await getApiBaseUrl())) ||
-        (_isLoggedIn && (hasLocalToken || usesLoggedInWebProxy));
+    return !NetworkSettings.isDandanplayServiceUri(Uri.parse(route.direct)) ||
+        (_isLoggedIn && (hasLocalToken || route.relay != null));
   }
 
   static Future<void> ensureLoggedInForMatching() async {
@@ -101,11 +87,8 @@ class DandanplayService {
   }
 
   // Web版本API基础URL
-  static String _baseUrl = '';
   static String? _webApiBaseUrl;
-  static bool _webApiProbeCompleted = false;
-  static String? _lastWebApiCandidate;
-  static bool _useWebApiProxy = false;
+  static ({String? candidate, Future<_WebApiRoute> route})? _apiRoute;
 
   static Future<bool> _probeWebApiBaseUrl(String baseUrl) async {
     try {
@@ -122,7 +105,7 @@ class DandanplayService {
     return false;
   }
 
-  static Future<void> _ensureApiBaseUrl() async {
+  static Future<_WebApiRoute> _ensureApiBaseUrl() async {
     final explicitOverride = WebRemoteAccessService.resolveBaseUrlFromQuery();
     String? candidate = explicitOverride;
     if (candidate == null) {
@@ -130,41 +113,46 @@ class DandanplayService {
       candidate = WebRemoteAccessService.cachedBaseUrl ??
           WebRemoteAccessService.resolveBaseUrlFromOrigin();
     }
-    if (_webApiProbeCompleted && candidate == _lastWebApiCandidate) {
-      return;
+    final previous = _apiRoute;
+    if (previous != null && previous.candidate == candidate) {
+      return previous.route;
     }
-    _webApiProbeCompleted = true;
-    _lastWebApiCandidate = candidate;
-    _useWebApiProxy = false;
-    _webApiBaseUrl = null;
 
+    // Concurrent callers must wait for the probe, including the first page
+    // load when no direct URL is available yet.
+    final request = _resolveApiRoute(candidate, explicitOverride != null);
+    _apiRoute = (candidate: candidate, route: request);
+    _webApiBaseUrl = null;
+    try {
+      final result = await request;
+      if (identical(_apiRoute?.route, request)) {
+        _webApiBaseUrl = result.relay;
+      }
+      return result;
+    } catch (_) {
+      if (identical(_apiRoute?.route, request)) _apiRoute = null;
+      rethrow;
+    }
+  }
+
+  static Future<_WebApiRoute> _resolveApiRoute(
+    String? candidate,
+    bool explicit,
+  ) async {
+    String? relay;
     if (candidate != null && candidate.isNotEmpty) {
       if (await _probeWebApiBaseUrl(candidate)) {
-        _webApiBaseUrl = candidate;
-        _useWebApiProxy = true;
-      } else {
-        // 仅当显式传入地址时才作为直连弹弹play地址使用
-        if (explicitOverride != null) {
-          _baseUrl = candidate;
-        }
+        relay = candidate;
+      } else if (explicit) {
+        return (direct: candidate, relay: null);
       }
     }
-
-    if (_baseUrl.isEmpty || explicitOverride == null) {
-      // 自动模式下由路由器按 IP 归属地/可达性挑选主或备用网关。
-      _baseUrl = await NipaplayServerRouter.instance.effectiveServer();
-    }
+    final direct = await NipaplayServerRouter.instance.effectiveServer();
+    return (direct: direct, relay: relay);
   }
 
-  static Future<String?> _getWebApiBaseUrl() async {
-    await _ensureApiBaseUrl();
-    if (_useWebApiProxy &&
-        _webApiBaseUrl != null &&
-        _webApiBaseUrl!.isNotEmpty) {
-      return _webApiBaseUrl;
-    }
-    return null;
-  }
+  static Future<String?> _getWebApiBaseUrl() async =>
+      (await _ensureApiBaseUrl()).relay;
 
   static Future<void> initialize({bool renewToken = true}) async {
     // 从localStorage加载登录状态
@@ -188,7 +176,7 @@ class DandanplayService {
   }
 
   static Future<void> refreshWebApiBaseUrl({bool syncLogin = true}) async {
-    _webApiProbeCompleted = false;
+    _apiRoute = null;
     await _ensureApiBaseUrl();
     if (syncLogin) {
       final webApiBaseUrl = await _getWebApiBaseUrl();
@@ -205,7 +193,7 @@ class DandanplayService {
         Uri.parse('$webApiBaseUrl/api/dandanplay/login_status'),
       );
 
-      if (response.statusCode == 200) {
+      if (response.statusCode == 200 && _webApiBaseUrl == webApiBaseUrl) {
         final data = json.decode(response.body);
         await _updateLoginStatus(
           isLoggedIn: data['isLoggedIn'] == true,
@@ -260,10 +248,8 @@ class DandanplayService {
   }
 
   /// 获取当前弹弹play API基础URL（Web 版默认同源 `/api/`）
-  static Future<String> getApiBaseUrl() async {
-    await _ensureApiBaseUrl();
-    return _baseUrl;
-  }
+  static Future<String> getApiBaseUrl() async =>
+      (await _ensureApiBaseUrl()).direct;
 
   static Future<void> loadToken() async {
     final prefs = await SharedPreferences.getInstance();
@@ -321,204 +307,35 @@ class DandanplayService {
     await CredentialStore.instance.delete(prefs, 'dandanplay_token');
   }
 
-  static Future<Map<String, dynamic>?> getCachedVideoInfo(
-    String fileHash,
-  ) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final cache = prefs.getString(_videoCacheKey);
-      if (cache == null) return null;
-      final Map<String, dynamic> cacheMap = json.decode(cache);
-      if (!cacheMap.containsKey(fileHash)) return null;
-      final videoInfo = cacheMap[fileHash];
-      if (videoInfo is Map<String, dynamic>) {
-        if (videoInfo['isMatched'] == false) {
-          final fallbackVersion =
-              _tryParsePositiveInt(videoInfo['filenameFallbackVersion']) ?? 0;
-          if (fallbackVersion < _filenameFallbackVersion) {
-            cacheMap.remove(fileHash);
-            await prefs.setString(_videoCacheKey, json.encode(cacheMap));
-            return null;
-          }
-          final cachedAt = _tryParsePositiveInt(videoInfo['cachedAt']);
-          if (cachedAt != null) {
-            final age = DateTime.now().difference(
-              DateTime.fromMillisecondsSinceEpoch(cachedAt),
-            );
-            if (age > _unmatchedVideoCacheDuration) {
-              cacheMap.remove(fileHash);
-              await prefs.setString(_videoCacheKey, json.encode(cacheMap));
-              return null;
-            }
-          }
-        }
-        return Map<String, dynamic>.from(videoInfo);
-      }
-      return null;
-    } catch (_) {
-      return null;
-    }
-  }
+  static Future<Map<String, dynamic>?> getCachedVideoInfo(String fileHash) =>
+      _matchCache.video(fileHash);
 
   static Future<void> saveVideoInfoToCache(
     String fileHash,
     Map<String, dynamic> videoInfo,
-  ) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final cache = prefs.getString(_videoCacheKey);
-      Map<String, dynamic> cacheMap = {};
-      if (cache != null) {
-        cacheMap = Map<String, dynamic>.from(json.decode(cache));
-      }
-      cacheMap[fileHash] = videoInfo;
-      await prefs.setString(_videoCacheKey, json.encode(cacheMap));
-    } catch (_) {}
-  }
-
-  static String _normalizeAnimeSearchKeyword(String keyword) {
-    return keyword.trim().replaceAll(RegExp(r'\s+'), ' ');
-  }
-
-  static String _animeSearchCacheKeyFor(String baseUrl, String keyword) {
-    return '${baseUrl.trim()}|${_normalizeAnimeSearchKeyword(keyword).toLowerCase()}';
-  }
-
-  static bool _isAnimeSearchCacheFresh(DateTime cachedAt, int resultCount) {
-    final duration = resultCount == 0
-        ? _emptyAnimeSearchCacheDuration
-        : _animeSearchCacheDuration;
-    return DateTime.now().difference(cachedAt) < duration;
-  }
-
-  static Future<List<Map<String, dynamic>>?> _getCachedAnimeSearch(
-    String cacheKey,
-  ) async {
-    final memoryTime = _animeSearchMemoryCacheTime[cacheKey];
-    final memoryResults = _animeSearchMemoryCache[cacheKey];
-    if (memoryTime != null &&
-        memoryResults != null &&
-        _isAnimeSearchCacheFresh(memoryTime, memoryResults.length)) {
-      return memoryResults
-          .map((item) => Map<String, dynamic>.from(item))
-          .toList();
-    }
-
-    final prefs = await SharedPreferences.getInstance();
-    final rawCache = prefs.getString(_animeSearchCacheKey);
-    if (rawCache == null || rawCache.isEmpty) return null;
-
-    try {
-      final decoded = json.decode(rawCache);
-      if (decoded is! Map<String, dynamic>) return null;
-      final rawEntry = decoded[cacheKey];
-      if (rawEntry is! Map<String, dynamic>) return null;
-      final timestamp = _tryParsePositiveInt(rawEntry['timestamp']);
-      final rawResults = rawEntry['results'];
-      if (timestamp == null || rawResults is! List) return null;
-
-      final results = rawResults
-          .whereType<Map>()
-          .map((item) => Map<String, dynamic>.from(item))
-          .toList();
-      final cachedAt = DateTime.fromMillisecondsSinceEpoch(timestamp);
-      if (!_isAnimeSearchCacheFresh(cachedAt, results.length)) {
-        return null;
-      }
-
-      _animeSearchMemoryCache[cacheKey] = results;
-      _animeSearchMemoryCacheTime[cacheKey] = cachedAt;
-      return results.map((item) => Map<String, dynamic>.from(item)).toList();
-    } catch (_) {
-      return null;
-    }
-  }
-
-  static Future<void> _saveAnimeSearchCache(
-    String cacheKey,
-    List<Map<String, dynamic>> results,
-  ) async {
-    final now = DateTime.now();
-    _animeSearchMemoryCache[cacheKey] =
-        results.map((item) => Map<String, dynamic>.from(item)).toList();
-    _animeSearchMemoryCacheTime[cacheKey] = now;
-
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final rawCache = prefs.getString(_animeSearchCacheKey);
-      Map<String, dynamic> cacheMap = {};
-      if (rawCache != null && rawCache.isNotEmpty) {
-        final decoded = json.decode(rawCache);
-        if (decoded is Map<String, dynamic>) {
-          cacheMap = Map<String, dynamic>.from(decoded);
-        }
-      }
-
-      cacheMap[cacheKey] = {
-        'timestamp': now.millisecondsSinceEpoch,
-        'results': results,
-      };
-
-      if (cacheMap.length > _animeSearchCacheMaxEntries) {
-        final entries = cacheMap.entries.toList()
-          ..sort((a, b) {
-            final aValue = a.value;
-            final bValue = b.value;
-            final aTimestamp = aValue is Map<String, dynamic>
-                ? (_tryParsePositiveInt(aValue['timestamp']) ?? 0)
-                : 0;
-            final bTimestamp = bValue is Map<String, dynamic>
-                ? (_tryParsePositiveInt(bValue['timestamp']) ?? 0)
-                : 0;
-            return bTimestamp.compareTo(aTimestamp);
-          });
-        cacheMap = Map<String, dynamic>.fromEntries(
-          entries.take(_animeSearchCacheMaxEntries),
-        );
-      }
-
-      await prefs.setString(_animeSearchCacheKey, json.encode(cacheMap));
-    } catch (_) {}
-  }
+  ) =>
+      _matchCache.saveVideo(fileHash, videoInfo);
 
   static Future<List<Map<String, dynamic>>> searchAnime(
     String keyword, {
     bool useCache = true,
   }) async {
-    final normalizedKeyword = _normalizeAnimeSearchKeyword(keyword);
-    if (normalizedKeyword.isEmpty) return [];
+    return await _searchAnimeByKeyword(keyword, useCache: useCache) ?? [];
+  }
 
+  static Future<List<Map<String, dynamic>>?> _searchAnimeByKeyword(
+    String keyword, {
+    bool useCache = true,
+  }) async {
+    final normalized = keyword.trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (normalized.isEmpty) return [];
     final baseUrl = await getApiBaseUrl();
-    final cacheKey = _animeSearchCacheKeyFor(baseUrl, normalizedKeyword);
-
-    if (useCache) {
-      final cached = await _getCachedAnimeSearch(cacheKey);
-      if (cached != null) {
-        return cached;
-      }
-    }
-
-    final inFlight = _animeSearchInFlight[cacheKey];
-    if (inFlight != null) {
-      return await inFlight ?? [];
-    }
-
-    final future = _fetchAnimeSearchResults(
-      normalizedKeyword,
-      baseUrl: baseUrl,
+    return _matchCache.search(
+      endpoint: baseUrl,
+      keyword: normalized,
+      useCache: useCache,
+      load: () => _fetchAnimeSearchResults(normalized, baseUrl: baseUrl),
     );
-    _animeSearchInFlight[cacheKey] = future;
-
-    try {
-      final results = await future;
-      if (results != null && useCache) {
-        await _saveAnimeSearchCache(cacheKey, results);
-      }
-      return results?.map((item) => Map<String, dynamic>.from(item)).toList() ??
-          [];
-    } finally {
-      _animeSearchInFlight.remove(cacheKey);
-    }
   }
 
   static Future<String> getAppSecret() async {
@@ -1172,19 +989,28 @@ class DandanplayService {
     }
   }
 
-  static Future<Map<String, dynamic>> getVideoInfo(String videoPath) async {
+  static Future<Map<String, dynamic>> getVideoInfo(
+    String videoPath, {
+    bool includeComments = true,
+  }) async {
     await ensureLoggedInForMatching();
     final webApiBaseUrl = await _getWebApiBaseUrl();
     if (webApiBaseUrl != null) {
       try {
         final response = await http.get(
-          Uri.parse(
-            '$webApiBaseUrl/api/danmaku/video_info?videoPath=${Uri.encodeComponent(videoPath)}',
+          Uri.parse('$webApiBaseUrl/api/danmaku/video_info').replace(
+            queryParameters: {
+              'videoPath': videoPath,
+              if (!includeComments) 'includeComments': 'false',
+            },
           ),
         );
 
         if (response.statusCode == 200) {
-          return json.decode(response.body);
+          final data = json.decode(response.body) as Map<String, dynamic>;
+          // Older relays may still send comments with every response.
+          if (!includeComments) data.remove('comments');
+          return data;
         } else {
           throw Exception('获取视频信息失败: HTTP ${response.statusCode}');
         }
@@ -1207,6 +1033,7 @@ class DandanplayService {
 
       if (fileHash.isNotEmpty && fileSize > 0) {
         return _getVideoInfoWithMetadata(
+          includeComments: includeComments,
           fileName: fileName,
           fileHash: fileHash,
           fileSize: fileSize,
@@ -1235,11 +1062,28 @@ class DandanplayService {
     }
   }
 
+  static final _commentRequests = DandanplayCommentRequests();
+
   static Future<Map<String, dynamic>> getDanmaku(
     String episodeId,
     int animeId,
   ) async {
-    final webApiBaseUrl = await _getWebApiBaseUrl();
+    final route = await _ensureApiBaseUrl();
+    final chConvert = await _getDanmakuChConvertFlag();
+    final key = '${route.relay ?? route.direct}|$episodeId|$chConvert';
+    return _commentRequests.get(
+      key,
+      () => _loadDanmaku(episodeId, animeId, route, chConvert),
+    );
+  }
+
+  static Future<Map<String, dynamic>> _loadDanmaku(
+    String episodeId,
+    int animeId,
+    _WebApiRoute route,
+    int chConvert,
+  ) async {
+    final webApiBaseUrl = route.relay;
     if (webApiBaseUrl != null) {
       try {
         final response = await http.get(
@@ -1264,9 +1108,8 @@ class DandanplayService {
       final timestamp =
           (DateTime.now().toUtc().millisecondsSinceEpoch / 1000).round();
       final apiPath = '/api/v2/comment/$episodeId';
-      final chConvert = await _getDanmakuChConvertFlag();
       final apiUrl =
-          '${await getApiBaseUrl()}$apiPath?withRelated=true&chConvert=$chConvert';
+          '${route.direct}$apiPath?withRelated=true&chConvert=$chConvert';
 
       final response = await http.get(
         Uri.parse(apiUrl),
@@ -1286,7 +1129,13 @@ class DandanplayService {
       );
 
       if (response.statusCode == 200) {
-        return _parseDanmakuBody(response.body, episodeId, animeId);
+        final batch = await DandanplayCommentBatch.parse(response.bodyBytes);
+        final comments = batch.comments;
+        return {
+          'comments': comments,
+          'fromCache': false,
+          'count': comments.length,
+        };
       }
       return {'comments': [], 'count': 0};
     } catch (e) {
@@ -1302,7 +1151,7 @@ class DandanplayService {
     }
 
     // 如果不是web端或没有本地Web API代理，直接返回原URL
-    if (!kIsWeb || !_useWebApiProxy || _webApiBaseUrl == null) {
+    if (!kIsWeb || _webApiBaseUrl == null) {
       return imageUrl;
     }
 
@@ -1523,66 +1372,31 @@ class DandanplayService {
         : _bangumiDetailsCacheDuration;
   }
 
-  static void _clearBangumiDetailsCache([int? animeId]) {
-    _bangumiDetailsCacheEpoch++;
-    if (animeId == null) {
-      _bangumiDetailsMemoryCache.clear();
-      _bangumiDetailsMemoryCacheTime.clear();
-      _bangumiDetailsInFlight.clear();
-      return;
-    }
-
-    _bangumiDetailsMemoryCache.remove(animeId);
-    _bangumiDetailsMemoryCacheTime.remove(animeId);
-    _bangumiDetailsInFlight.remove(animeId);
-  }
+  static void _clearBangumiDetailsCache([int? animeId]) =>
+      _details.clear(animeId);
 
   static Future<Map<String, dynamic>> getBangumiDetails(
     int bangumiId, {
     bool useCache = true,
   }) async {
-    if (useCache) {
-      final cachedAt = _bangumiDetailsMemoryCacheTime[bangumiId];
-      final cached = _bangumiDetailsMemoryCache[bangumiId];
-      if (cachedAt != null &&
-          cached != null &&
-          DateTime.now().difference(cachedAt) <
-              _currentBangumiDetailsCacheDuration) {
-        return Map<String, dynamic>.from(cached);
-      }
-
-      final inFlight = _bangumiDetailsInFlight[bangumiId];
-      if (inFlight != null) {
-        return Map<String, dynamic>.from(await inFlight);
-      }
-    }
-
-    final requestEpoch = _bangumiDetailsCacheEpoch;
-    final request = _fetchBangumiDetailsFromApi(bangumiId);
-    if (useCache) {
-      _bangumiDetailsInFlight[bangumiId] = request;
-    }
-
-    try {
-      final data = await request;
-      if (useCache &&
-          data['success'] == true &&
-          requestEpoch == _bangumiDetailsCacheEpoch) {
-        _bangumiDetailsMemoryCache[bangumiId] = Map<String, dynamic>.from(data);
-        _bangumiDetailsMemoryCacheTime[bangumiId] = DateTime.now();
-      }
-      return data;
-    } finally {
-      if (useCache && identical(_bangumiDetailsInFlight[bangumiId], request)) {
-        _bangumiDetailsInFlight.remove(bangumiId);
-      }
-    }
+    final route = await _ensureApiBaseUrl();
+    final webApiBaseUrl = route.relay;
+    final baseUrl = webApiBaseUrl ?? route.direct;
+    return _details.get(
+      endpoint: webApiBaseUrl == null ? baseUrl : '$baseUrl/api/bangumi/detail',
+      id: bangumiId,
+      maxAge: _currentBangumiDetailsCacheDuration,
+      useCache: useCache,
+      load: () =>
+          _fetchBangumiDetailsFromApi(bangumiId, baseUrl, webApiBaseUrl),
+    );
   }
 
   static Future<Map<String, dynamic>> _fetchBangumiDetailsFromApi(
     int bangumiId,
+    String baseUrl,
+    String? webApiBaseUrl,
   ) async {
-    final webApiBaseUrl = await _getWebApiBaseUrl();
     if (webApiBaseUrl != null) {
       try {
         final response = await http.get(
@@ -1630,7 +1444,7 @@ class DandanplayService {
       }
 
       final response = await http.get(
-        Uri.parse('${await getApiBaseUrl()}$apiPath'),
+        Uri.parse('$baseUrl$apiPath'),
         headers: headers,
       );
 
@@ -2115,154 +1929,18 @@ class DandanplayService {
     required String fileName,
     required String fileHash,
     required int fileSize,
-  }) async {
-    if (fileHash.isNotEmpty) {
-      final cachedInfo = await getCachedVideoInfo(fileHash);
-      if (cachedInfo != null) {
-        if (cachedInfo['matches'] != null && cachedInfo['matches'].isNotEmpty) {
-          final match = cachedInfo['matches'][0];
-          if (match['episodeId'] != null && match['animeId'] != null) {
-            try {
-              final episodeId = match['episodeId'].toString();
-              final animeId = match['animeId'] as int;
-              final danmakuData = await getDanmaku(episodeId, animeId);
-              cachedInfo['comments'] = danmakuData['comments'];
-            } catch (e) {
-              debugPrint('从缓存匹配信息获取弹幕失败: $e');
-            }
-          }
-        }
-
-        _ensureVideoInfoTitles(cachedInfo);
-        return cachedInfo;
-      }
-    }
-
-    final canMatchByHash = fileHash.isNotEmpty && fileSize > 0;
-    if (canMatchByHash) {
-      final data = await matchVideo(
+    required bool includeComments,
+  }) =>
+      _matchCache.recognize(
         fileName: fileName,
         fileHash: fileHash,
         fileSize: fileSize,
+        includeComments: includeComments,
+        endpoint: getApiBaseUrl,
+        match: matchVideo,
+        fallback: _tryMatchByFileNameFirstResult,
+        comments: getDanmaku,
       );
-      if (data['isMatched'] == true) {
-        _ensureVideoInfoTitles(data);
-
-        if (fileHash.isNotEmpty) {
-          await saveVideoInfoToCache(fileHash, data);
-        }
-
-        if (data['matches'] != null && data['matches'].isNotEmpty) {
-          final match = data['matches'][0];
-          if (match['episodeId'] != null && match['animeId'] != null) {
-            try {
-              final episodeId = match['episodeId'].toString();
-              final animeId = match['animeId'] as int;
-              final danmakuData = await getDanmaku(episodeId, animeId);
-              data['comments'] = danmakuData['comments'];
-            } catch (e) {
-              debugPrint('获取弹幕失败: $e');
-            }
-          }
-        }
-
-        return data;
-      }
-    }
-
-    final prefs = await SharedPreferences.getInstance();
-    final bool autoMatchEnabled = prefs.getBool(
-          SettingsKeys.autoMatchDanmakuFirstSearchResultOnHashFail,
-        ) ??
-        true;
-
-    if (autoMatchEnabled) {
-      try {
-        final fallback = await _tryMatchByFileNameFirstResult(
-          fileName: fileName,
-          fileHash: fileHash,
-          fileSize: fileSize,
-        );
-        if (fallback != null && fallback['isMatched'] == true) {
-          _ensureVideoInfoTitles(fallback);
-          if (fileHash.isNotEmpty) {
-            await saveVideoInfoToCache(fileHash, fallback);
-          }
-
-          if (fallback['matches'] != null &&
-              fallback['matches'] is List &&
-              fallback['matches'].isNotEmpty) {
-            final match = fallback['matches'][0];
-            if (match is Map &&
-                match['episodeId'] != null &&
-                match['animeId'] != null) {
-              try {
-                final episodeId = match['episodeId'].toString();
-                final animeId = match['animeId'] as int;
-                final danmakuData = await getDanmaku(episodeId, animeId);
-                fallback['comments'] = danmakuData['comments'];
-              } catch (e) {
-                debugPrint('fallback 获取弹幕失败: $e');
-              }
-            }
-          }
-
-          return fallback;
-        }
-      } catch (e) {
-        debugPrint('文件名 fallback 匹配失败: $e');
-      }
-    }
-
-    final unmatchedResult = {
-      'isMatched': false,
-      'fileName': fileName,
-      'fileHash': fileHash,
-      'fileSize': fileSize,
-      'cachedAt': DateTime.now().millisecondsSinceEpoch,
-      'filenameFallbackVersion': _filenameFallbackVersion,
-      'matches': [],
-    };
-    if (fileHash.isNotEmpty) {
-      await saveVideoInfoToCache(fileHash, unmatchedResult);
-    }
-    return unmatchedResult;
-  }
-
-  static void _ensureVideoInfoTitles(Map<String, dynamic> videoInfo) {
-    if (videoInfo['matches'] != null && videoInfo['matches'].isNotEmpty) {
-      final match = videoInfo['matches'][0];
-
-      if (videoInfo['animeTitle'] == null ||
-          videoInfo['animeTitle'].toString().isEmpty) {
-        videoInfo['animeTitle'] = match['animeTitle'];
-      }
-
-      if (videoInfo['episodeTitle'] == null ||
-          videoInfo['episodeTitle'].toString().isEmpty) {
-        String? episodeTitle = match['episodeTitle'] as String?;
-
-        if (episodeTitle == null || episodeTitle.isEmpty) {
-          final episodeId = match['episodeId'];
-          if (episodeId != null) {
-            final episodeIdStr = episodeId.toString();
-            if (episodeIdStr.length >= 8) {
-              final episodeNumber = int.tryParse(episodeIdStr.substring(6, 8));
-              if (episodeNumber != null) {
-                episodeTitle = '第$episodeNumber话';
-                if (match['episodeTitle'] != null &&
-                    match['episodeTitle'].toString().isNotEmpty) {
-                  episodeTitle += ' ${match['episodeTitle']}';
-                }
-              }
-            }
-          }
-        }
-
-        videoInfo['episodeTitle'] = episodeTitle;
-      }
-    }
-  }
 
   static int? _tryParsePositiveInt(dynamic value) {
     if (value is int) {
@@ -2360,7 +2038,7 @@ class DandanplayService {
     }
 
     final data = json.decode(response.body);
-    if (data is! Map<String, dynamic>) return null;
+    if (data is! Map<String, dynamic> || data['success'] == false) return null;
     final animes = data['animes'];
     if (animes is! List) return null;
 
@@ -2368,12 +2046,6 @@ class DandanplayService {
         .whereType<Map>()
         .map((e) => Map<String, dynamic>.from(e))
         .toList();
-  }
-
-  static Future<List<Map<String, dynamic>>> _searchAnimeByKeyword(
-    String keyword,
-  ) {
-    return searchAnime(keyword);
   }
 
   static Future<List<Map<String, dynamic>>> _getBangumiEpisodes(
@@ -2384,7 +2056,9 @@ class DandanplayService {
     final dynamic rawEpisodes = (data['bangumi'] is Map<String, dynamic>)
         ? (data['bangumi'] as Map<String, dynamic>)['episodes']
         : data['episodes'];
-    if (rawEpisodes is! List) return [];
+    if (data['success'] == false || rawEpisodes is! List) {
+      throw const FormatException('番剧分集响应格式错误');
+    }
 
     return rawEpisodes.whereType<Map>().map((episode) {
       final map = Map<String, dynamic>.from(episode);
@@ -2415,6 +2089,7 @@ class DandanplayService {
     List<Map<String, dynamic>> animes = const [];
     for (final keyword in keywordCandidates) {
       final result = await _searchAnimeByKeyword(keyword);
+      if (result == null) throw StateError('番剧搜索暂不可用');
       if (result.isNotEmpty) {
         animes = result;
         break;
@@ -2503,28 +2178,6 @@ class DandanplayService {
     final convert =
         prefs.getBool(SettingsKeys.danmakuConvertToSimplified) ?? true;
     return convert ? 1 : 0;
-  }
-
-  static Map<String, dynamic> _parseDanmakuBody(
-    String responseBody,
-    String episodeId,
-    int animeId,
-  ) {
-    final data = json.decode(responseBody);
-    if (data['comments'] != null) {
-      final comments = data['comments'] as List;
-
-      final formattedComments = comments.map((comment) =>
-          parseDandanplayComment(Map<String, dynamic>.from(comment as Map))).toList();
-
-      return {
-        'comments': formattedComments,
-        'fromCache': false,
-        'count': formattedComments.length,
-      };
-    }
-
-    throw Exception('该视频暂无弹幕');
   }
 
   static void _loadLinkedBangumiFromPrefs(SharedPreferences prefs) {
