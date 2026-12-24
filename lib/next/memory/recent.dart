@@ -9,13 +9,13 @@ import 'service.dart';
 /// Reads only tasks that can still run. Listing every terminal task just to
 /// discard it made memory context grow with the whole task history.
 Future<List<JsonMap>> activeJobFacts(TaskEngine engine) async {
-  final jobs = <JsonMap>[];
-  for (final state in JobState.values.where((state) => !state.isTerminal)) {
-    for (final job in await engine.list(state: state)) {
-      jobs.add(job.toJson());
-    }
+  // Preserve the state order of the memory prompt from a single observation.
+  // Separate reads could miss or repeat a task transitioning between states.
+  final grouped = <JobState, List<JsonMap>>{};
+  for (final job in await engine.listActive()) {
+    (grouped[job.state] ??= []).add(job.toJson());
   }
-  return jobs;
+  return [for (final state in JobState.values) ...?grouped[state]];
 }
 
 /// Field projections of existing facts, in their original order and wording.

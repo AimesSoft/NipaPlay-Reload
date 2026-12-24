@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:nipa_harness/nipa_harness.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:nipaplay/utils/local_danmaku_match.dart';
@@ -17,13 +15,33 @@ Future<JsonMap> reconcileSidecarIndex({
 }) async {
   var changed = 0, failed = 0;
   String? lastRun, lastError;
+  final index = LocalDanmakuIndex();
+  // A missing sidecar requires a write only if a previous binding exists.
+  final previous = <String>{
+    for (final row in await db.rawQuery('''
+      WITH sidecars AS (
+        SELECT entity_id FROM danmaku_bindings WHERE local_file IS NOT NULL
+      )
+      SELECT entity_id FROM sidecars
+      UNION SELECT old_id FROM media_file_aliases WHERE file_id IN (SELECT entity_id FROM sidecars)
+      UNION SELECT old_id FROM media_entity_aliases WHERE entity_id IN (SELECT entity_id FROM sidecars)
+    ''')) row['entity_id'] as String,
+  };
   for (final row in locations) {
     try {
       final id = row['file_id'] as String;
       final path = row['locator'] as String;
-      if (await _inspect(store, id, path)) changed++;
+      final candidates = await index.forVideo(path);
+      if (candidates.isNotEmpty || previous.contains(id)) {
+        final result = await inspectSidecarCandidates(
+          store,
+          id,
+          candidates,
+          readFacts: readSidecarFactsHere,
+        );
+        if (result.changed) changed++;
+      }
       lastRun = store.now;
-      lastError = null;
     } catch (error) {
       failed++;
       lastError = error.runtimeType.toString();
@@ -36,65 +54,4 @@ Future<JsonMap> reconcileSidecarIndex({
     'lastRun': lastRun,
     'error': lastError,
   };
-}
-
-Future<bool> _inspect(DanmakuStore store, String id, String path) async {
-  final bindings = await store.bindings(id);
-  final previous = bindings.where((b) => b['local_file'] != null).firstOrNull;
-  final old = previous?['local_file'] as JsonMap?;
-  final candidates = await localDanmakuCandidates(path);
-  final revision = (await store.identities.entity(id))['revision'];
-  for (final candidate in candidates) {
-    if (bindings.any((b) =>
-        b['status'] == 'accepted' &&
-        b['entity_revision'] == revision &&
-        b['local_file'] == null &&
-        b['cache_key'] != null &&
-        (b['provenance'] as JsonMap?)?['filePath'] == candidate)) {
-      return false;
-    }
-    final stat = await File(candidate).stat();
-    if (old?['path'] == candidate &&
-        old?['available'] == true &&
-        old?['size'] == stat.size &&
-        old?['modifiedAt'] == stat.modified.toUtc().toIso8601String() &&
-        previous?['entity_revision'] == revision) {
-      return false;
-    }
-    try {
-      final facts = await readSidecarFactsHere(candidate);
-      await store.recordSidecar(id, facts);
-      return true;
-    } on FormatException catch (error) {
-      if (old?['path'] == candidate) {
-        await store.recordSidecar(id, {
-          ...old!,
-          'available': false,
-          'checkedAt': store.now,
-          'error': error.message.toString()
-        });
-        return true;
-      }
-    } on FileSystemException catch (error) {
-      if (old?['path'] == candidate) {
-        await store.recordSidecar(id, {
-          ...old!,
-          'available': false,
-          'checkedAt': store.now,
-          'error': error.message
-        });
-        return true;
-      }
-    }
-  }
-  if (old != null && old['available'] == true) {
-    await store.recordSidecar(id, {
-      ...old,
-      'available': false,
-      'checkedAt': store.now,
-      'error': 'No readable matching file'
-    });
-    return true;
-  }
-  return false;
 }

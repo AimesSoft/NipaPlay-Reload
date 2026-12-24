@@ -17,7 +17,7 @@ extension VideoPlayerStateLifecycle on VideoPlayerState {
       // 记录真实播放意图：进后台时是否处于播放状态。手动暂停后切后台
       // （status==paused）置 false，回前台不再被强制续播；播放中切后台
       // 置 true（用于切后台自动暂停判断）。
-      _wasPlayingBeforeBackground = _status == PlayerStatus.playing;
+      _wasPlayingBeforeBackground = playbackRequested;
       if (!_pauseOnBackground) return;
       if (_wasPlayingBeforeBackground) {
         debugPrint('[VideoPlayerState] 应用进入后台，自动暂停播放');

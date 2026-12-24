@@ -1,3 +1,5 @@
+import 'dart:ui' show PlatformDispatcher;
+
 import 'package:flutter/widgets.dart';
 
 class AppLocaleUtils {
@@ -31,6 +33,11 @@ class AppLocaleUtils {
     final countryCode = locale.countryCode?.toUpperCase();
     return countryCode == 'TW' || countryCode == 'HK' || countryCode == 'MO';
   }
+
+  static bool prefersTraditionalChinese(String mode) =>
+      mode == 'traditional' ||
+      (mode == 'auto' &&
+          isTraditionalChineseLocale(PlatformDispatcher.instance.locale));
 
   static Locale resolveLocaleFromSystem(Locale systemLocale) {
     if (systemLocale.languageCode.toLowerCase() == 'en') {

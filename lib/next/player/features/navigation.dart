@@ -1,4 +1,5 @@
 import 'package:nipa_harness/nipa_harness.dart';
+import 'package:nipaplay/player_abstraction/frame_step.dart';
 
 import '../core/session.dart';
 import '../kernel/driver.dart';
@@ -59,39 +60,73 @@ final class PlaybackNavigation {
         throw const Failure(
             FailureCode.invalidInput, 'frameDelta must be -1 or +1.');
       }
-      await s.setPaused(true, origin: origin);
-      if (s.phase.value.done) throw const KernelFenced();
-      final driver = s.driver;
-      if (driver is KernelFrameStep) {
-        final outcome = await (driver as KernelFrameStep).stepFrame(delta);
-        if (s.phase.value.done) throw const KernelFenced();
-        if (outcome.landed case final landed?) {
-          s.clock.anchor(landed, advancing: false, source: 'native_frame_step');
-        }
-        return {
-          'commandStatus':
-              outcome.result == SeekResult.done ? 'accepted' : 'rejected',
-          'method': 'native_frame_step',
-          'landedMs': outcome.landed?.inMilliseconds
-        };
+      final steps = s.frameSteps;
+      try {
+        return await steps.run(() async {
+          final driver = s.driver;
+          if (s.transport.value.playIntent ||
+              s.transport.value.observed == KernelTransport.playing) {
+            await s.setPaused(true, origin: origin);
+            steps.live();
+          }
+          if (s.phase.value.done) throw const KernelFenced();
+          if (driver is KernelFrameStep) {
+            final outcome = await (driver as KernelFrameStep).stepFrame(delta);
+            steps.live();
+            if (outcome.landed case final landed?) {
+              s.clock.anchor(landed,
+                  advancing: false, source: 'native_frame_step');
+            }
+            return {
+              'commandStatus':
+                  outcome.result == SeekResult.done ? 'accepted' : 'rejected',
+              'method': 'native_frame_step',
+              'landedMs': outcome.landed?.inMilliseconds
+            };
+          }
+          // A seek by the reported interval is an estimate for VFR media.
+          final timing =
+              driver is KernelFrameTiming ? driver as KernelFrameTiming : null;
+          final fps =
+              s.media.value?.frameRate ?? await timing?.frameRateForStep();
+          steps.live();
+          if (fps == null || !fps.isFinite || fps <= 0) {
+            throw const Failure(
+                FailureCode.unavailable, 'The media reports no frame rate.');
+          }
+          final target = frameStepTarget(
+            positionMs: s.position.inMilliseconds,
+            durationMs: s.duration.inMilliseconds,
+            frameRate: fps,
+            forward: delta > 0,
+            firstFrameAtOrAfter: timing?.seeksToFirstFrameAtOrAfter ?? false,
+            // Paused seeks can report the requested time even after the
+            // decoder has presented the next frame within the drift limit.
+            pendingSeek: switch (s.clock.source) {
+              'kernel_open' || 'seek_target' || 'seek_landed' => true,
+              _ => false,
+            },
+            atPicture: s.clock.source == 'frame_interval_seek',
+          );
+          const method = 'reported_frame_interval_seek';
+          if (target == null) {
+            return {'commandStatus': 'rejected', 'method': method, 'fps': fps};
+          }
+          final receipt = await s.seek(Duration(milliseconds: target.requestMs),
+              origin: origin,
+              pictureTime: Duration(milliseconds: target.pictureMs));
+          steps.live();
+          return {
+            'commandStatus': receipt.applied ? 'accepted' : receipt.outcome,
+            'method': method,
+            'fps': fps,
+            'receipt': receipt.toJson()
+          };
+        });
+      } on KernelFenced {
+        if (s.phase.value.done) rethrow;
+        return {'commandStatus': 'superseded'};
       }
-      // Drivers without a frame primitive use the reported frame interval,
-      // with exact seeking. The result names the method rather than claiming
-      // a native frame step (especially for variable-frame-rate media).
-      final fps = s.media.value?.frameRate;
-      if (fps == null || !fps.isFinite || fps <= 0) {
-        throw const Failure(
-            FailureCode.unavailable, 'The media reports no frame rate.');
-      }
-      final receipt = await s.seek(
-          s.position + Duration(microseconds: (delta * 1e6 / fps).round()),
-          origin: origin);
-      return {
-        'commandStatus': receipt.applied ? 'accepted' : receipt.outcome,
-        'method': 'reported_frame_interval_seek',
-        'fps': fps,
-        'receipt': receipt.toJson()
-      };
     }
     throw const Failure(FailureCode.unavailable,
         'Requested skip segment is not active at this position.');

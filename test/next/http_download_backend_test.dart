@@ -21,16 +21,40 @@ import 'package:path/path.dart' as ppath;
 Uint8List bytesOf(int n) =>
     Uint8List.fromList([for (var i = 0; i < n; i++) (i * 31 + 7) & 0xff]);
 
+class _ObservedClient extends Fake implements HttpClient {
+  final delegate = HttpClient()..findProxy = (_) => 'DIRECT';
+  int closes = 0;
+  @override
+  void close({bool force = false}) {
+    closes++;
+    delegate.close(force: force);
+  }
+
+  @override
+  set autoUncompress(bool value) => delegate.autoUncompress = value;
+  @override
+  set connectionTimeout(Duration? timeout) =>
+      delegate.connectionTimeout = timeout;
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) => delegate.getUrl(url);
+  @override
+  Future<HttpClientRequest> headUrl(Uri url) => delegate.headUrl(url);
+}
+
 final class Resource {
   Resource(this.bytes);
   Uint8List bytes;
   bool ranges = true, denyHead = false;
+  bool ignoreIfRange = false;
+  int? rangeLimit;
+  String? rangeDescription;
   String? disposition, etag;
   int? status;
   String? redirectTo;
 
   /// Drop the connection once after this many body bytes.
   int? dropAfter;
+  Completer<void>? beforeDrop;
 
   /// Hang (until [release] completes, or forever) after this many body bytes.
   int? holdAt;
@@ -44,6 +68,7 @@ final class Resource {
 
 final class TestServer {
   final resources = <String, Resource>{};
+  final ports = <int>{};
   final requests = <({String method, String path, String? range})>[];
   late HttpServer server;
   String url(String path) => 'http://127.0.0.1:${server.port}$path';
@@ -62,6 +87,7 @@ final class TestServer {
   Future<void> _handle(HttpRequest request) async {
     final response = request.response;
     final path = request.uri.path;
+    ports.add(request.connectionInfo!.remotePort);
     final range = request.headers.value('range');
     requests.add((method: request.method, path: path, range: range));
     final res = resources[path];
@@ -89,7 +115,8 @@ final class TestServer {
     var start = 0;
     var end = res.bytes.length;
     final ifRange = request.headers.value('if-range');
-    final rangeHonoured = ifRange == null || ifRange == res.etag;
+    final rangeHonoured =
+        res.ignoreIfRange || ifRange == null || ifRange == res.etag;
     if (res.ranges && range != null && rangeHonoured) {
       final match = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(range);
       if (match != null) {
@@ -97,13 +124,19 @@ final class TestServer {
         if (match.group(2)!.isNotEmpty) {
           end = (int.parse(match.group(2)!) + 1).clamp(0, res.bytes.length);
         }
+        if (res.rangeLimit case final limit?) {
+          end = end.clamp(start, start + limit);
+        }
         response.statusCode = 206;
         response.headers.set(
-            'content-range', 'bytes $start-${end - 1}/${res.bytes.length}');
+            'content-range',
+            res.rangeDescription ??
+                'bytes $start-${end - 1}/${res.bytes.length}');
       }
     }
     final held = res.holdAtStart[start];
     final dropped = res.dropAt[start];
+    if (res.beforeDrop != null) response.bufferOutput = false;
     if (res.ranges) response.headers.set('accept-ranges', 'bytes');
     if (res.disposition != null) {
       response.headers.set('content-disposition', res.disposition!);
@@ -117,8 +150,11 @@ final class TestServer {
     }
     var sent = 0;
     while (start + sent < end) {
-      if (dropped != null && sent >= dropped && res.dropAt.remove(start) != null) {
+      if (dropped != null &&
+          sent >= dropped &&
+          res.dropAt.remove(start) != null) {
         await response.flush();
+        await res.beforeDrop?.future;
         try {
           await response.close();
         } catch (_) {}
@@ -141,9 +177,8 @@ final class TestServer {
         await (res.release ??= Completer<void>()).future;
         res.holdAt = null;
       }
-      var limit = res.holdAt != null && sent < res.holdAt!
-          ? start + res.holdAt!
-          : end;
+      var limit =
+          res.holdAt != null && sent < res.holdAt! ? start + res.holdAt! : end;
       if (held != null && res.holdAtStart.containsKey(start) && sent < held) {
         limit = start + held;
       }
@@ -172,11 +207,13 @@ void main() {
   late DownloadService downloads;
   late Harness harness;
   var skew = Duration.zero;
+  HttpClient Function()? customClient;
 
   HttpDownloadBackend newBackend() => HttpDownloadBackend(
       defaultDirectory: () async => downloadsDirectory.path,
       stateDirectory: Directory(ppath.join(root.path, 'state')),
-      clientFactory: () => HttpClient()..findProxy = (_) => 'DIRECT',
+      clientFactory: () =>
+          customClient?.call() ?? (HttpClient()..findProxy = (_) => 'DIRECT'),
       clock: () => DateTime.now().toUtc().add(skew),
       retryDelay: (_) => const Duration(milliseconds: 20),
       idleTimeout: const Duration(seconds: 5));
@@ -870,5 +907,257 @@ void main() {
     expect(facts['resume'], 'ignored');
     expect(facts['etag'], '"v2"');
     expect((facts['connections'] as Map)['used'], 2);
+  });
+
+  test('URL file names are decoded exactly once', () async {
+    const literal = 'show%20captions.mkv';
+    final encoded = Uri.encodeComponent(literal);
+    server.resources['/$encoded'] = Resource(bytesOf(800));
+    final request = HttpDownloadBackend.prepare(server.url('/$encoded'));
+    expect(request.title, literal);
+    final item = await http.add(request);
+    expect(item.title, literal);
+    await eventually(() async => (await http.read(item.handle)).finished);
+    expect(
+        await File(ppath.join(downloadsDirectory.path, literal)).readAsBytes(),
+        bytesOf(800));
+  });
+
+  test('long names keep whole Unicode scalars and a useful extension',
+      () async {
+    for (final (i, (name, expected)) in [
+      ('x${'🎬' * 100}.mkv', 'x${'🎬' * 48}.mkv'),
+      ('${'第' * 100}.mp4', '${'第' * 65}.mp4'),
+      ('a.${'b' * 255}', 'a.${'b' * 198}'),
+    ].indexed) {
+      final path = '/file/$i';
+      server.resources[path] = Resource(bytesOf(800))
+        ..disposition =
+            "attachment; filename*=UTF-8''${Uri.encodeComponent(name)}";
+      final preview = await call('download.preview', {
+        'source': server.url(path),
+        'backend': {'kind': 'http'}
+      });
+      expect(preview['fileName'], expected);
+      final item =
+          await http.add(HttpDownloadBackend.prepare(server.url(path)));
+      expect(item.title, expected);
+      expect(utf8.encode(item.title).length, lessThanOrEqualTo(200));
+      await eventually(() async => (await http.read(item.handle)).finished);
+      expect(
+          await File(ppath.join(downloadsDirectory.path, expected))
+              .readAsBytes(),
+          bytesOf(800));
+    }
+  });
+
+  test('preview never claims the size of the probe as the complete file',
+      () async {
+    final item = Resource(bytesOf(15000))..denyHead = true;
+    server.resources['/fragment.bin'] = item;
+    for (final (range, total, valid) in [
+      ('bytes 0-0/*', null, true),
+      ('Bytes 0-0/15000', 15000, true),
+      ('bytes 0-1/15000', null, false),
+      ('bytes 4-4/15000', null, false),
+      ('bytes 0-0/0', null, false),
+      ('bytes 0-0/99999999999999999999999', null, false),
+    ]) {
+      item.rangeDescription = range;
+      final facts = await call('download.preview', {
+        'source': server.url('/fragment.bin'),
+        'backend': {'kind': 'http'}
+      });
+      expect(facts['contentLength'], total, reason: range);
+      expect(facts['acceptRanges'], valid, reason: range);
+    }
+  });
+
+  for (final connections in [1, 2]) {
+    test(
+        'changed validators on 206 cannot mix earlier and new media with $connections connections',
+        () async {
+      final data = bytesOf(160000);
+      final next = Uint8List.fromList([for (final b in data) b ^ 0x7f]);
+      final clip = Resource(data)
+        ..holdAt = 18000
+        ..ignoreIfRange = true
+        ..etag = '"before"';
+      server.resources['/edition.mkv'] = clip;
+      final id = await add('/edition.mkv', extra: {'connections': connections});
+      await bytesAtLeast(id, 16000);
+      await call('download.set_paused', {'jobId': id, 'paused': true});
+      clip
+        ..bytes = next
+        ..etag = '"after"'
+        ..holdAt = null;
+      clip.release!.complete();
+      await call('download.set_paused', {'jobId': id, 'paused': false});
+      await untilState(engine, id, JobState.succeeded);
+      final file =
+          await File(ppath.join(downloadsDirectory.path, 'edition.mkv'))
+              .readAsBytes();
+      expect(file, orderedEquals(next));
+      expect((await httpFacts(id))['etag'], '"after"');
+    });
+
+    test(
+        'short valid 206 windows continue without repeated failures with $connections connections',
+        () async {
+      final data = bytesOf(180000);
+      final clip = Resource(data)..rangeLimit = 16384;
+      if (connections == 1) clip.dropAfter = 24000;
+      server.resources['/windows.mkv'] = clip;
+      final id = await add('/windows.mkv', extra: {'connections': connections});
+      await untilState(engine, id, JobState.succeeded);
+      final file =
+          await File(ppath.join(downloadsDirectory.path, 'windows.mkv'))
+              .readAsBytes();
+      expect(file, orderedEquals(data));
+      expect((await httpFacts(id))['retries'], connections == 1 ? 1 : 0);
+    });
+    test(
+        'unusable ranges fall back to a complete response with $connections connections',
+        () async {
+      final data = bytesOf(160000);
+      final clip = Resource(data)..rangeDescription = 'bytes 0-0/0';
+      if (connections == 1) clip.dropAfter = 24000;
+      server.resources['/broken.mkv'] = clip;
+      final id = await add('/broken.mkv', extra: {'connections': connections});
+      await untilState(engine, id, JobState.succeeded);
+      final file = await File(ppath.join(downloadsDirectory.path, 'broken.mkv'))
+          .readAsBytes();
+      expect(file, orderedEquals(data));
+      final gets = server.requests.where((request) => request.method == 'GET');
+      expect(gets.where((request) => request.range == null), hasLength(2));
+      expect(gets.where((request) => request.range != null), isNotEmpty);
+      expect(gets.length, lessThan(8));
+    });
+  }
+
+  test('a dropped capped range resumes from its last written byte', () async {
+    final data = bytesOf(192 * 1024);
+    final release = Completer<void>();
+    server.resources['/drop.bin'] = Resource(data)
+      ..rangeLimit = 8192
+      ..dropAt[8192] = 2048
+      ..beforeDrop = release;
+    final job = await add('/drop.bin', extra: {'connections': 2});
+    await bytesAtLeast(job, data.length ~/ 2 + 10240);
+    release.complete();
+    await untilState(engine, job, JobState.succeeded);
+    expect(
+        await File(ppath.join(downloadsDirectory.path, 'drop.bin'))
+            .readAsBytes(),
+        orderedEquals(data));
+    expect(
+        server.requests.any(
+            (request) => request.range?.startsWith('bytes=10240-') == true),
+        isTrue,
+        reason: server.requests.map((r) => r.range).toList().toString());
+    expect((await httpFacts(job))['retries'], 1);
+    expect(server.ports.length, lessThanOrEqualTo(4));
+  });
+
+  for (final restart in [false, true]) {
+    test(
+        'a truncated part only retains bytes still on disk after ${restart ? 'restart' : 'pause'}',
+        () async {
+      final data = bytesOf(400000);
+      final clip = Resource(data)
+        ..holdAt = 20000
+        ..etag = '"r1"';
+      server.resources['/trimmed.mkv'] = clip;
+      final id = await add('/trimmed.mkv', extra: {'connections': 4});
+      await bytesAtLeast(id, 65536);
+      await call('download.set_paused', {'jobId': id, 'paused': true});
+      if (restart) {
+        await engine.close();
+        await executor.quiesce(id);
+        await http.close();
+      }
+      final path = ppath.join(downloadsDirectory.path, 'trimmed.mkv');
+      final part =
+          await File('$path.nipaplay-part').open(mode: FileMode.append);
+      await part.truncate(110000);
+      await part.close();
+      clip.holdAt = null;
+      clip.release?.complete();
+      final before = server.requests.length;
+      if (restart) {
+        http = newBackend();
+        await connect();
+      }
+      await call('download.set_paused', {'jobId': id, 'paused': false});
+      await untilState(engine, id, JobState.succeeded);
+      final resumed =
+          rangeStarts(server.requests.skip(before).map((r) => r.range));
+      expect(resumed, containsAll([110000, 200000, 300000]));
+      expect(await File(path).readAsBytes(), orderedEquals(data));
+    });
+  }
+
+  test('concurrent downloads of the same URL share a single transfer',
+      () async {
+    final data = bytesOf(100000);
+    final clip = Resource(data)..holdAt = 20000;
+    server.resources['/shared.bin'] = clip;
+    final request = HttpDownloadBackend.prepare(server.url('/shared.bin'));
+    final results =
+        await Future.wait([for (var i = 0; i < 6; i++) http.add(request)]);
+    expect(results.map((item) => item.handle).toSet(), hasLength(1));
+    expect(server.requests, hasLength(1));
+    clip.holdAt = null;
+    clip.release?.complete();
+    await eventually(
+        () async => (await http.read(results.first.handle)).finished);
+    expect(
+        await File(ppath.join(downloadsDirectory.path, 'shared.bin'))
+            .readAsBytes(),
+        orderedEquals(data));
+  });
+
+  test('concurrent same-name downloads reserve independent output paths',
+      () async {
+    final calls = <Future<DownloadSnapshot>>[];
+    for (var i = 0; i < 6; i++) {
+      final path = '/source/$i';
+      server.resources[path] = Resource(bytesOf(60000 + i))
+        ..disposition = 'attachment; filename="same.bin"'
+        ..holdAt = 2000;
+      calls.add(http.add(HttpDownloadBackend.prepare(server.url(path))));
+    }
+    final results = await Future.wait(calls);
+    expect(results.map((item) => item.title).toSet(), hasLength(6));
+    for (final resource in server.resources.values) {
+      resource.holdAt = null;
+      resource.release?.complete();
+    }
+    await eventually(
+        () async => (await http.list()).every((item) => item.finished));
+    for (final (i, item) in results.indexed) {
+      expect(
+          await File(ppath.join(downloadsDirectory.path, item.title))
+              .readAsBytes(),
+          orderedEquals(bytesOf(60000 + i)));
+    }
+  });
+
+  test('closing a segmented transfer only closes live response clients once',
+      () async {
+    final clients = <_ObservedClient>[];
+    customClient = () {
+      final client = _ObservedClient();
+      clients.add(client);
+      return client;
+    };
+    addTearDown(() => customClient = null);
+    server.resources['/many.bin'] = Resource(bytesOf(192 * 1024))
+      ..rangeLimit = 4096;
+    final job = await add('/many.bin', extra: {'connections': 2});
+    await untilState(engine, job, JobState.succeeded);
+    expect(server.requests.length, greaterThan(40));
+    expect(clients.map((client) => client.closes), everyElement(1));
+    expect(server.ports.length, lessThanOrEqualTo(3));
   });
 }

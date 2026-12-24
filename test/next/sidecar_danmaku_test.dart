@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nipaplay/next/danmaku/sidecar.dart';
+import 'package:nipaplay/next/danmaku/sidecar_index.dart';
 import 'package:nipaplay/next/ui_data/heat.dart';
 import 'package:nipaplay/utils/local_danmaku_match.dart';
 import 'danmaku_test_support.dart';
@@ -131,5 +132,96 @@ void main() {
     expect(await EpisodeHeat(f.service.store).load(id, 60000), isNotNull);
     await indexer.inspect(id, path);
     expect(await EpisodeHeat(f.service.store).load(id, 60000), isNull);
+  });
+
+  for (final bulk in [false, true]) {
+    test('fallback keeps controls and records one change (bulk=$bulk)',
+        () async {
+      final path = ppath.join(f.root.path, 'ep01.mkv');
+      final id = await f.file(path: path);
+      final store = f.service.store;
+      final xml = File(ppath.join(f.root.path, 'ep01.xml'));
+      final json = File(ppath.join(f.root.path, 'ep01.json'));
+      var notified = 0;
+      final indexer = SidecarIndexer(store, () async => notified++);
+      addTearDown(indexer.close);
+      Future<int> scan() async {
+        if (bulk) {
+          final summary = await reconcileSidecarIndex(
+            store: store,
+            db: store.db,
+            locations: [
+              {'file_id': id, 'locator': path}
+            ],
+          );
+          expect(summary['failed'], 0);
+          return summary['changed'] as int;
+        }
+        final before = notified;
+        await indexer.inspect(id, path);
+        return notified - before;
+      }
+
+      await xml.writeAsString('<i><d p="1,1,25,255,0,0,s,1">优先</d></i>');
+      expect(await scan(), 1);
+      final old = (await store.bindings(id)).single;
+      await f.call('danmaku.offset', {
+        'bindingId': old['id'],
+        'revision': old['revision'],
+        'offsetMs': 700
+      });
+      await xml.writeAsString('damaged');
+      await json.writeAsString('[{"time":2.125,"content":"可用"}]');
+      expect(await scan(), 1);
+      final fallback = (await store.bindings(id)).single;
+      expect((fallback['local_file'] as Map)['path'], json.path);
+      expect(fallback['id'], old['id']);
+      expect(fallback['revision'], (old['revision'] as int) + 2);
+      expect(fallback['offset_ms'], 700);
+      expect((await store.entries(fallback['cache_key'] as String)).single.text,
+          '可用');
+      expect(await scan(), 0);
+      await json.writeAsString('broken');
+      expect(await scan(), 1);
+      final unavailable = (await store.bindings(id)).single;
+      expect(unavailable['revision'], (fallback['revision'] as int) + 1);
+      expect(unavailable['cache_key'], isNull);
+      expect((unavailable['local_file'] as Map)['available'], isFalse);
+      expect(await scan(), 0);
+      expect((await store.bindings(id)).single['revision'],
+          unavailable['revision']);
+    });
+  }
+
+  test(
+      'a catalogue pass retires old cross-episode pointers without erasing files',
+      () async {
+    final store = f.service.store;
+    final locations = <Map<String, Object?>>[];
+    for (final number in [1, 10, 11]) {
+      final path = ppath.join(f.root.path, 'EP$number.mkv');
+      await File(path).create();
+      final id = await f.file(path: path, size: number);
+      locations.add({'file_id': id, 'locator': path});
+    }
+    final xml = await File(ppath.join(f.root.path, 'EP10.xml'))
+        .writeAsString('<i><d p="1,1,25,255,0,0,s,1">十</d></i>');
+    final old = await readSidecarFacts(xml.path);
+    final first = locations.first['file_id'] as String;
+    await store.recordSidecar(first, old);
+    final result = await reconcileSidecarIndex(
+        store: store, db: store.db, locations: locations);
+    expect(result['changed'], 2);
+    expect(result['failed'], 0);
+    expect((await store.bindings(first)).single['cache_key'], isNull);
+    final correct =
+        (await store.bindings(locations[1]['file_id'] as String)).single;
+    expect(
+        (await store.entries(correct['cache_key'] as String)).single.text, '十');
+    expect(await store.bindings(locations[2]['file_id'] as String), isEmpty);
+    expect(await xml.exists(), isTrue);
+    final repeated = await reconcileSidecarIndex(
+        store: store, db: store.db, locations: locations);
+    expect(repeated['changed'], 0);
   });
 }

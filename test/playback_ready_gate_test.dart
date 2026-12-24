@@ -20,6 +20,21 @@ class _StubPlayer extends Fake implements Player {
 
 void main() {
   group('waitForPlaybackReady（MDK prepare 就绪门，issue #1010）', () {
+    for (final initial in PlaybackState.values) {
+      testWidgets('已就绪或已取消时不等待下一次轮询 ($initial)', (tester) async {
+        var finished = false;
+        final wait = waitForPlaybackReady(
+          _StubPlayer(initial),
+          cancelled: () => initial == PlaybackState.stopped,
+        ).then((_) => finished = true);
+        await tester.pump();
+        final immediate = finished;
+        await tester.pump(const Duration(milliseconds: 100));
+        await wait;
+        expect(immediate, isTrue);
+      });
+    }
+
     test('媒体解码首帧进入 paused 后放行', () async {
       final player = _StubPlayer(PlaybackState.stopped);
       unawaited(

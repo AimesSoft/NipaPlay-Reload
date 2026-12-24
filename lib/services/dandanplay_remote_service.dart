@@ -2,6 +2,7 @@ import 'package:nipaplay/security/credential_store.dart';
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'classic_mode_policy.dart';
@@ -55,6 +56,9 @@ class DandanplayRemoteService {
     }
   }
   String? get serverUrl => _baseUrl;
+  String get subtitleCacheScope => sha256
+      .convert(utf8.encode(jsonEncode([_baseUrl, _apiToken ?? ''])))
+      .toString();
   bool get tokenRequired => _tokenRequired;
   String? get lastError => _lastError;
   DateTime? get lastSyncedAt => _lastSyncedAt;

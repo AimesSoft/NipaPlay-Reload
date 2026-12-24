@@ -31,6 +31,10 @@ class _CupertinoDanmakuTracksPaneState
     if (_isLoadingLocal) return;
     final videoState = widget.videoState;
     final initialVideoPath = videoState.currentVideoPath;
+    final generation = videoState.playbackGeneration;
+    bool current() => !videoState.isDisposed &&
+        videoState.currentVideoPath == initialVideoPath &&
+        videoState.playbackGeneration == generation;
     setState(() => _isLoadingLocal = true);
 
     try {
@@ -39,26 +43,13 @@ class _CupertinoDanmakuTracksPaneState
         confirmButtonText: '选择弹幕文件',
       );
 
-      if (file == null) return;
-
-      final jsonData = await readLocalDanmakuFile(file);
-      final commentCount = jsonData['count'] as int;
-      if (videoState.isDisposed ||
-          videoState.currentVideoPath != initialVideoPath) return;
-
-      final localTrackCount = videoState.danmakuTracks.values
-          .where((track) => track['source'] == 'local')
-          .length;
-      final trackName = '本地弹幕${localTrackCount + 1}';
-
-      await videoState.loadDanmakuFromLocal(
-        jsonData,
-        trackName: trackName,
-      );
-
-      _showMessage('弹幕轨道添加成功：$trackName（$commentCount条）');
+      if (file == null || !current()) return;
+      final installed = await videoState.importLocalDanmakuFile(file);
+      if (installed == null || !current() || !mounted) return;
+      final message = '已添加${installed.name}，共${installed.count}条弹幕';
+      _showMessage(message);
     } catch (e) {
-      _showMessage('加载弹幕文件失败：$e');
+      if (current()) _showMessage('加载弹幕文件失败：$e');
     } finally {
       if (mounted) setState(() => _isLoadingLocal = false);
     }

@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nipa_harness/nipa_harness.dart';
+import 'package:nipaplay/next/memory/recent.dart';
 import 'package:nipaplay/next/tasks/sqlite_job_store.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -103,6 +104,37 @@ void main() {
     final job = (await store.list()).single;
     expect(job.revision, 1);
     expect(job.phase, 'elsewhere');
+  });
+
+  test('active memory facts keep state and creation order in one snapshot',
+      () async {
+    await _commit(store, _job('d1', 0, state: JobState.running));
+    await _commit(store, _job('d3', 0));
+    await _commit(store, _job('d2', 0));
+    await _commit(store, _job('d4', 0, state: JobState.succeeded));
+    final engine = TaskEngine(store: store, ownerDeviceId: 'device-test');
+    final facts = await activeJobFacts(engine);
+    expect(facts.map((row) => row['jobId']), ['d2', 'd3', 'd1']);
+  });
+
+  test('cold pages keep ordering, immutable snapshots and revision caching',
+      () async {
+    final other = SqliteJobStore.fromDatabase(store.database);
+    for (var i = 0; i < 205; i++) {
+      await _commit(other, _job('d${i.toString().padLeft(3, '0')}', 0,
+          note: '测' * 512));
+    }
+    final page = await store.listRecent(limit: 200);
+    expect(page.map((j) => j.jobId),
+        [for (var i = 204; i >= 5; i--) 'd${i.toString().padLeft(3, '0')}']);
+    expect(() => page.first.input['n'] = 42, throwsUnsupportedError);
+    await _commit(other, _job('d200', 1, note: '新' * 70000));
+    final all = await store.list();
+    expect(all, hasLength(205));
+    expect(all.last, same(page.first));
+    expect(all[200].revision, 1);
+    expect(all[200].input['note'], '新' * 70000);
+    expect((await store.listRecent(limit: 1)).single, same(all[200]));
   });
 
   test('a large history is listed without decoding it again', () async {

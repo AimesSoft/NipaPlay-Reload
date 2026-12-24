@@ -42,7 +42,8 @@ class MpvSession extends ChangeNotifier implements ExternalPlayerLaunchSession, 
   Timer? _processPollingTimer;
   bool _closed = false;
   bool _disposed = false; // ChangeNotifier 是否已被 dispose, dispose 后不再通知监听器
-  static const _startupWindow = Duration(milliseconds: 500);
+  bool _launching = false;
+  static const _startupWindow = Duration(seconds: 2);
 
   // 构造函数
   MpvSession(
@@ -96,10 +97,17 @@ class MpvSession extends ChangeNotifier implements ExternalPlayerLaunchSession, 
   /// 弹幕文件由本会话创建并管理, 后续更新由 [refreshDanmaku] 完成.
   @override
   Future<void> launch() async {
-
     if (_disposed || _closed) throw StateError('MpvSession 已关闭');
-    if (_processId != null) throw StateError('MpvSession 已启动');
+    if (_launching || _processId != null) throw StateError('MpvSession 已启动');
+    _launching = true;
+    try {
+      await _launch();
+    } finally {
+      _launching = false;
+    }
+  }
 
+  Future<void> _launch() async {
     final ipcPath = _createMpvIpcPath();
     final executablePath = await _resolveExecutablePath(_playerPath);
 
@@ -136,7 +144,7 @@ class MpvSession extends ChangeNotifier implements ExternalPlayerLaunchSession, 
     ];
     debugPrint(
       '[MpvSession] Launching mpv: playerPath="$_playerPath", '
-      'executablePath="$executablePath", args=$launchArgs',
+      'executablePath="$executablePath", argumentCount=${launchArgs.length}',
     );
 
     // 不通过 `open --args` 启动 mpv.app。沙盒应用交给 LaunchServices 后，
@@ -173,10 +181,14 @@ class MpvSession extends ChangeNotifier implements ExternalPlayerLaunchSession, 
       consume(process.stdout, stdoutPrefix),
     ]);
     final exitCode = process.exitCode;
-    final earlyExit = await exitCode.then<int?>((code) => code).timeout(
-      _startupWindow,
-      onTimeout: () => null,
-    );
+    final earlyExit = await _waitForStartup(exitCode, ipcPath);
+    if (_closed) {
+      captureStartup = false;
+      if (earlyExit == null) process.kill();
+      _deleteIpcSocket();
+      _deleteDanmakuFiles();
+      throw StateError('MpvSession 已关闭');
+    }
     if (earlyExit != null && earlyExit != 0) {
       await outputDone.timeout(const Duration(milliseconds: 100),
           onTimeout: () => <void>[]);
@@ -191,16 +203,55 @@ class MpvSession extends ChangeNotifier implements ExternalPlayerLaunchSession, 
     captureStartup = false;
     stdoutPrefix.clear();
     stderrPrefix.clear();
-    if (_closed) {
-      if (earlyExit == null) process.kill();
-      _deleteIpcSocket();
-      _deleteDanmakuFiles();
-      throw StateError('MpvSession 已关闭');
-    }
-
     debugPrint('[MpvSession] mpv started: pid=${process.pid}, ipcPath=$ipcPath');
 
     _startLifecycleMonitoring(exitCode);
+  }
+
+  /// 有效的播放状态比固定延时更早表明媒体已打开。IPC 套接字可能
+  /// 在打开文件失败前短暂出现，不能单独作为启动成功的依据。
+  Future<int?> _waitForStartup(Future<int> exitCode, String path) async {
+    final result = Completer<int?>();
+    Timer? retry;
+    void finish(int? code) {
+      if (!result.isCompleted) result.complete(code);
+    }
+
+    Future<void> probe() async {
+      if (_closed || result.isCompleted) return finish(null);
+      var available = Platform.isWindows;
+      if (!available) {
+        try {
+          available = await FileSystemEntity.type(path) ==
+              FileSystemEntityType.unixDomainSock;
+        } on FileSystemException {
+          // The player may be replacing its socket during startup.
+        }
+      }
+      if (available && !result.isCompleted && !_closed) {
+        final state = await _readMpvState(starting: true);
+        if (result.isCompleted || _closed) return finish(null);
+        if (state != null) {
+          _position = state.position;
+          _duration = state.duration;
+          _isPaused = state.isPaused;
+          return finish(null);
+        }
+      }
+      if (_closed || result.isCompleted) return finish(null);
+      retry = Timer(const Duration(milliseconds: 25), probe);
+    }
+
+    // 保留对无法提供 IPC 状态的旧播放器、直播流和慢速网络的兼容。
+    final timeout = Timer(_startupWindow, () => finish(null));
+    unawaited(exitCode.then(finish));
+    unawaited(probe());
+    try {
+      return await result.future;
+    } finally {
+      retry?.cancel();
+      timeout.cancel();
+    }
   }
 
   /// 终止当前外部播放器进程.
@@ -583,7 +634,7 @@ class MpvSession extends ChangeNotifier implements ExternalPlayerLaunchSession, 
     notifyListeners();
   }
 
-  Future<_ExternalPlayerPlaybackState?> _readMpvState() async {
+  Future<_ExternalPlayerPlaybackState?> _readMpvState({bool starting = false}) async {
     final path = _ipcPath;
     if (path == null || path.isEmpty) return null;
 
@@ -614,18 +665,21 @@ class MpvSession extends ChangeNotifier implements ExternalPlayerLaunchSession, 
           .timeout(const Duration(milliseconds: 800));
       await for (final line in lines) {
         final value = jsonDecode(line);
-        if (value is! Map<String, dynamic> || value['error'] != 'success') {
-          continue;
-        }
+        if (value is! Map<String, dynamic>) continue;
+        final id = value['request_id'];
+        if (id != 1 && id != 2 && id != 3) continue;
+        if (value['error'] != 'success') return null;
 
         final data = value['data'];
-        switch (value['request_id']) {
-          case 1 when data is num:
+        switch (id) {
+          case 1 when data is num && data.isFinite:
             positionSeconds = data.toDouble();
-          case 2 when data is num:
+          case 2 when data is num && data.isFinite:
             durationSeconds = data.toDouble();
           case 3 when data is bool:
             paused = data;
+          default:
+            return null;
         }
         if (positionSeconds != null &&
             durationSeconds != null &&
@@ -645,7 +699,7 @@ class MpvSession extends ChangeNotifier implements ExternalPlayerLaunchSession, 
         isPaused: paused,
       );
     } catch (error) {
-      debugPrint('[MpvSession] Failed to read mpv state: $error');
+      if (!starting) debugPrint('[MpvSession] Failed to read mpv state: $error');
       return null;
     } finally {
       socket?.destroy();

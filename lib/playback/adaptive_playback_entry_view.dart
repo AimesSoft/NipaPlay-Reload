@@ -240,76 +240,93 @@ class _NipaplayPlaybackEntryRendererState
     final secondaryDescription =
         detached ? '关闭独立窗口，并把同一个播放器移回这里' : data.content.enterUrlDescription;
 
+    final actions = material.ConstrainedBox(
+      constraints: const material.BoxConstraints(maxWidth: 620),
+      child: material.Column(
+        mainAxisSize: material.MainAxisSize.min,
+        crossAxisAlignment: material.CrossAxisAlignment.start,
+        children: [
+          material.Text(
+            detached ? '正在独立窗口播放' : data.content.emptyTitle,
+            style: material.TextStyle(
+              color: textColor,
+              fontSize: 18,
+            ),
+          ),
+          const material.SizedBox(height: 18),
+          AdaptiveMediaActionButton(
+            label: primaryLabel,
+            onPressed:
+                detached ? data.onLocateDetachedPlayer : data.onSelectFile,
+            desktopIcon: detached
+                ? material.Icons.filter_center_focus_rounded
+                : material.Icons.folder_open_rounded,
+            phoneIcon: cupertino.CupertinoIcons.folder_open,
+          ),
+          const material.SizedBox(height: 8),
+          material.Text(
+            primaryDescription,
+            style: material.TextStyle(
+              color: textColor.withValues(alpha: 0.68),
+              fontSize: 14,
+            ),
+          ),
+          const material.SizedBox(height: 18),
+          _PlaybackChoiceDivider(textColor: textColor),
+          const material.SizedBox(height: 18),
+          AdaptiveMediaActionButton(
+            label: secondaryLabel,
+            onPressed:
+                detached ? data.onReturnDetachedPlayer : data.onOpenUrlInput,
+            desktopIcon: detached
+                ? material.Icons.call_merge_rounded
+                : material.Icons.link_rounded,
+            phoneIcon: cupertino.CupertinoIcons.link,
+          ),
+          const material.SizedBox(height: 8),
+          material.Text(
+            secondaryDescription,
+            style: material.TextStyle(
+              color: textColor.withValues(alpha: 0.68),
+              fontSize: 14,
+            ),
+          ),
+        ],
+      ),
+    );
+
     return material.Center(
       child: material.SingleChildScrollView(
         padding: const material.EdgeInsets.all(32),
-        child: material.Row(
-          mainAxisSize: material.MainAxisSize.min,
-          crossAxisAlignment: material.CrossAxisAlignment.center,
-          children: [
-            _PlaybackMascot(
+        child: material.LayoutBuilder(
+          builder: (context, constraints) {
+            // A split pane or detached window can be much narrower than the
+            // desktop surface. Keep enough room for both action descriptions.
+            final stacked = constraints.maxWidth < 440;
+            final mascot = _PlaybackMascot(
               scale: data.mascotScale,
-              size: 120,
+              size: stacked ? 88 : 120,
               onTap: data.onMascotTap,
-            ),
-            const material.SizedBox(width: 20),
-            material.ConstrainedBox(
-              constraints: const material.BoxConstraints(maxWidth: 620),
-              child: material.Column(
+            );
+            if (stacked) {
+              return material.Column(
                 mainAxisSize: material.MainAxisSize.min,
-                crossAxisAlignment: material.CrossAxisAlignment.start,
                 children: [
-                  material.Text(
-                    detached ? '正在独立窗口播放' : data.content.emptyTitle,
-                    style: material.TextStyle(
-                      color: textColor,
-                      fontSize: 18,
-                    ),
-                  ),
-                  const material.SizedBox(height: 18),
-                  AdaptiveMediaActionButton(
-                    label: primaryLabel,
-                    onPressed: detached
-                        ? data.onLocateDetachedPlayer
-                        : data.onSelectFile,
-                    desktopIcon: detached
-                        ? material.Icons.filter_center_focus_rounded
-                        : material.Icons.folder_open_rounded,
-                    phoneIcon: cupertino.CupertinoIcons.folder_open,
-                  ),
-                  const material.SizedBox(height: 8),
-                  material.Text(
-                    primaryDescription,
-                    style: material.TextStyle(
-                      color: textColor.withValues(alpha: 0.68),
-                      fontSize: 14,
-                    ),
-                  ),
-                  const material.SizedBox(height: 18),
-                  _PlaybackChoiceDivider(textColor: textColor),
-                  const material.SizedBox(height: 18),
-                  AdaptiveMediaActionButton(
-                    label: secondaryLabel,
-                    onPressed: detached
-                        ? data.onReturnDetachedPlayer
-                        : data.onOpenUrlInput,
-                    desktopIcon: detached
-                        ? material.Icons.call_merge_rounded
-                        : material.Icons.link_rounded,
-                    phoneIcon: cupertino.CupertinoIcons.link,
-                  ),
-                  const material.SizedBox(height: 8),
-                  material.Text(
-                    secondaryDescription,
-                    style: material.TextStyle(
-                      color: textColor.withValues(alpha: 0.68),
-                      fontSize: 14,
-                    ),
-                  ),
+                  mascot,
+                  const material.SizedBox(height: 20),
+                  actions,
                 ],
-              ),
-            ),
-          ],
+              );
+            }
+            return material.Row(
+              mainAxisSize: material.MainAxisSize.min,
+              children: [
+                mascot,
+                const material.SizedBox(width: 20),
+                material.Flexible(child: actions),
+              ],
+            );
+          },
         ),
       ),
     );

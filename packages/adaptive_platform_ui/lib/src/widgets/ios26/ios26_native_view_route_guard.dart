@@ -9,6 +9,34 @@ import 'package:flutter/widgets.dart';
 /// visibility avoids guessing from Flutter engine overlay view bounds, which are
 /// often full-screen transparent composition surfaces.
 bool ios26NativeViewRouteIsCurrent(BuildContext context) {
-  final route = ModalRoute.of(context);
-  return route == null || route.isCurrent;
+  final parent = context
+      .dependOnInheritedWidgetOfExactType<_NativeViewRouteVisibility>();
+  return (parent?.visible ?? true) && (ModalRoute.isCurrentOf(context) ?? true);
+}
+
+/// Place immediately above a nested [Navigator]. A page can remain current
+/// inside it while a modal on the root navigator covers the entire subtree.
+class NativeViewRouteScope extends StatelessWidget {
+  const NativeViewRouteScope({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => _NativeViewRouteVisibility(
+    visible: ios26NativeViewRouteIsCurrent(context),
+    child: child,
+  );
+}
+
+class _NativeViewRouteVisibility extends InheritedWidget {
+  const _NativeViewRouteVisibility({
+    required this.visible,
+    required super.child,
+  });
+
+  final bool visible;
+
+  @override
+  bool updateShouldNotify(_NativeViewRouteVisibility oldWidget) =>
+      visible != oldWidget.visible;
 }

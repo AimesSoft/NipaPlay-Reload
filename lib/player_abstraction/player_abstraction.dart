@@ -10,6 +10,7 @@ export './abstract_player.dart'
         AsyncSeekPlayer,
         AsyncStopPlayer,
         BufferingAwarePlayer,
+        ExternalAudioPlayer,
         GifExportCapablePlayer,
         GifExportQuality,
         PlatformVideoSurfaceTarget,
@@ -25,7 +26,7 @@ import 'dart:async';
 import 'dart:ui' show Rect;
 
 import 'package:flutter/foundation.dart'; // For ValueListenable, used in AbstractPlayer
-import 'package:flutter/widgets.dart' show Widget;
+import 'package:flutter/widgets.dart' show GlobalKey, Widget;
 import 'package:video_player/video_player.dart';
 import './abstract_player.dart'
     as core_player; // Alias for the true AbstractPlayer
@@ -54,6 +55,7 @@ class Player
         core_player.PlatformVideoSurfaceTarget {
   static final ValueNotifier<bool> _noBuffering = ValueNotifier<bool>(false);
   final core_player.AbstractPlayer _delegate;
+  Future<void>? _mediaRelease;
   Future<void>? _disposeFuture;
   bool _disposeErrorHandlerAttached = false;
 
@@ -127,10 +129,23 @@ class Player
 
   ValueListenable<int?> get textureId => _delegate.textureId;
 
+  GlobalKey? get videoFrameBoundaryKey {
+    final delegate = _delegate;
+    return delegate is VideoPlayerAdapter ? delegate.frameBoundaryKey : null;
+  }
+
   String get media => _delegate.media;
   set media(String value) => _delegate.media = value;
 
   PlayerMediaInfo get mediaInfo => _delegate.mediaInfo;
+
+  // mpv can report tracks before it knows the duration, even while paused.
+  Stream<Duration>? get durationChanges {
+    final delegate = _delegate;
+    return delegate is MediaKitPlayerAdapter
+        ? delegate.durationChanges
+        : null;
+  }
 
   List<int> get activeSubtitleTracks => _delegate.activeSubtitleTracks;
   set activeSubtitleTracks(List<int> value) =>
@@ -149,6 +164,29 @@ class Player
     if (delegate is MediaKitPlayerAdapter) {
       await delegate.removeNativeSubtitleSidecar(id);
     }
+  }
+
+  Listenable? get audioTrackChanges {
+    final Object delegate = _delegate;
+    return delegate is core_player.ExternalAudioPlayer
+        ? delegate.audioTrackChanges
+        : null;
+  }
+
+  bool get supportsExternalAudio => _delegate is core_player.ExternalAudioPlayer;
+
+  Future<bool> attachExternalAudio(String path, {bool Function()? isCurrent}) {
+    final Object delegate = _delegate;
+    return delegate is core_player.ExternalAudioPlayer
+        ? delegate.attachExternalAudio(path, isCurrent: isCurrent)
+        : Future.value(false);
+  }
+
+  Future<bool> selectAudioTrack(int index) async {
+    final delegate = _delegate;
+    if (delegate is MediaKitPlayerAdapter) return delegate.selectAudioTrack(index);
+    delegate.activeAudioTracks = [index];
+    return true;
   }
 
   List<int> get activeAudioTracks => _delegate.activeAudioTracks;
@@ -404,6 +442,12 @@ class Player
   /// 设置 HTTP User-Agent（播放器请求视频时）。空字符串 = 用内核默认 UA。
   void setUserAgent(String ua) => _delegate.setUserAgent(ua);
 
+  Future<PlayerVideoDimensions?> videoSurfaceDimensions() {
+    final adapter = _delegate;
+    if (adapter is MediaKitPlayerAdapter) return adapter.videoSurfaceDimensions();
+    return Future.value();
+  }
+
   Future<void> setVideoSurfaceSize({int? width, int? height}) =>
       _delegate.setVideoSurfaceSize(width: width, height: height);
 
@@ -412,6 +456,21 @@ class Player
   // 直接播放控制方法
   Future<void> playDirectly() => _delegate.playDirectly();
   Future<void> pauseDirectly() => _delegate.pauseDirectly();
+
+  bool get supportsAsyncStop => _delegate is core_player.AsyncStopPlayer;
+
+  /// A second open can arrive while the first is waiting for native stop.
+  /// Both must wait for the same clear, even if the adapter already looks idle.
+  Future<void> releaseForMediaChange() {
+    final pending = _mediaRelease;
+    if (pending != null) return pending;
+    if (state == PlaybackState.stopped && media.isEmpty) {
+      return Future<void>.value();
+    }
+    return _mediaRelease = stopAndWait(clearMedia: true).whenComplete(() {
+      _mediaRelease = null;
+    });
+  }
 
   Future<void> stopAndWait({bool clearMedia = false}) async {
     final delegate = _delegate;
@@ -425,9 +484,9 @@ class Player
   }
 
   // 逐帧控制方法
-  void stepForward() => _delegate.stepForward();
+  Future<int?> stepForward() => _delegate.stepForward();
 
-  void stepBackward() => _delegate.stepBackward();
+  Future<int?> stepBackward() => _delegate.stepBackward();
 
   /// Erika fits the video inside its surface and composites native overlays
   /// across that entire surface, including the letterbox/pillarbox area.

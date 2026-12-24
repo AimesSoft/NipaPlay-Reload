@@ -52,6 +52,74 @@ class _RejectingDetach extends _KernelDelegate
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  group('subtitle preloading', () {
+    late Directory directory;
+    late SubtitleManager manager;
+
+    setUp(() async {
+      SharedPreferences.setMockInitialValues({});
+      directory = await Directory.systemTemp.createTemp('preload-subs-');
+      manager =
+          SubtitleManager(player: Player.withDelegate(_UnusedPlayerDelegate()));
+    });
+
+    tearDown(() async {
+      manager.dispose();
+      await directory.delete(recursive: true);
+    });
+
+    Future<File> subtitle(int number) => File(
+          '${directory.path}/$number.srt',
+        ).writeAsString('1\n00:00:00,000 --> 00:00:01,000\nCue $number\n');
+
+    test('overlapping requests for one file share a single parse', () async {
+      final file = await subtitle(1);
+      var notifications = 0;
+      manager.addListener(() => notifications++);
+      final loads = List.generate(
+        32,
+        (_) => manager.preloadSubtitleFile(file.path),
+      );
+      await Future.wait(loads);
+      expect(notifications, 1);
+      expect(manager.pathSubtitleTextAt(file.path, 500), 'Cue 1');
+      await manager.preloadSubtitleFile(file.path);
+      expect(notifications, 1);
+    });
+
+    test('new episodes release old entries and keep stacked tracks', () async {
+      final first = await subtitle(0);
+      final second = await subtitle(1);
+      await manager.addExternalSubtitleToStack(first.path);
+      await manager.addExternalSubtitleToStack(second.path);
+      await manager.preloadSubtitleFile(first.path);
+      await manager.preloadSubtitleFile(second.path);
+      for (var i = 2; i <= 16; i++) {
+        await manager.preloadSubtitleFile((await subtitle(i)).path);
+      }
+      expect(manager.pathSubtitleTextAt(first.path, 500), 'Cue 0');
+      expect(manager.pathSubtitleTextAt(second.path, 500), 'Cue 1');
+      expect(manager.getCachedSubtitle('${directory.path}/2.srt'), isNull);
+      expect(manager.pathSubtitleTextAt('${directory.path}/16.srt', 500),
+          'Cue 16');
+    });
+
+    test('a missing file can be retried and closed loads cannot repopulate',
+        () async {
+      final path = '${directory.path}/1.srt';
+      await manager.preloadSubtitleFile(path);
+      await subtitle(1);
+      await manager.preloadSubtitleFile(path);
+      expect(manager.pathSubtitleTextAt(path, 500), 'Cue 1');
+      final other =
+          SubtitleManager(player: Player.withDelegate(_UnusedPlayerDelegate()));
+      final loading = other.preloadSubtitleFile(path);
+      other.dispose();
+      await loading;
+      expect(other.getCachedSubtitle(path), isNull);
+    });
+  });
+
   test('subtitle index is replaced when a cached file changes', () async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final directory =
@@ -266,6 +334,40 @@ void main() {
       await manager.selectEmbeddedSubtitleTrack(1);
       expect(manager.hasActiveNativeExternalSubtitle, isFalse);
       expect(delegate.activeSubtitleTracks, [1]);
+    });
+
+    test('removing a primary restores the remaining overlay after reopening',
+        () async {
+      final video = await File('${dir.path}/movie.mkv').writeAsString('video');
+      final other = await File('${dir.path}/movie.en.srt')
+          .writeAsString(await srt.readAsString());
+      manager.setCurrentVideoPath(video.path);
+      await manager.addExternalSubtitleToStack(srt.path);
+      await manager.addExternalSubtitleToStack(other.path);
+      await Future.wait([manager.preloadSubtitleFile(other.path), manager.preloadSubtitleFile(srt.path)]);
+      expect(await manager.getVideoSubtitlePath(video.path), srt.path);
+      await manager.removeExternalSubtitleFromStack(srt.path);
+      expect(await manager.getVideoSubtitlePath(video.path), other.path);
+
+      manager.clearExternalSubtitle();
+      await manager.autoDetectAndLoadSubtitle(video.path);
+      expect(manager.getAllActiveExternalSubtitlePaths(), [other.path]);
+      await manager.removeExternalSubtitleFromStack(other.path);
+      expect(await manager.getVideoSubtitlePath(video.path), isNull);
+      expect(await SubtitleService().getLastActiveSubtitleIndex(video.path), isNull);
+    });
+
+    test('clearing a playback preserves the mapping while explicit off clears it',
+        () async {
+      final video = '${dir.path}/movie.mkv';
+      manager.setCurrentVideoPath(video);
+      await manager.addExternalSubtitleToStack(srt.path);
+      manager.clearExternalSubtitle();
+      expect(await manager.getVideoSubtitlePath(video), srt.path);
+      await manager.addExternalSubtitleToStack(srt.path);
+      await manager.preloadSubtitleFile(srt.path);
+      await manager.disableAllSubtitles();
+      expect(await manager.getVideoSubtitlePath(video), isNull);
     });
 
     test('after displacement the persisted stack contains only the active SRT',

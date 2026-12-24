@@ -77,10 +77,12 @@ class ChineseConverter {
   }
 
   // 转换BangumiAnime对象
-  static Future<BangumiAnime> convertAnime(BangumiAnime anime) async {
+  static Future<BangumiAnime> convertAnime(
+    BangumiAnime anime, {
+    bool? isTraditional,
+  }) async {
     try {
-      // 从shared preferences获取语言设置
-      bool isTraditional = await isTraditionalChineseEnvironment(null);
+      isTraditional ??= await isTraditionalChineseEnvironment(null);
 
       if (!isTraditional) {
         return anime; // 非繁体中文环境，不转换

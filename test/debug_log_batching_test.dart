@@ -5,6 +5,50 @@ import 'package:nipaplay/services/debug_log_service.dart';
 import 'package:nipaplay/services/file_log_service_io.dart';
 
 void main() {
+  test('tags reflect evictions and only change when tags come or go', () {
+    final logs = DebugLogService.forTesting();
+    addTearDown(logs.dispose);
+    logs.addLog('first', tag: 'only-once');
+    logs.addLog('second', tag: 'common');
+    final tags = logs.tags;
+    expect(tags, ['common', 'only-once']);
+    expect(() => tags.clear(), throwsUnsupportedError);
+    for (var i = 0; i < 4998; i++) {
+      logs.addLog('entry $i', tag: 'common');
+    }
+    expect(logs.tags, same(tags));
+    logs.addLog('newest', tag: 'common');
+    expect(logs.tags, ['common']);
+    expect(logs.hasTag('only-once'), isFalse);
+    expect(logs.getLogStatistics()['tag_common'], 5000);
+    logs.clearLogs();
+    expect(logs.tags, ['LogService']);
+  });
+
+  test('filter snapshots stay consistent across counters, searches and updates',
+      () {
+    final logs = DebugLogService.forTesting();
+    addTearDown(logs.dispose);
+    final view = DebugLogView(logs);
+    logs
+      ..addLog('OK', tag: 'player')
+      ..addError('Media FORMAT', tag: 'player')
+      ..addError('Other FORMAT', tag: 'remote');
+    final all = view.entries();
+    final match = view.entries(tag: 'player', level: 'ERROR', search: 'format');
+    expect(match.single.message, 'Media FORMAT');
+    expect(view.entries(search: 'FORMAT', level: 'ERROR', tag: 'player'),
+        same(match));
+    expect(() => match.clear(), throwsUnsupportedError);
+    logs.addError('new format', tag: 'player');
+    expect(view.entries(tag: 'player', level: 'ERROR', search: 'format'),
+        hasLength(2));
+    expect(all, hasLength(3));
+    expect(view.entries(), hasLength(4));
+    logs.clearLogs();
+    expect(view.entries(tag: 'player'), isEmpty);
+  });
+
   test('stop queued during startup leaves the writer stopped', () async {
     final directory =
         await Directory.systemTemp.createTemp('nipaplay-log-lifecycle-');

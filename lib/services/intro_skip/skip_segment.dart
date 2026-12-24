@@ -1,9 +1,9 @@
-/// 可跳过区间的类型。当前只有片头，片尾留出扩展位。
+/// 可跳过区间的类型。
 enum SkipSegmentKind {
   /// 片头（OP / 开场）。
   opening,
 
-  /// 片尾（ED / 结尾）。暂未接入，保留语义避免将来改动模型。
+  /// 片尾（ED / 结尾）。
   ending,
 }
 
@@ -77,6 +77,12 @@ class SkipSegment {
     required this.endSeconds,
     this.evidenceCount = 0,
   });
+
+  /// Reject invalid intervals before conversion to a microsecond Duration.
+  bool get hasValidRange =>
+      startSeconds >= 0 &&
+      endSeconds > startSeconds &&
+      endSeconds <= 9223372036854; // Largest whole second in signed 64-bit µs.
 
   /// 给定播放位置是否落在该区间内。
   bool containsSeconds(double seconds) =>

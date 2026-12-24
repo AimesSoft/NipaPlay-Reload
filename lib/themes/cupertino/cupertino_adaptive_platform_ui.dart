@@ -489,8 +489,18 @@ class AdaptiveSegmentedControl extends StatelessWidget {
           enabled: enabled,
         ),
     ];
+    // Glass supplies its own weights and colors, but its standalone text
+    // styles would otherwise lose the app's font, fallback and CJK locale.
+    final label = Theme.of(context).textTheme.labelMedium;
+    final typography = TextStyle(
+      fontFamily: label?.fontFamily,
+      fontFamilyFallback: label?.fontFamilyFallback,
+      locale: label?.locale,
+    );
     Widget control = GlassSegmentedControl(
       segments: segments,
+      selectedTextStyle: typography,
+      unselectedTextStyle: typography,
       selectedIndex: selectedIndex,
       onSegmentSelected: enabled ? onValueChanged : _noopInt,
       height: height,

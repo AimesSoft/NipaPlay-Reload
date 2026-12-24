@@ -10,8 +10,21 @@ import 'lab_profile.dart';
 import 'platform_identity_io.dart' as platform_identity;
 
 class StorageService {
+  static int _storageRevision = 0;
+
+  /// Consumers that keep paths in memory should invalidate them on a move.
+  static int get storageRevision => _storageRevision;
+
+  static Directory? _debugDirectory;
+
   @visibleForTesting
-  static Directory? debugAppStorageDirectoryOverride;
+  static Directory? get debugAppStorageDirectoryOverride => _debugDirectory;
+
+  @visibleForTesting
+  static set debugAppStorageDirectoryOverride(Directory? value) {
+    if (_debugDirectory?.path != value?.path) _storageRevision++;
+    _debugDirectory = value;
+  }
 
   // 用户自定义存储路径的SharedPreferences键
   static const String _customStoragePathKey = 'custom_storage_path';
@@ -24,7 +37,8 @@ class StorageService {
     try {
       debugPrint('保存自定义存储路径: $path');
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_customStoragePathKey, path);
+      if (!await prefs.setString(_customStoragePathKey, path)) return false;
+      if (_currentStoragePath != path) _storageRevision++;
       _currentStoragePath = path;
       return true;
     } catch (e) {
@@ -57,7 +71,8 @@ class StorageService {
   static Future<bool> clearCustomStoragePath() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.remove(_customStoragePathKey);
+      if (!await prefs.remove(_customStoragePathKey)) return false;
+      _storageRevision++;
       _currentStoragePath = null;
       debugPrint('已清除自定义存储路径');
       return true;

@@ -139,7 +139,10 @@ class ConcurrentVideoProcessor {
       required Future<bool> Function() continueProcessing}) async {
     try {
       final videoInfo = await (getVideoInfo == null
-              ? DanmakuMatchingService.instance.getVideoInfo(videoPath)
+              ? DanmakuMatchingService.instance.getVideoInfo(
+                  videoPath,
+                  includeComments: false,
+                )
               : getVideoInfo(videoPath))
           .timeout(_requestTimeout, onTimeout: () {
         throw TimeoutException('获取视频信息超时 (${_displayName(videoPath)})');

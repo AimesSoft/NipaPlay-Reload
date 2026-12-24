@@ -8,6 +8,7 @@ import 'package:nipa_harness/nipa_harness.dart';
 import 'package:nipaplay/models/torrent_task.dart';
 import 'package:nipaplay/services/app_http_proxy.dart';
 import 'package:nipaplay/services/system_proxy_service.dart';
+import 'package:nipaplay/utils/http_byte_range.dart';
 import 'package:path/path.dart' as p;
 
 import 'download_backend.dart';
@@ -50,6 +51,7 @@ final class HttpDownloadBackend implements DownloadBackend {
       Duration(seconds: [1, 2, 5, 10, 30][(failures - 1).clamp(0, 4)]);
 
   final _sessions = <String, _Session>{};
+  final _adding = <String, (_TransferStop, Future<DownloadSnapshot>)>{};
   Future<void>? _loaded;
   bool _closed = false;
 
@@ -134,12 +136,15 @@ final class HttpDownloadBackend implements DownloadBackend {
   Future<_Opened> _open(Uri uri,
       {int offset = 0,
       String? ifRange,
-      Future<void>? abort,
+      _TransferStop? abort,
+      _DownloadConnection? reuse,
       String method = 'GET',
       String? range}) async {
-    await _ensureProxySettings();
-    final client = _client();
-    abort?.then((_) => client.close(force: true));
+    if (reuse == null) await _ensureProxySettings();
+    if (abort?.isStopped == true) throw const HttpException('Transfer stopped');
+    final connection = reuse ?? _DownloadConnection(_client());
+    final client = connection.client;
+    final detach = abort?.listen(connection.close);
     try {
       final request = method == 'HEAD'
           ? await client.headUrl(uri).timeout(connectTimeout)
@@ -159,10 +164,15 @@ final class HttpDownloadBackend implements DownloadBackend {
       for (final hop in response.redirects) {
         finalUri = finalUri.resolveUri(hop.location);
       }
-      return _Opened(client, response, finalUri);
+      if (abort?.isStopped == true) {
+        throw const HttpException('Transfer stopped');
+      }
+      return _Opened(connection, response, finalUri);
     } catch (_) {
-      client.close(force: true);
+      connection.close();
       rethrow;
+    } finally {
+      detach?.call();
     }
   }
 
@@ -184,7 +194,7 @@ final class HttpDownloadBackend implements DownloadBackend {
       try {
         opened = await _open(uri, method: 'HEAD');
         if (opened.response.statusCode >= 400) {
-          opened.client.close(force: true);
+          opened.connection.close();
           opened = null;
         }
       } on Exception catch (_) {
@@ -197,11 +207,12 @@ final class HttpDownloadBackend implements DownloadBackend {
       final r = opened.response;
       final headers = r.headers;
       final partial = r.statusCode == HttpStatus.partialContent;
-      final rangeTotal = partial
-          ? _contentRange(headers.value(HttpHeaders.contentRangeHeader))?.total
-          : null;
-      final length =
-          rangeTotal ?? (r.contentLength >= 0 ? r.contentLength : null);
+      final range = partial ? _responseRange(r) : null;
+      final validProbe = range != null && range.start == 0;
+      // A one-byte probe's Content-Length is never the whole file size.
+      final length = partial
+          ? (validProbe ? range.total : null)
+          : (r.contentLength >= 0 ? r.contentLength : null);
       final advertised =
           (headers.value(HttpHeaders.acceptRangesHeader) ?? '').toLowerCase();
       return {
@@ -211,12 +222,10 @@ final class HttpDownloadBackend implements DownloadBackend {
         'redirects': r.redirects.length,
         'statusCode': r.statusCode,
         'method': method == 'HEAD' ? 'HEAD' : 'GET Range 0-0',
-        'contentLength': method == 'GET' && !partial && r.statusCode == 200
-            ? (r.contentLength >= 0 ? r.contentLength : null)
-            : length,
+        'contentLength': length,
         'contentType': headers.value(HttpHeaders.contentTypeHeader),
         'acceptRanges':
-            method == 'GET' ? partial : advertised.contains('bytes'),
+            method == 'GET' ? validProbe : advertised.contains('bytes'),
         'fileName': _responseName(headers, opened.uri),
         'lastModified': headers.value(HttpHeaders.lastModifiedHeader),
         'etag': headers.value(HttpHeaders.etagHeader),
@@ -224,7 +233,7 @@ final class HttpDownloadBackend implements DownloadBackend {
     } on Exception catch (error) {
       throw _classify(error, 'Preview');
     } finally {
-      if (opened != null) opened.client.close(force: true);
+      if (opened != null) opened.connection.close();
     }
   }
 
@@ -263,15 +272,30 @@ final class HttpDownloadBackend implements DownloadBackend {
     if (s.finished) return await done.exists() ? await done.length() : 0;
     final part = File(s.partPath);
     final segments = s.segments;
+    final length = await part.exists() ? await part.length() : 0;
     if (segments != null) {
-      if (!await part.exists()) {
-        for (final segment in segments) {
-          segment.done = 0;
-        }
-      }
-      return segments.fold<int>(0, (sum, segment) => sum + segment.done);
+      await _recoverSegments(s, length);
+      return s.bytes;
     }
-    return await part.exists() ? await part.length() : 0;
+    return length;
+  }
+
+  /// A partial file can be truncated while paused or between launches. Cap
+  /// every range before preallocation creates a zero-filled tail. Save any
+  /// correction first so another restart cannot mistake those zeros for data.
+  Future<void> _recoverSegments(_Session s, int length) async {
+    var changed = false;
+    var saved = 0;
+    for (final segment in s.segments!) {
+      final available =
+          (length - segment.start).clamp(0, segment.end - segment.start);
+      final done = segment.done.clamp(0, available);
+      changed |= done != segment.done;
+      segment.done = done;
+      saved += done;
+    }
+    s.bytes = saved;
+    if (changed) await _persist(s);
   }
 
   /// Writes are serialized: segment progress is saved while workers run, and
@@ -299,10 +323,16 @@ final class HttpDownloadBackend implements DownloadBackend {
 
   Future<void> close() async {
     _closed = true;
+    for (final (stop, _) in _adding.values) {
+      stop.stop();
+    }
     for (final session in _sessions.values) {
-      session.stop?.complete();
+      session.stop?.stop();
     }
     await Future.wait([
+      // The caller of add() receives any error, including cancellation.
+      for (final (_, result) in _adding.values)
+        result.then<void>((_) {}, onError: (Object _) {}),
       for (final session in _sessions.values)
         if (session.worker != null) session.worker!
     ]);
@@ -447,20 +477,31 @@ final class HttpDownloadBackend implements DownloadBackend {
     final id = request.infoHash.startsWith('http-')
         ? request.infoHash.substring(5)
         : sha1.convert(utf8.encode(_normalize(uri))).toString();
+    if (_closed) throw const DownloadAddStopped();
     final known = _sessions[id];
     if (known != null) return _snapshot(known);
-    var stopped = false;
-    final abort = Completer<void>();
-    unawaited(stopRequested?.then((_) {
-      stopped = true;
-      if (!abort.isCompleted) abort.complete();
-    }));
+    // Overlapping adds for the same URL share both the initial response and
+    // the state file. No second writer can publish the same session.
+    final pending = _adding[id];
+    if (pending != null) return pending.$2;
+    final abort = _TransferStop();
+    unawaited(stopRequested?.then((_) => abort.stop()));
+    final result = _add(request, uri, id, abort).whenComplete(() {
+      _adding.remove(id);
+    });
+    _adding[id] = (abort, result);
+    return result;
+  }
+
+  Future<DownloadSnapshot> _add(
+      DownloadRequest request, Uri uri, String id, _TransferStop abort) async {
+    File? reserved;
     _Opened opened;
     var handedOver = false;
     try {
-      opened = await _open(uri, abort: abort.future);
+      opened = await _open(uri, abort: abort);
     } on Exception catch (error) {
-      if (stopped) throw const DownloadAddStopped();
+      if (abort.isStopped) throw const DownloadAddStopped();
       throw _classify(error, 'Download');
     }
     try {
@@ -477,7 +518,8 @@ final class HttpDownloadBackend implements DownloadBackend {
       }
       final created = !await Directory(directory).exists();
       await Directory(directory).create(recursive: true);
-      final fileName = await _freeName(directory, name);
+      final (fileName, part) = await _reservePart(directory, name);
+      reserved = part;
       final advertised =
           (headers.value(HttpHeaders.acceptRangesHeader) ?? '').toLowerCase();
       final session = _Session(
@@ -502,10 +544,11 @@ final class HttpDownloadBackend implements DownloadBackend {
           : advertised.contains('bytes')
               ? true
               : false;
-      if (stopped) throw const DownloadAddStopped();
+      if (abort.isStopped) throw const DownloadAddStopped();
       _plan(session, request.connections ?? 1);
       await _persist(session);
       _sessions[id] = session;
+      reserved = null; // Owned by the committed session, including after pause.
       if (session.segments == null) {
         handedOver = true;
         _start(session, opened);
@@ -516,25 +559,36 @@ final class HttpDownloadBackend implements DownloadBackend {
       }
       return _snapshot(session);
     } finally {
-      if (!handedOver) opened.client.close(force: true);
+      if (!handedOver) opened.connection.close();
+      if (reserved != null) {
+        try {
+          await reserved.delete();
+        } on FileSystemException {
+          // Preserve the original error if cleanup itself is unavailable.
+        }
+      }
     }
   }
 
-  /// A name that exists neither as a file nor as a partial file, nor in
-  /// another session: an existing file is never overwritten, the new one gets
-  /// ` (1)`, ` (2)` ... before its extension.
-  Future<String> _freeName(String directory, String name) async {
+  /// Exclusive creation also covers two different URLs that resolve to the
+  /// same file name before either session has finished saving its state.
+  Future<(String, File)> _reservePart(String directory, String name) async {
     final extension = p.extension(name);
     final stem = p.basenameWithoutExtension(name);
     for (var n = 0;; n++) {
       final candidate = n == 0 ? name : '$stem ($n)$extension';
-      final path = p.join(directory, candidate);
-      if (!await FileSystemEntity.isLink(path) &&
-          !await File(path).exists() &&
-          !await Directory(path).exists() &&
-          !await File('$path$partSuffix').exists() &&
-          !_sessions.values.any((s) => s.filePath == p.normalize(path))) {
-        return candidate;
+      final path = p.normalize(p.join(directory, candidate));
+      final part = File('$path$partSuffix');
+      if (_sessions.values
+              .any((s) => s.filePath == path || s.filePath == part.path) ||
+          await FileSystemEntity.type(path, followLinks: false) !=
+              FileSystemEntityType.notFound) {
+        continue;
+      }
+      try {
+        return (candidate, await part.create(exclusive: true));
+      } on PathExistsException {
+        continue;
       }
     }
   }
@@ -595,7 +649,7 @@ final class HttpDownloadBackend implements DownloadBackend {
   }
 
   Future<void> _stop(_Session s) async {
-    s.stop?.complete();
+    s.stop?.stop();
     await s.worker;
   }
 
@@ -603,19 +657,19 @@ final class HttpDownloadBackend implements DownloadBackend {
 
   void _start(_Session s, _Opened? first) {
     if (s.worker != null || _closed) {
-      first?.client.close(force: true);
+      first?.connection.close();
       return;
     }
-    final stop = s.stop = Completer<void>();
+    final stop = s.stop = _TransferStop();
     s.worker = _work(s, first, stop).whenComplete(() {
       s.worker = null;
       s.stop = null;
     });
   }
 
-  Future<void> _work(_Session s, _Opened? first, Completer<void> stop) async {
+  Future<void> _work(_Session s, _Opened? first, _TransferStop stop) async {
     if (s.segments != null) {
-      first?.client.close(force: true);
+      first?.connection.close();
       first = null;
       if (await _workSegments(s, stop)) return;
     }
@@ -623,9 +677,9 @@ final class HttpDownloadBackend implements DownloadBackend {
   }
 
   Future<void> _workSingle(
-      _Session s, _Opened? first, Completer<void> stop) async {
+      _Session s, _Opened? first, _TransferStop stop) async {
     var failures = 0;
-    while (!stop.isCompleted && !_closed) {
+    while (!stop.isStopped && !_closed) {
       _Opened? opened = first;
       first = null;
       final before = s.received;
@@ -638,15 +692,23 @@ final class HttpDownloadBackend implements DownloadBackend {
             offset = 0;
           }
           opened = await _open(Uri.parse(s.url),
-              offset: offset,
-              ifRange: s.etag != null && !s.etag!.startsWith('W/')
-                  ? s.etag
-                  : s.lastModified,
-              abort: stop.future);
+              offset: offset, ifRange: _validator(s), abort: stop);
         }
-        final outcome = await _receive(s, opened, offset, stop);
-        if (outcome == _Outcome.aborted) return;
-        if (outcome == _Outcome.restart) continue;
+        var outcome = await _receive(s, opened, offset, stop);
+        while (outcome == _Outcome.nextRange && !stop.isStopped) {
+          offset = s.bytes;
+          opened = await _open(Uri.parse(s.url),
+              offset: offset,
+              ifRange: _validator(s),
+              abort: stop,
+              reuse: opened!.connection);
+          outcome = await _receive(s, opened, offset, stop);
+        }
+        if (stop.isStopped || outcome == _Outcome.aborted) return;
+        if (outcome == _Outcome.restart) {
+          failures = 0;
+          continue;
+        }
         s.lastError = null;
         await _finalize(s);
         return;
@@ -659,7 +721,7 @@ final class HttpDownloadBackend implements DownloadBackend {
         }
         s.noteError(failure.message, _now());
       } on Exception catch (error) {
-        if (stop.isCompleted) return;
+        if (stop.isStopped) return;
         final failure = _classify(error, 'Download');
         if (!failure.retryable) {
           s.failure = failure;
@@ -668,13 +730,12 @@ final class HttpDownloadBackend implements DownloadBackend {
         }
         s.noteError(failure.message, _now());
       } finally {
-        opened?.client.close(force: true);
+        opened?.connection.close();
       }
-      if (stop.isCompleted) return;
+      if (stop.isStopped) return;
       failures = s.received > before ? 1 : failures + 1;
       s.retries++;
-      await Future.any(
-          [Future<void>.delayed(_retryDelay(failures)), stop.future]);
+      await stop.wait(_retryDelay(failures));
     }
   }
 
@@ -713,46 +774,44 @@ final class HttpDownloadBackend implements DownloadBackend {
   /// Runs the segments in parallel until the file is complete, stopped or
   /// failed. Returns true when the worker is finished, false when the server
   /// turned out not to serve ranges and the single connection must go on.
-  Future<bool> _workSegments(_Session s, Completer<void> stop) async {
+  Future<bool> _workSegments(_Session s, _TransferStop stop) async {
     var replans = 0;
-    while (!stop.isCompleted && !_closed) {
+    while (!stop.isStopped && !_closed) {
       final segments = s.segments!;
       final total = s.expectedSize!;
       final part = File(s.partPath);
       try {
-        if (!await part.exists()) {
-          for (final segment in segments) {
-            segment.done = 0;
-          }
-          s.bytes = 0;
-        }
         final handle = await part.open(mode: FileMode.append);
         try {
-          if (await handle.length() != total) await handle.truncate(total);
+          final length = await handle.length();
+          await _recoverSegments(s, length);
+          if (length != total) await handle.truncate(total);
         } finally {
           await handle.close();
         }
       } on FileSystemException catch (error) {
         s.noteError(error.toString(), _now());
-        await Future.any([Future<void>.delayed(_retryDelay(1)), stop.future]);
+        await stop.wait(_retryDelay(1));
         continue;
       }
-      final halt = Completer<void>();
+      final halt = _TransferStop();
       var next = _Switch.none;
       void leave(_Switch why) {
         if (next == _Switch.none) next = why;
-        if (!halt.isCompleted) halt.complete();
+        halt.stop();
       }
 
-      unawaited(stop.future.then((_) {
-        if (!halt.isCompleted) halt.complete();
-      }));
-      await Future.wait([
-        for (final segment in segments)
-          if (!segment.complete) _runSegment(s, segment, halt, leave)
-      ]);
-      if (!halt.isCompleted) halt.complete();
-      if (stop.isCompleted || _closed || s.failure != null) {
+      final detach = stop.listen(halt.stop);
+      try {
+        await Future.wait([
+          for (final segment in segments)
+            if (!segment.complete) _runSegment(s, segment, halt, leave)
+        ]);
+      } finally {
+        detach();
+        halt.stop();
+      }
+      if (stop.isStopped || _closed || s.failure != null) {
         await _persist(s);
         return true;
       }
@@ -781,19 +840,23 @@ final class HttpDownloadBackend implements DownloadBackend {
     return true;
   }
 
-  Future<void> _runSegment(_Session s, _Segment segment, Completer<void> halt,
+  Future<void> _runSegment(_Session s, _Segment segment, _TransferStop halt,
       void Function(_Switch) leave) async {
     var failures = 0;
-    while (!halt.isCompleted && !segment.complete) {
+    while (!halt.isStopped && !segment.complete) {
       final before = segment.done;
       _Opened? opened;
       try {
-        opened = await _open(Uri.parse(s.url),
-            range: 'bytes=${segment.next}-${segment.end - 1}',
-            ifRange: _validator(s),
-            abort: halt.future);
-        final outcome = await _receiveSegment(s, segment, opened, halt, leave);
-        if (outcome != _Outcome.done) return;
+        _Outcome outcome;
+        do {
+          opened = await _open(Uri.parse(s.url),
+              range: 'bytes=${segment.next}-${segment.end - 1}',
+              ifRange: _validator(s),
+              abort: halt,
+              reuse: opened?.connection);
+          outcome = await _receiveSegment(s, segment, opened, halt, leave);
+        } while (outcome == _Outcome.nextRange && !halt.isStopped);
+        if (halt.isStopped || outcome == _Outcome.aborted) return;
         if (segment.complete) {
           segment.error = null;
           _refreshError(s);
@@ -803,33 +866,32 @@ final class HttpDownloadBackend implements DownloadBackend {
             'The server ended a segment at ${segment.done} of ${segment.end - segment.start} bytes.',
             retryable: true);
       } on Failure catch (failure) {
-        if (halt.isCompleted) return;
+        if (halt.isStopped) return;
         if (!failure.retryable) {
           s.failure = failure;
           s.lastError = null;
-          halt.complete();
+          halt.stop();
           return;
         }
         segment.error = failure.message;
         s.noteError(failure.message, _now());
       } on Exception catch (error) {
-        if (halt.isCompleted) return;
+        if (halt.isStopped) return;
         final failure = _classify(error, 'Download');
         if (!failure.retryable) {
           s.failure = failure;
-          halt.complete();
+          halt.stop();
           return;
         }
         segment.error = failure.message;
         s.noteError(failure.message, _now());
       } finally {
-        opened?.client.close(force: true);
+        opened?.connection.close();
       }
-      if (halt.isCompleted) return;
+      if (halt.isStopped) return;
       failures = segment.done > before ? 1 : failures + 1;
       s.retries++;
-      await Future.any(
-          [Future<void>.delayed(_retryDelay(failures)), halt.future]);
+      await halt.wait(_retryDelay(failures));
     }
   }
 
@@ -838,7 +900,7 @@ final class HttpDownloadBackend implements DownloadBackend {
   }
 
   Future<_Outcome> _receiveSegment(_Session s, _Segment segment, _Opened opened,
-      Completer<void> halt, void Function(_Switch) leave) async {
+      _TransferStop halt, void Function(_Switch) leave) async {
     final response = opened.response;
     final status = response.statusCode;
     final headers = response.headers;
@@ -850,12 +912,8 @@ final class HttpDownloadBackend implements DownloadBackend {
           response.contentLength >= 0 ? response.contentLength : null;
       final etag = headers.value(HttpHeaders.etagHeader);
       final modified = headers.value(HttpHeaders.lastModifiedHeader);
-      final changed = status == HttpStatus.ok &&
-          ((etag != null && s.etag != null && etag != s.etag) ||
-              (modified != null &&
-                  s.lastModified != null &&
-                  modified != s.lastModified) ||
-              (length != null && length != s.expectedSize));
+      final changed =
+          status == HttpStatus.ok && _representationChanged(s, headers, length);
       if (status == HttpStatus.ok) {
         s.etag = etag ?? s.etag;
         s.lastModified = modified ?? s.lastModified;
@@ -875,11 +933,20 @@ final class HttpDownloadBackend implements DownloadBackend {
       throw _statusFailure(status, response.reasonPhrase) ??
           _transientStatus(status, response.reasonPhrase);
     }
-    final range = _contentRange(headers.value(HttpHeaders.contentRangeHeader));
+    final range = _responseRange(response);
+    if (range != null && _representationChanged(s, headers, range.total)) {
+      // A gateway may return 206 even after the representation changes.
+      // Retire every old segment before accepting bytes of the new edition.
+      s.etag = headers.value(HttpHeaders.etagHeader);
+      s.lastModified = headers.value(HttpHeaders.lastModifiedHeader);
+      if (range.total != null) s.expectedSize = range.total;
+      s.resume = 'rejected';
+      leave(_Switch.replan);
+      return _Outcome.aborted;
+    }
     if (range == null ||
         range.start != segment.next ||
-        (range.total != null && range.total != s.expectedSize)) {
-      if (range?.total != null) s.expectedSize = range!.total;
+        range.end >= segment.end) {
       s.resume = 'rejected';
       if (anyDone) {
         leave(_Switch.replan);
@@ -889,61 +956,17 @@ final class HttpDownloadBackend implements DownloadBackend {
       }
       return _Outcome.aborted;
     }
+    s.etag ??= headers.value(HttpHeaders.etagHeader);
+    s.lastModified ??= headers.value(HttpHeaders.lastModifiedHeader);
     if (segment.done > 0) s.resume = 'confirmed';
     s.statusCode = status;
     s.finalUrl = opened.uri.toString();
-    final file = await File(s.partPath).open(mode: FileMode.append);
-    await file.setPosition(segment.next);
-    final done = Completer<void>();
-    Future<void>? writing;
-    late final StreamSubscription<List<int>> subscription;
-    subscription = response.timeout(idleTimeout).listen((chunk) {
-      subscription.pause();
-      final room = segment.end - segment.next;
-      final data = chunk.length > room ? chunk.sublist(0, room) : chunk;
-      writing = file.writeFrom(data).then((_) {
-        final now = _now();
-        segment.done += data.length;
-        s.bytes += data.length;
-        s.received += data.length;
-        s.lastProgress = now;
-        segment.error = null;
-        _refreshError(s);
-        s.samples.add((at: now, received: s.received));
-        _persistSoon(s);
-        if (done.isCompleted) return;
-        if (segment.complete) {
-          done.complete();
-        } else {
-          subscription.resume();
-        }
-      }, onError: (Object error, StackTrace stack) {
-        if (!done.isCompleted) done.completeError(error, stack);
-      });
-    }, onError: (Object error, StackTrace stack) {
-      if (!done.isCompleted) done.completeError(error, stack);
-    }, onDone: () {
-      if (!done.isCompleted) done.complete();
-    }, cancelOnError: true);
-    unawaited(halt.future.then((_) {
-      opened.client.close(force: true);
-      unawaited(subscription.cancel());
-      if (!done.isCompleted) done.complete();
-    }));
-    try {
-      await done.future;
-    } finally {
-      unawaited(subscription.cancel());
-      try {
-        await writing;
-      } on Object {
-        // The write failure was already reported through [done].
-      }
-      await file.close();
+    await _writeResponse(s, response, halt, range: range, segment: segment);
+    if (halt.isStopped && !segment.complete) return _Outcome.aborted;
+    if (!segment.complete && segment.next == range.end + 1) {
+      return _Outcome.nextRange;
     }
-    return halt.isCompleted && !segment.complete
-        ? _Outcome.aborted
-        : _Outcome.done;
+    return _Outcome.done;
   }
 
   Future<int> _partBytes(_Session s) async {
@@ -958,12 +981,19 @@ final class HttpDownloadBackend implements DownloadBackend {
   }
 
   Future<_Outcome> _receive(
-      _Session s, _Opened opened, int offset, Completer<void> stop) async {
+      _Session s, _Opened opened, int offset, _TransferStop stop) async {
     final response = opened.response;
     final status = response.statusCode;
+    final headers = response.headers;
     if (status == HttpStatus.requestedRangeNotSatisfiable && offset > 0) {
-      if (s.expectedSize == offset) return _Outcome.done;
+      final range = headers.value(HttpHeaders.contentRangeHeader);
+      if (s.expectedSize == offset &&
+          range?.toLowerCase() == 'bytes */$offset' &&
+          !_representationChanged(s, headers, offset)) {
+        return _Outcome.done;
+      }
       await _truncate(s);
+      s.resume = 'rejected';
       return _Outcome.restart;
     }
     if (status != 200 && status != 206) {
@@ -971,16 +1001,23 @@ final class HttpDownloadBackend implements DownloadBackend {
           _transientStatus(status, response.reasonPhrase);
     }
     var start = offset;
-    final headers = response.headers;
+    final range = status == 206 ? _responseRange(response) : null;
     if (status == 206) {
-      final range =
-          _contentRange(headers.value(HttpHeaders.contentRangeHeader));
-      if (range == null || range.start != offset) {
+      if (range == null ||
+          range.start != offset ||
+          (range.total == null && s.expectedSize == null) ||
+          (offset > 0 && _representationChanged(s, headers, range.total))) {
         await _truncate(s);
         s.resume = 'rejected';
+        if (offset == 0) {
+          throw const Failure(FailureCode.unavailable,
+              'The server returned an unusable byte range.');
+        }
         return _Outcome.restart;
       }
       if (range.total != null) s.expectedSize = range.total;
+      s.etag ??= headers.value(HttpHeaders.etagHeader);
+      s.lastModified ??= headers.value(HttpHeaders.lastModifiedHeader);
       s.resume = 'confirmed';
     } else {
       if (offset > 0) {
@@ -989,50 +1026,23 @@ final class HttpDownloadBackend implements DownloadBackend {
         start = 0;
         s.resume = 'ignored';
       }
-      if (response.contentLength >= 0) s.expectedSize = response.contentLength;
-      s.etag = headers.value(HttpHeaders.etagHeader) ?? s.etag;
-      s.lastModified =
-          headers.value(HttpHeaders.lastModifiedHeader) ?? s.lastModified;
+      s.expectedSize =
+          response.contentLength >= 0 ? response.contentLength : null;
+      s.etag = headers.value(HttpHeaders.etagHeader);
+      s.lastModified = headers.value(HttpHeaders.lastModifiedHeader);
     }
     s.statusCode = status;
     s.finalUrl = opened.uri.toString();
     s.bytes = start;
-    final file = await File(s.partPath)
-        .open(mode: start > 0 ? FileMode.append : FileMode.write);
-    final done = Completer<void>();
-    var aborted = false;
-    late final StreamSubscription<List<int>> subscription;
-    subscription = response.timeout(idleTimeout).listen((chunk) {
-      subscription.pause();
-      file.writeFrom(chunk).then((_) {
-        final now = _now();
-        s.bytes += chunk.length;
-        s.received += chunk.length;
-        s.lastProgress = now;
-        s.lastError = null;
-        s.samples.add((at: now, received: s.received));
-        if (!done.isCompleted) subscription.resume();
-      }, onError: (Object error, StackTrace stack) {
-        if (!done.isCompleted) done.completeError(error, stack);
-      });
-    }, onError: (Object error, StackTrace stack) {
-      if (!done.isCompleted) done.completeError(error, stack);
-    }, onDone: () {
-      if (!done.isCompleted) done.complete();
-    }, cancelOnError: true);
-    unawaited(stop.future.then((_) {
-      aborted = true;
-      opened.client.close(force: true);
-      unawaited(subscription.cancel());
-      if (!done.isCompleted) done.complete();
-    }));
-    try {
-      await done.future;
-    } finally {
-      unawaited(subscription.cancel());
-      await file.close();
+    await _writeResponse(s, response, stop, range: range);
+    if (stop.isStopped) return _Outcome.aborted;
+    // Some origins cap an open-ended range. Advance after a complete
+    // fragment without treating that cap as a network failure.
+    if (range != null &&
+        s.bytes == range.end + 1 &&
+        s.bytes < (s.expectedSize ?? 0)) {
+      return _Outcome.nextRange;
     }
-    if (aborted) return _Outcome.aborted;
     final expected = s.expectedSize;
     if (expected != null && s.bytes != expected) {
       if (s.bytes > expected) await _truncate(s);
@@ -1041,6 +1051,51 @@ final class HttpDownloadBackend implements DownloadBackend {
           retryable: true);
     }
     return _Outcome.done;
+  }
+
+  /// Read one chunk at a time. A stop interrupts a pending read but lets an
+  /// ongoing disk write finish before closing or reusing the file handle.
+  Future<void> _writeResponse(
+    _Session s,
+    HttpClientResponse response,
+    _TransferStop stop, {
+    HttpByteRange? range,
+    _Segment? segment,
+  }) async {
+    if (stop.isStopped) return;
+    final append = segment != null || s.bytes > 0;
+    final file = await File(s.partPath)
+        .open(mode: append ? FileMode.append : FileMode.write);
+    final chunks = StreamIterator<List<int>>(response.timeout(idleTimeout));
+    final detach = stop.listen(() => unawaited(chunks.cancel()));
+    try {
+      if (segment != null) await file.setPosition(segment.next);
+      var remaining = range?.length;
+      while (!stop.isStopped && await chunks.moveNext()) {
+        if (stop.isStopped) break;
+        final data = chunks.current;
+        if (remaining != null && data.length > remaining) {
+          throw const Failure(FailureCode.unavailable,
+              'The server sent more bytes than the declared range.');
+        }
+        if (data.isEmpty) continue;
+        await file.writeFrom(data);
+        if (remaining != null) remaining -= data.length;
+        s.recordBytes(data.length, _now());
+        if (segment == null) {
+          s.lastError = null;
+        } else {
+          segment.done += data.length;
+          segment.error = null;
+          _refreshError(s);
+          _persistSoon(s);
+        }
+      }
+    } finally {
+      detach();
+      unawaited(chunks.cancel());
+      await file.close();
+    }
   }
 
   Future<void> _finalize(_Session s) async {
@@ -1119,15 +1174,10 @@ final class HttpDownloadBackend implements DownloadBackend {
     return fromUrl.isNotEmpty ? fromUrl : 'download';
   }
 
-  static String? _urlName(Uri uri) {
-    final segments = uri.pathSegments.where((s) => s.isNotEmpty);
-    if (segments.isEmpty) return null;
-    try {
-      return Uri.decodeComponent(segments.last);
-    } on ArgumentError {
-      return segments.last;
-    }
-  }
+  // Uri.pathSegments has already decoded each segment. A literal "%20"
+  // in a file name must survive an encoded URL ending in "%2520".
+  static String? _urlName(Uri uri) =>
+      uri.pathSegments.where((segment) => segment.isNotEmpty).lastOrNull;
 
   static String? _dispositionName(String? header) {
     if (header == null) return null;
@@ -1176,26 +1226,40 @@ final class HttpDownloadBackend implements DownloadBackend {
     if (Platform.isWindows) base = base.replaceAll(RegExp(r'[:*?"<>|]'), '_');
     base = base.trim();
     if (base == '.' || base == '..') return '';
-    if (utf8.encode(base).length > 200) {
-      final extension = p.extension(base);
-      final stem = p.basenameWithoutExtension(base);
-      var cut = stem;
-      while (utf8.encode('$cut$extension').length > 200 && cut.isNotEmpty) {
-        cut = cut.substring(0, cut.length - 1);
-      }
-      base = '$cut$extension';
+    const limit = 200;
+    final encoded = utf8.encode(base);
+    if (encoded.length <= limit) return base;
+    // Keep the suffix if it leaves room for at least one Unicode scalar.
+    // Only step over continuation bytes at the cut, even for huge names.
+    var extension = p.extension(base);
+    var end = limit - utf8.encode(extension).length;
+    if (end < 4) {
+      end = limit;
+      extension = '';
     }
-    return base;
+    while (encoded[end] & 0xc0 == 0x80) {
+      end--;
+    }
+    return utf8.decode(encoded.sublist(0, end)) + extension;
   }
 
-  static ({int start, int? total})? _contentRange(String? header) {
-    final match = RegExp(r'^bytes\s+(\d+)-(\d+)/(\d+|\*)$')
-        .firstMatch((header ?? '').trim());
-    if (match == null) return null;
-    return (
-      start: int.parse(match.group(1)!),
-      total: match.group(3) == '*' ? null : int.parse(match.group(3)!)
-    );
+  static HttpByteRange? _responseRange(HttpClientResponse response) =>
+      HttpByteRange.parse(
+        response.headers.value(HttpHeaders.contentRangeHeader),
+        contentLength: response.contentLength,
+      );
+
+  static bool _representationChanged(
+      _Session session, HttpHeaders headers, int? total) {
+    final tag = headers.value(HttpHeaders.etagHeader);
+    final modified = headers.value(HttpHeaders.lastModifiedHeader);
+    return (tag != null && session.etag != null && tag != session.etag) ||
+        (modified != null &&
+            session.lastModified != null &&
+            modified != session.lastModified) ||
+        (total != null &&
+            session.expectedSize != null &&
+            total != session.expectedSize);
   }
 }
 
@@ -1208,7 +1272,7 @@ Future<String> _hashFile(String path, String algorithm) async {
   return (await hash.bind(File(path).openRead()).first).toString();
 }
 
-enum _Outcome { done, aborted, restart }
+enum _Outcome { done, aborted, restart, nextRange }
 
 /// One byte range [start, end) fetched on its own connection; [done] bytes
 /// from [start] are on disk.
@@ -1224,9 +1288,66 @@ final class _Segment {
 /// What stopped a round of parallel segments.
 enum _Switch { none, single, replan }
 
-final class _Opened {
-  _Opened(this.client, this.response, this.uri);
+/// A transfer may serve thousands of ranges. Unsubscribe completed HTTP
+/// requests as soon as they finish so pause only touches active operations.
+final class _TransferStop {
+  final _listeners = <void Function()>{};
+  bool isStopped = false;
+
+  void Function() listen(void Function() cancel) {
+    if (isStopped) {
+      cancel();
+      return () {};
+    }
+    _listeners.add(cancel);
+    return () => _listeners.remove(cancel);
+  }
+
+  void stop() {
+    if (isStopped) return;
+    isStopped = true;
+    final listeners = _listeners.toList(growable: false);
+    _listeners.clear();
+    for (final cancel in listeners) {
+      cancel();
+    }
+  }
+
+  Future<void> wait(Duration delay) async {
+    if (isStopped) return;
+    final done = Completer<void>();
+    void finish() {
+      if (!done.isCompleted) done.complete();
+    }
+
+    final timer = Timer(delay, finish);
+    final detach = listen(finish);
+    try {
+      await done.future;
+    } finally {
+      detach();
+      timer.cancel();
+    }
+  }
+}
+
+/// A fully consumed range can reuse its worker's keep-alive connection.
+/// Cancellation and normal cleanup may both retire the same connection.
+final class _DownloadConnection {
+  _DownloadConnection(this.client);
   final HttpClient client;
+  bool _closed = false;
+
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    client.close(force: true);
+  }
+}
+
+final class _Opened {
+  _Opened(this.connection, this.response, this.uri);
+  final _DownloadConnection connection;
   final HttpClientResponse response;
   final Uri uri;
 }
@@ -1276,9 +1397,24 @@ final class _Session {
   DateTime? readAt;
   final samples = <({DateTime at, int received})>[];
   Future<void>? worker;
-  Completer<void>? stop;
+  _TransferStop? stop;
   Future<void> persisting = Future.value();
   final sinceSaved = Stopwatch()..start();
+
+  void recordBytes(int length, DateTime now) {
+    bytes += length;
+    received += length;
+    lastProgress = now;
+    // Bound the five-second speed window even with many tiny HTTP chunks
+    // and no observers polling the task.
+    if (samples.isNotEmpty && now.isBefore(samples.last.at)) samples.clear();
+    if (samples.isEmpty ||
+        now.difference(samples.last.at) >= const Duration(milliseconds: 100)) {
+      samples.removeWhere(
+          (sample) => now.difference(sample.at) > const Duration(seconds: 5));
+      samples.add((at: now, received: received));
+    }
+  }
 
   void noteError(String message, DateTime now) {
     lastError = message;

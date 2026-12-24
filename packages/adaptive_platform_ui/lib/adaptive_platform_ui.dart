@@ -30,6 +30,7 @@ library;
 // Platform utilities
 export 'src/platform/platform_info.dart';
 export 'src/platform/native_overlay.dart';
+export 'src/widgets/ios26/ios26_native_view_route_guard.dart' show NativeViewRouteScope;
 
 // Styles
 export 'src/style/sf_symbol.dart';

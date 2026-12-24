@@ -6,6 +6,26 @@ DanmakuTextEntry _e(double time, String text) =>
     DanmakuTextEntry(timeSeconds: time, text: text);
 
 void main() {
+  test('the fast candidate filter covers every hint and supported field', () {
+    for (final word in [
+      ...DanmakuIntroDetector.jumpKeywords,
+      ...DanmakuIntroDetector.landingKeywords,
+      ...DanmakuIntroDetector.startKeywords,
+    ]) {
+      final text = '前文 $word 02：32 后文';
+      for (final raw in [
+        {'c': text, 't': 20},
+        {'content': text, 'time': '20'},
+      ]) {
+        final entry = DanmakuIntroDetector.candidateFromMap(raw);
+        expect(entry?.text, text);
+        expect(entry?.timeSeconds, 20);
+      }
+    }
+    expect(DanmakuIntroDetector.candidateFromMap({'t': 0, 'c':'普通'}), isNull);
+    expect(DanmakuIntroDetector.candidateFromMap({'t': 'NaN', 'c':'跳伞'}), isNull);
+  });
+
   group('DanmakuIntroDetector.parseTimestamp', () {
     test('parses MM:SS variants', () {
       expect(DanmakuIntroDetector.parseTimestamp(' 02:12'), 132);

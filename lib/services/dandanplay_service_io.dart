@@ -1,4 +1,4 @@
-import 'package:nipaplay/utils/dandanplay_comments.dart';
+import 'package:nipaplay/services/dandanplay_comment_loader.dart';
 import 'package:nipaplay/security/credential_store.dart';
 import 'dart:convert';
 import '../next/state/change_history.dart';
@@ -7,10 +7,10 @@ import 'dart:io' if (dart.library.io) 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:nipaplay/services/dandanplay_http_client.dart' as http;
+import 'package:nipaplay/services/dandanplay_cache.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:nipaplay/constants/danmaku/mode.dart';
 import 'package:nipaplay/utils/network_settings.dart';
-import 'package:nipaplay/constants/settings_keys.dart';
 import 'danmaku_cache_manager.dart';
 import 'debug_log_service.dart';
 import 'android_saf_service.dart';
@@ -18,8 +18,7 @@ import 'package:nipaplay/utils/remote_media_fetcher.dart';
 import 'package:nipaplay/utils/media_filename_parser.dart';
 import 'package:nipaplay/services/web_remote_access_service.dart';
 import 'package:nipaplay/services/nipaplay_server_router.dart';
-import 'package:nipaplay/src/rust/api/media_probe.dart' as rust_media;
-import 'package:nipaplay/src/rust/rust_init.dart';
+import 'package:nipaplay/utils/file_hash.dart' show computeFileHeadMd5;
 
 class DandanplayService {
   static const String appId = "nipaplayv1";
@@ -29,17 +28,10 @@ class DandanplayService {
   static const String _loginTimestampKey = 'dandanplay_login_timestamp';
   static String? _token;
   static String? _appSecret;
-  static const String _videoCacheKey = 'video_recognition_cache';
-  static const String _animeSearchCacheKey = 'dandanplay_anime_search_cache';
-  static const Duration _animeSearchCacheDuration = Duration(days: 7);
-  static const Duration _emptyAnimeSearchCacheDuration = Duration(hours: 12);
   static const Duration _bangumiDetailsCacheDuration = Duration(hours: 6);
   static const Duration _authorizedBangumiDetailsCacheDuration = Duration(
     minutes: 15,
   );
-  static const Duration _unmatchedVideoCacheDuration = Duration(days: 3);
-  static const int _filenameFallbackVersion = 2;
-  static const int _animeSearchCacheMaxEntries = 300;
   static const String _lastTokenRenewKey = 'last_token_renew_time';
   static const int _tokenRenewInterval = 21 * 24 * 60 * 60 * 1000; // 21天（毫秒）
   static bool _isLoggedIn = false;
@@ -50,16 +42,8 @@ class DandanplayService {
   static const Duration _danmakuRequestTimeout = Duration(seconds: 10);
   static const int _danmakuRequestMaxAttempts = 2;
   static const Duration _danmakuRetryDelay = Duration(milliseconds: 600);
-  static final Map<String, List<Map<String, dynamic>>> _animeSearchMemoryCache =
-      {};
-  static final Map<String, DateTime> _animeSearchMemoryCacheTime = {};
-  static final Map<String, Future<List<Map<String, dynamic>>?>>
-      _animeSearchInFlight = {};
-  static final Map<int, Map<String, dynamic>> _bangumiDetailsMemoryCache = {};
-  static final Map<int, DateTime> _bangumiDetailsMemoryCacheTime = {};
-  static final Map<int, Future<Map<String, dynamic>>> _bangumiDetailsInFlight =
-      {};
-  static int _bangumiDetailsCacheEpoch = 0;
+  static final _matchCache = DandanplayMatchCache();
+  static final _details = DandanplayDetailsCache();
   static bool get isLoggedIn => _isLoggedIn;
   static String? get userName => _userName;
   static String? get screenName => _screenName;
@@ -437,210 +421,35 @@ class DandanplayService {
   }
 
   // 获取缓存的视频信息
-  static Future<Map<String, dynamic>?> getCachedVideoInfo(
-    String fileHash,
-  ) async {
-    final prefs = await SharedPreferences.getInstance();
-    final cache = prefs.getString(_videoCacheKey);
-    if (cache != null) {
-      final Map<String, dynamic> cacheMap = json.decode(cache);
-      //////debugPrint('缓存数据: ${json.encode(cacheMap)}');
-      //////debugPrint('查找哈希: $fileHash');
-      //////debugPrint('缓存中是否有该哈希: ${cacheMap.containsKey(fileHash)}');
-      if (cacheMap.containsKey(fileHash)) {
-        final rawVideoInfo = cacheMap[fileHash];
-        if (rawVideoInfo is! Map) return null;
-        final videoInfo = Map<String, dynamic>.from(rawVideoInfo);
-        if (videoInfo['isMatched'] == false) {
-          final fallbackVersion =
-              _tryParsePositiveInt(videoInfo['filenameFallbackVersion']) ?? 0;
-          if (fallbackVersion < _filenameFallbackVersion) {
-            cacheMap.remove(fileHash);
-            await prefs.setString(_videoCacheKey, json.encode(cacheMap));
-            return null;
-          }
-          final cachedAt = _tryParsePositiveInt(videoInfo['cachedAt']);
-          if (cachedAt != null) {
-            final age = DateTime.now().difference(
-              DateTime.fromMillisecondsSinceEpoch(cachedAt),
-            );
-            if (age > _unmatchedVideoCacheDuration) {
-              cacheMap.remove(fileHash);
-              await prefs.setString(_videoCacheKey, json.encode(cacheMap));
-              return null;
-            }
-          }
-        }
-        //////debugPrint('视频信息: ${json.encode(videoInfo)}');
-        return videoInfo;
-      }
-    }
-    return null;
-  }
+  static Future<Map<String, dynamic>?> getCachedVideoInfo(String fileHash) =>
+      _matchCache.video(fileHash);
 
-  // 保存视频信息到缓存
   static Future<void> saveVideoInfoToCache(
     String fileHash,
     Map<String, dynamic> videoInfo,
-  ) async {
-    final prefs = await SharedPreferences.getInstance();
-    final cache = prefs.getString(_videoCacheKey);
-    Map<String, dynamic> cacheMap = {};
-
-    if (cache != null) {
-      cacheMap = Map<String, dynamic>.from(json.decode(cache));
-    }
-
-    cacheMap[fileHash] = videoInfo;
-    await prefs.setString(_videoCacheKey, json.encode(cacheMap));
-  }
-
-  static String _normalizeAnimeSearchKeyword(String keyword) {
-    return keyword.trim().replaceAll(RegExp(r'\s+'), ' ');
-  }
-
-  static String _animeSearchCacheKeyFor(String baseUrl, String keyword) {
-    return '${baseUrl.trim()}|${_normalizeAnimeSearchKeyword(keyword).toLowerCase()}';
-  }
-
-  static bool _isAnimeSearchCacheFresh(DateTime cachedAt, int resultCount) {
-    final duration = resultCount == 0
-        ? _emptyAnimeSearchCacheDuration
-        : _animeSearchCacheDuration;
-    return DateTime.now().difference(cachedAt) < duration;
-  }
-
-  static Future<List<Map<String, dynamic>>?> _getCachedAnimeSearch(
-    String cacheKey,
-  ) async {
-    final memoryTime = _animeSearchMemoryCacheTime[cacheKey];
-    final memoryResults = _animeSearchMemoryCache[cacheKey];
-    if (memoryTime != null &&
-        memoryResults != null &&
-        _isAnimeSearchCacheFresh(memoryTime, memoryResults.length)) {
-      return memoryResults
-          .map((item) => Map<String, dynamic>.from(item))
-          .toList();
-    }
-
-    final prefs = await SharedPreferences.getInstance();
-    final rawCache = prefs.getString(_animeSearchCacheKey);
-    if (rawCache == null || rawCache.isEmpty) return null;
-
-    try {
-      final decoded = json.decode(rawCache);
-      if (decoded is! Map<String, dynamic>) return null;
-      final rawEntry = decoded[cacheKey];
-      if (rawEntry is! Map<String, dynamic>) return null;
-      final timestamp = _tryParsePositiveInt(rawEntry['timestamp']);
-      final rawResults = rawEntry['results'];
-      if (timestamp == null || rawResults is! List) return null;
-
-      final results = rawResults
-          .whereType<Map>()
-          .map((item) => Map<String, dynamic>.from(item))
-          .toList();
-      final cachedAt = DateTime.fromMillisecondsSinceEpoch(timestamp);
-      if (!_isAnimeSearchCacheFresh(cachedAt, results.length)) {
-        return null;
-      }
-
-      _animeSearchMemoryCache[cacheKey] = results;
-      _animeSearchMemoryCacheTime[cacheKey] = cachedAt;
-      return results.map((item) => Map<String, dynamic>.from(item)).toList();
-    } catch (e) {
-      debugPrint('[弹弹play服务] 读取搜索缓存失败: $e');
-      return null;
-    }
-  }
-
-  static Future<void> _saveAnimeSearchCache(
-    String cacheKey,
-    List<Map<String, dynamic>> results,
-  ) async {
-    final now = DateTime.now();
-    _animeSearchMemoryCache[cacheKey] =
-        results.map((item) => Map<String, dynamic>.from(item)).toList();
-    _animeSearchMemoryCacheTime[cacheKey] = now;
-
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final rawCache = prefs.getString(_animeSearchCacheKey);
-      Map<String, dynamic> cacheMap = {};
-      if (rawCache != null && rawCache.isNotEmpty) {
-        final decoded = json.decode(rawCache);
-        if (decoded is Map<String, dynamic>) {
-          cacheMap = Map<String, dynamic>.from(decoded);
-        }
-      }
-
-      cacheMap[cacheKey] = {
-        'timestamp': now.millisecondsSinceEpoch,
-        'results': results,
-      };
-
-      if (cacheMap.length > _animeSearchCacheMaxEntries) {
-        final entries = cacheMap.entries.toList()
-          ..sort((a, b) {
-            final aValue = a.value;
-            final bValue = b.value;
-            final aTimestamp = aValue is Map<String, dynamic>
-                ? (_tryParsePositiveInt(aValue['timestamp']) ?? 0)
-                : 0;
-            final bTimestamp = bValue is Map<String, dynamic>
-                ? (_tryParsePositiveInt(bValue['timestamp']) ?? 0)
-                : 0;
-            return bTimestamp.compareTo(aTimestamp);
-          });
-        cacheMap = Map<String, dynamic>.fromEntries(
-          entries.take(_animeSearchCacheMaxEntries),
-        );
-      }
-
-      await prefs.setString(_animeSearchCacheKey, json.encode(cacheMap));
-    } catch (e) {
-      debugPrint('[弹弹play服务] 保存搜索缓存失败: $e');
-    }
-  }
+  ) =>
+      _matchCache.saveVideo(fileHash, videoInfo);
 
   static Future<List<Map<String, dynamic>>> searchAnime(
     String keyword, {
     bool useCache = true,
   }) async {
-    final normalizedKeyword = _normalizeAnimeSearchKeyword(keyword);
-    if (normalizedKeyword.isEmpty) return [];
+    return await _searchAnimeByKeyword(keyword, useCache: useCache) ?? [];
+  }
 
+  static Future<List<Map<String, dynamic>>?> _searchAnimeByKeyword(
+    String keyword, {
+    bool useCache = true,
+  }) async {
+    final normalized = keyword.trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (normalized.isEmpty) return [];
     final baseUrl = await getApiBaseUrl();
-    final cacheKey = _animeSearchCacheKeyFor(baseUrl, normalizedKeyword);
-
-    if (useCache) {
-      final cached = await _getCachedAnimeSearch(cacheKey);
-      if (cached != null) {
-        return cached;
-      }
-    }
-
-    final inFlight = _animeSearchInFlight[cacheKey];
-    if (inFlight != null) {
-      return await inFlight ?? [];
-    }
-
-    final future = _fetchAnimeSearchResults(
-      normalizedKeyword,
-      baseUrl: baseUrl,
+    return _matchCache.search(
+      endpoint: baseUrl,
+      keyword: normalized,
+      useCache: useCache,
+      load: () => _fetchAnimeSearchResults(normalized, baseUrl: baseUrl),
     );
-    _animeSearchInFlight[cacheKey] = future;
-
-    try {
-      final results = await future;
-      if (results != null && useCache) {
-        await _saveAnimeSearchCache(cacheKey, results);
-      }
-      return results?.map((item) => Map<String, dynamic>.from(item)).toList() ??
-          [];
-    } finally {
-      _animeSearchInFlight.remove(cacheKey);
-    }
   }
 
   // 获取appSecret
@@ -1177,7 +986,10 @@ class DandanplayService {
     }
   }
 
-  static Future<Map<String, dynamic>> getVideoInfo(String videoPath) async {
+  static Future<Map<String, dynamic>> getVideoInfo(
+    String videoPath, {
+    bool includeComments = true,
+  }) async {
     await ensureLoggedInForMatching();
     if (kIsWeb) {
       throw Exception('Web版不支持从本地文件获取视频信息。');
@@ -1191,8 +1003,10 @@ class DandanplayService {
         try {
           final remoteHead = await RemoteMediaFetcher.fetchHead(
             Uri.parse(videoPath),
+            retainFallbackBytes: false,
           );
           return _getVideoInfoWithMetadata(
+            includeComments: includeComments,
             fileName: remoteHead.fileName,
             fileHash: remoteHead.hash,
             fileSize: remoteHead.fileSize,
@@ -1206,6 +1020,7 @@ class DandanplayService {
       if (AndroidSafService.isSafUri(videoPath)) {
         final metadata = await AndroidSafService.getFileMetadata(videoPath);
         return _getVideoInfoWithMetadata(
+          includeComments: includeComments,
           fileName: metadata.name,
           fileHash: metadata.contentHash,
           fileSize: metadata.size,
@@ -1213,17 +1028,15 @@ class DandanplayService {
       }
 
       final file = File(videoPath);
-      if (!file.existsSync()) {
-        throw Exception('文件不存在: $videoPath');
-      }
-
       final fileName = file.uri.pathSegments.isNotEmpty
           ? file.uri.pathSegments.last
           : file.path.split('/').last;
-      final fileSize = await file.length();
-      final fileHash = await _d(file);
+      final stat = await file.stat();
+      final fileHash = await computeFileHeadMd5(file.path, stat: stat);
+      final fileSize = stat.size;
 
       return _getVideoInfoWithMetadata(
+        includeComments: includeComments,
         fileName: fileName,
         fileHash: fileHash,
         fileSize: fileSize,
@@ -1237,120 +1050,18 @@ class DandanplayService {
     required String fileName,
     required String fileHash,
     required int fileSize,
-  }) async {
-    // 尝试从缓存获取视频信息
-    final cachedInfo = await getCachedVideoInfo(fileHash);
-    if (cachedInfo != null) {
-      debugPrint(
-        '[弹幕自动匹配] 命中视频匹配缓存: isMatched=${cachedInfo['isMatched']}, '
-        'matches=${cachedInfo['matches'] is List ? (cachedInfo['matches'] as List).length : 'invalid'}',
+    required bool includeComments,
+  }) =>
+      _matchCache.recognize(
+        fileName: fileName,
+        fileHash: fileHash,
+        fileSize: fileSize,
+        includeComments: includeComments,
+        endpoint: getApiBaseUrl,
+        match: matchVideo,
+        fallback: _tryMatchByFileNameFirstResult,
+        comments: getDanmaku,
       );
-      if (cachedInfo['matches'] != null && cachedInfo['matches'].isNotEmpty) {
-        final match = cachedInfo['matches'][0];
-        if (match['episodeId'] != null && match['animeId'] != null) {
-          try {
-            final episodeId = match['episodeId'].toString();
-            final animeId = match['animeId'] as int;
-            final danmakuData = await getDanmaku(episodeId, animeId);
-            cachedInfo['comments'] = danmakuData['comments'];
-          } catch (e) {
-            debugPrint('从缓存匹配信息获取弹幕失败: $e');
-          }
-        }
-      }
-
-      _ensureVideoInfoTitles(cachedInfo);
-      return cachedInfo;
-    }
-
-    final prefs = await SharedPreferences.getInstance();
-    debugPrint('[弹幕自动匹配] 未命中有效缓存，准备请求精确匹配');
-    final data = await matchVideo(
-      fileName: fileName,
-      fileHash: fileHash,
-      fileSize: fileSize,
-    );
-    if (data['isMatched'] == true) {
-      _ensureVideoInfoTitles(data);
-
-      await saveVideoInfoToCache(fileHash, data);
-
-      if (data['matches'] != null && data['matches'].isNotEmpty) {
-        final match = data['matches'][0];
-        if (match['episodeId'] != null && match['animeId'] != null) {
-          try {
-            final episodeId = match['episodeId'].toString();
-            final animeId = match['animeId'] as int;
-            final danmakuData = await getDanmaku(episodeId, animeId);
-            data['comments'] = danmakuData['comments'];
-          } catch (e) {
-            debugPrint('获取弹幕失败: $e');
-          }
-        }
-      }
-
-      return data;
-    } else {
-      final bool autoMatchEnabled = prefs.getBool(
-            SettingsKeys.autoMatchDanmakuFirstSearchResultOnHashFail,
-          ) ??
-          true;
-
-      if (autoMatchEnabled) {
-        try {
-          debugPrint('[弹幕自动匹配] 精确匹配失败，开始按文件名搜索兜底: $fileName');
-          final fallback = await _tryMatchByFileNameFirstResult(
-            fileName: fileName,
-            fileHash: fileHash,
-            fileSize: fileSize,
-          );
-          if (fallback != null && fallback['isMatched'] == true) {
-            debugPrint('[弹幕自动匹配] 文件名搜索兜底匹配成功');
-            _ensureVideoInfoTitles(fallback);
-            await saveVideoInfoToCache(fileHash, fallback);
-
-            if (fallback['matches'] != null &&
-                fallback['matches'] is List &&
-                fallback['matches'].isNotEmpty) {
-              final match = fallback['matches'][0];
-              if (match is Map &&
-                  match['episodeId'] != null &&
-                  match['animeId'] != null) {
-                try {
-                  final episodeId = match['episodeId'].toString();
-                  final animeId = match['animeId'] as int;
-                  final danmakuData = await getDanmaku(episodeId, animeId);
-                  fallback['comments'] = danmakuData['comments'];
-                } catch (e) {
-                  debugPrint('fallback 获取弹幕失败: $e');
-                }
-              }
-            }
-
-            return fallback;
-          }
-        } catch (e) {
-          debugPrint('[弹幕自动匹配] 文件名搜索兜底异常: $e');
-        }
-      }
-
-      debugPrint('[弹幕自动匹配] 所有远程匹配方式均未找到结果，缓存未匹配状态');
-
-      final unmatchedResult = {
-        'isMatched': false,
-        'fileName': fileName,
-        'fileHash': fileHash,
-        'fileSize': fileSize,
-        'cachedAt': DateTime.now().millisecondsSinceEpoch,
-        'filenameFallbackVersion': _filenameFallbackVersion,
-        'matches': [],
-      };
-      if (fileHash.isNotEmpty) {
-        await saveVideoInfoToCache(fileHash, unmatchedResult);
-      }
-      return unmatchedResult;
-    }
-  }
 
   static int? _tryParsePositiveInt(dynamic value) {
     if (value is int) {
@@ -1449,7 +1160,7 @@ class DandanplayService {
     }
 
     final data = json.decode(response.body);
-    if (data is! Map<String, dynamic>) return null;
+    if (data is! Map<String, dynamic> || data['success'] == false) return null;
     final animes = data['animes'];
     if (animes is! List) return null;
 
@@ -1457,12 +1168,6 @@ class DandanplayService {
         .whereType<Map>()
         .map((e) => Map<String, dynamic>.from(e))
         .toList();
-  }
-
-  static Future<List<Map<String, dynamic>>> _searchAnimeByKeyword(
-    String keyword,
-  ) {
-    return searchAnime(keyword);
   }
 
   static Future<List<Map<String, dynamic>>> _getBangumiEpisodes(
@@ -1473,7 +1178,9 @@ class DandanplayService {
     final dynamic rawEpisodes = (data['bangumi'] is Map<String, dynamic>)
         ? (data['bangumi'] as Map<String, dynamic>)['episodes']
         : data['episodes'];
-    if (rawEpisodes is! List) return [];
+    if (data['success'] == false || rawEpisodes is! List) {
+      throw const FormatException('番剧分集响应格式错误');
+    }
 
     return rawEpisodes.whereType<Map>().map((episode) {
       final map = Map<String, dynamic>.from(episode);
@@ -1504,6 +1211,7 @@ class DandanplayService {
     List<Map<String, dynamic>> animes = const [];
     for (final keyword in keywordCandidates) {
       final result = await _searchAnimeByKeyword(keyword);
+      if (result == null) throw StateError('番剧搜索暂不可用');
       if (result.isNotEmpty) {
         animes = result;
         break;
@@ -1589,298 +1297,105 @@ class DandanplayService {
     };
   }
 
-  static Future<String> _d(File file) async {
-    if (kIsWeb) return '';
-    const int maxBytes = 16 * 1024 * 1024; // 16MB
-    try {
-      await ensureRustInitialized();
-      return await rust_media.hashFileHead(
-        filePath: file.path,
-        maxBytes: maxBytes,
-      );
-    } catch (error) {
-      debugPrint('DandanplayService: Rust 文件哈希失败，回退 Dart: $error');
-    }
-    final bytes =
-        await file.openRead(0, maxBytes).expand((chunk) => chunk).toList();
-    return md5.convert(bytes).toString();
-  }
+  static final _commentRequests = DandanplayCommentRequests();
 
   static Future<Map<String, dynamic>> getDanmaku(
     String episodeId,
     int animeId,
   ) async {
-    try {
-      debugPrint('开始获取弹幕: episodeId=$episodeId, animeId=$animeId');
-
-      // 先检查缓存
-      final cachedDanmaku = await DanmakuCacheManager.getDanmakuFromCache(
-        episodeId,
-      );
-      if (cachedDanmaku != null) {
-        ////debugPrint('从缓存加载弹幕成功: $episodeId, 数量: ${cachedDanmaku.length}');
-        return {
-          'comments': cachedDanmaku,
-          'fromCache': true,
-          'count': cachedDanmaku.length,
-        };
-      }
-
-      ////debugPrint('缓存未命中，从网络加载弹幕');
-
-      // 获取当前配置的服务器
-      final currentServer = await getApiBaseUrl();
-      final isCustomServer = NetworkSettings.isCustomServer(currentServer);
-
-      if (isCustomServer) {
-        // 第一层：用户自定义服务器
-        try {
-          return await _fetchDanmakuFromServer(
-            episodeId,
-            animeId,
-            currentServer,
-          );
-        } catch (e) {
-          debugPrint('从自定义服务器($currentServer)获取弹幕失败: $e');
-        }
-      }
-
-      // 官方发行版统一通过 NipaPlay 网关访问，避免竞速造成一次播放触发
-      // 两次上游请求。
-      for (var round = 1; round <= 2; round++) {
-        debugPrint('网关弹幕请求第$round轮...');
-        try {
-          final result = await _fetchDanmakuFromServer(
-            episodeId,
-            animeId,
-            currentServer,
-          ).timeout(
-            const Duration(seconds: 10),
-            onTimeout: () => throw TimeoutException('网关请求超时'),
-          );
-          return result;
-        } catch (e) {
-          if (e is http.DandanplayLoginRequired) rethrow;
-          debugPrint('网关请求第$round轮失败: $e');
-          if (round == 2) {
-            throw Exception('NipaPlay 弹幕服务暂时不可用，请稍后再试。（$e）');
-          }
-          debugPrint('准备重试...');
-        }
-      }
-      // should not reach here — round 2 always throws
-      throw Exception('获取弹幕失败');
-    } catch (e) {
-      ////debugPrint('获取弹幕时出错: $e');
-      // 联网失败（例如离线）时回退到已过新鲜期但仍保留的缓存，避免看过的
-      // 集离线重播时没有弹幕（#1024）。需要登录的错误照常交给调用方处理。
-      if (e is! http.DandanplayLoginRequired) {
-        final staleDanmaku = await DanmakuCacheManager.getDanmakuFromCache(
-          episodeId,
-          allowExpired: true,
-        );
-        if (staleDanmaku != null) {
-          debugPrint('联网获取弹幕失败，使用过期缓存: $episodeId, $e');
-          return {
-            'comments': staleDanmaku,
-            'fromCache': true,
-            'stale': true,
-            'count': staleDanmaku.length,
-          };
-        }
-      }
-      rethrow;
-    }
+    final scope = await DandanplayCommentScope.current();
+    return _commentRequests.get(
+      scope.key(episodeId),
+      () => _loadDanmaku(episodeId, animeId, scope),
+    );
   }
 
-  static Future<int> _getDanmakuChConvertFlag() async {
-    final prefs = await SharedPreferences.getInstance();
-    final convert =
-        prefs.getBool(SettingsKeys.danmakuConvertToSimplified) ?? true;
-    return convert ? 1 : 0;
-  }
-
-  static bool _shouldRetryDanmakuRequest(Object error) {
-    return error is TimeoutException ||
-        error is SocketException ||
-        error is HttpException ||
-        error is http.ClientException;
-  }
-
-  static Future<http.Response> _getDanmakuResponseWithRetry(
-    Uri uri,
-    Map<String, String> headers, {
-    int maxAttempts = _danmakuRequestMaxAttempts,
-  }) async {
-    for (var attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        return await http
-            .get(uri, headers: headers)
-            .timeout(_danmakuRequestTimeout);
-      } catch (e, st) {
-        final shouldRetry = _shouldRetryDanmakuRequest(e) &&
-            attempt < _danmakuRequestMaxAttempts;
-        if (!shouldRetry) {
-          Error.throwWithStackTrace(e, st);
-        }
-        final nextAttempt = attempt + 1;
-        debugPrint('弹幕请求失败，准备重试($nextAttempt/$maxAttempts): $e');
-        await Future.delayed(
-          Duration(milliseconds: _danmakuRetryDelay.inMilliseconds * attempt),
-        );
-      }
-    }
-    throw Exception('弹幕请求失败');
-  }
-
-  /// 从指定服务器获取弹幕
-  static Future<Map<String, dynamic>> _fetchDanmakuFromServer(
+  static Future<Map<String, dynamic>> _loadDanmaku(
     String episodeId,
     int animeId,
-    String serverUrl,
+    DandanplayCommentScope scope,
   ) async {
-    final appSecret = await getAppSecret();
-    final timestamp =
-        (DateTime.now().toUtc().millisecondsSinceEpoch / 1000).round();
-    final apiPath = '/api/v2/comment/$episodeId';
-    final chConvert = await _getDanmakuChConvertFlag();
-
-    final targetUri = Uri.parse(
-      '$serverUrl$apiPath?withRelated=true&chConvert=$chConvert',
+    final cached = await DanmakuCacheManager.getDanmakuFromCache(
+      episodeId,
+      scope: scope,
     );
-    final uri = WebRemoteAccessService.proxyUri(targetUri);
-
-    debugPrint('发送弹幕请求到: $uri');
-
-    final response = await _getDanmakuResponseWithRetry(uri, {
-      'Accept': 'application/json',
-      'User-Agent': userAgent,
-      'X-AppId': appId,
-      'X-Signature': generateSignature(appId, timestamp, apiPath, appSecret),
-      'X-Timestamp': '$timestamp',
-      ...authorizationHeaders,
-    });
-
-    return _handleDanmakuResponse(response, episodeId, animeId);
-  }
-
-  static Map<String, dynamic> _handleDanmakuResponse(
-    http.Response response,
-    String episodeId,
-    int animeId,
-  ) {
-    debugPrint(
-      '弹幕API响应: 状态码=${response.statusCode}, 内容长度=${response.body.length}',
-    );
-
-    if (response.statusCode == 200) {
-      return _parseDanmakuBody(response.body, episodeId, animeId);
+    if (cached != null) {
+      return {'comments': cached, 'fromCache': true, 'count': cached.length};
     }
-
-    final errorMessage = _errorMessage(response);
-    debugPrint('获取弹幕失败: 状态码=${response.statusCode}, 错误信息=$errorMessage');
-    throw Exception('获取弹幕失败: $errorMessage');
-  }
-
-  static Map<String, dynamic> _parseDanmakuBody(
-    String responseBody,
-    String episodeId,
-    int animeId,
-  ) {
-    final data = json.decode(responseBody);
-    if (data['comments'] != null) {
-      final comments = data['comments'] as List;
-      ////debugPrint('获取到原始弹幕数: ${comments.length}');
-
-      final formattedComments = comments.map((comment) =>
-          parseDandanplayComment(Map<String, dynamic>.from(comment as Map))).toList();
-
-      // 去除重复弹幕
-      final uniqueComments = _removeDuplicateDanmaku(formattedComments);
-
-      debugPrint(
-        '从网络加载弹幕成功: $episodeId, 格式化后数量: ${formattedComments.length}, 去重后数量: ${uniqueComments.length}',
-      );
-
-      // 异步保存到缓存
-      DanmakuCacheManager.saveDanmakuToCache(
-        episodeId,
-        animeId,
-        uniqueComments,
-      ).then((_) => debugPrint('弹幕已保存到缓存: $episodeId'));
-
+    try {
+      final batch = await _downloadDanmaku(episodeId, animeId, scope);
+      final comments = batch.comments;
+      unawaited(DanmakuCacheManager.savePrepared(episodeId, batch, scope));
       return {
-        'comments': uniqueComments,
+        'comments': comments,
         'fromCache': false,
-        'count': uniqueComments.length,
+        'count': comments.length,
+      };
+    } on http.DandanplayLoginRequired {
+      rethrow;
+    } catch (_) {
+      // Keep older episodes available for offline playback (#1024).
+      final stale = await DanmakuCacheManager.getDanmakuFromCache(
+        episodeId,
+        scope: scope,
+        allowExpired: true,
+      );
+      if (stale == null) rethrow;
+      return {
+        'comments': stale,
+        'fromCache': true,
+        'stale': true,
+        'count': stale.length,
       };
     }
-
-    ////debugPrint('API响应中没有comments字段: ${data.keys.toList()}');
-    throw Exception('该视频暂无弹幕');
   }
 
-  /// 去除重复的弹幕
-  static List<dynamic> _removeDuplicateDanmaku(List<dynamic> comments) {
-    final seen = <String>{};
-    final uniqueComments = <dynamic>[];
-
-    for (final comment in comments) {
-      // 将弹幕转换为唯一字符串表示，用于去重
-      final key =
-          '${comment['time']}_${comment['content']}_${comment['type']}_${comment['color']}';
-      if (!seen.contains(key)) {
-        seen.add(key);
-        uniqueComments.add(comment);
+  static Future<DandanplayCommentBatch> _downloadDanmaku(
+    String episodeId,
+    int animeId,
+    DandanplayCommentScope scope,
+  ) async {
+    final appSecret = await getAppSecret();
+    final apiPath = '/api/v2/comment/$episodeId';
+    final chConvert = scope.convert ? 1 : 0;
+    for (var attempt = 1; ; attempt++) {
+      // Resolve the official gateway again if failover happened while waiting.
+      final server = await getApiBaseUrl();
+      if (dandanplayProviderKey(server) != scope.provider) {
+        throw StateError('弹幕服务器已更改');
       }
-    }
-
-    return uniqueComments;
-  }
-
-  // 确保视频信息中包含格式化后的动画标题和集数标题
-  static void _ensureVideoInfoTitles(Map<String, dynamic> videoInfo) {
-    if (videoInfo['matches'] != null && videoInfo['matches'].isNotEmpty) {
-      final match = videoInfo['matches'][0];
-
-      // 确保animeTitle字段存在
-      if (videoInfo['animeTitle'] == null ||
-          videoInfo['animeTitle'].toString().isEmpty) {
-        videoInfo['animeTitle'] = match['animeTitle'];
-      }
-
-      // 确保episodeTitle字段存在
-      if (videoInfo['episodeTitle'] == null ||
-          videoInfo['episodeTitle'].toString().isEmpty) {
-        // 尝试从match中获取
-        String? episodeTitle = match['episodeTitle'] as String?;
-
-        // 如果仍然没有集数标题，尝试从episodeId生成
-        if (episodeTitle == null || episodeTitle.isEmpty) {
-          final episodeId = match['episodeId'];
-          if (episodeId != null) {
-            final episodeIdStr = episodeId.toString();
-
-            // 从episodeId中提取集数信息
-            if (episodeIdStr.length >= 8) {
-              final episodeNumber = int.tryParse(episodeIdStr.substring(6, 8));
-              if (episodeNumber != null) {
-                episodeTitle = '第$episodeNumber话';
-
-                // 如果match中有episodeTitle，添加到生成的标题中
-                if (match['episodeTitle'] != null &&
-                    match['episodeTitle'].toString().isNotEmpty) {
-                  episodeTitle += ' ${match['episodeTitle']}';
-                }
-              }
-            }
-          }
+      final uri = WebRemoteAccessService.proxyUri(Uri.parse(
+        '$server$apiPath?withRelated=true&chConvert=$chConvert',
+      ));
+      final timestamp = (DateTime.now().millisecondsSinceEpoch / 1000).round();
+      final last = attempt >= _danmakuRequestMaxAttempts;
+      try {
+        final response = await http.get(uri, headers: {
+          'Accept': 'application/json',
+          'User-Agent': userAgent,
+          'X-AppId': appId,
+          'X-Signature': generateSignature(appId, timestamp, apiPath, appSecret),
+          'X-Timestamp': '$timestamp',
+          ...authorizationHeaders,
+        }).timeout(_danmakuRequestTimeout);
+        if (response.statusCode == 200) {
+          return DandanplayCommentBatch.parse(
+            response.bodyBytes,
+            cacheAnimeId: animeId,
+          );
         }
-
-        videoInfo['episodeTitle'] = episodeTitle;
+        const transient = {408, 500, 502, 503, 504};
+        if (last || !transient.contains(response.statusCode) ||
+            response.headers.containsKey('retry-after')) {
+          throw Exception('获取弹幕失败: ${_errorMessage(response)}');
+        }
+      } catch (error) {
+        if (last || !(error is TimeoutException || error is SocketException ||
+            error is HttpException || error is http.ClientException)) {
+          rethrow;
+        }
       }
-
-      ////debugPrint('确保标题完整性: 动画=${videoInfo['animeTitle']}, 集数=${videoInfo['episodeTitle']}');
+      await Future<void>.delayed(_danmakuRetryDelay);
     }
   }
 
@@ -2032,65 +1547,26 @@ class DandanplayService {
         : _bangumiDetailsCacheDuration;
   }
 
-  static void _clearBangumiDetailsCache([int? animeId]) {
-    _bangumiDetailsCacheEpoch++;
-    if (animeId == null) {
-      _bangumiDetailsMemoryCache.clear();
-      _bangumiDetailsMemoryCacheTime.clear();
-      _bangumiDetailsInFlight.clear();
-      return;
-    }
+  static void _clearBangumiDetailsCache([int? animeId]) =>
+      _details.clear(animeId);
 
-    _bangumiDetailsMemoryCache.remove(animeId);
-    _bangumiDetailsMemoryCacheTime.remove(animeId);
-    _bangumiDetailsInFlight.remove(animeId);
-  }
-
-  // 获取番剧详情（包含用户观看状态）
   static Future<Map<String, dynamic>> getBangumiDetails(
     int bangumiId, {
     bool useCache = true,
   }) async {
-    if (useCache) {
-      final cachedAt = _bangumiDetailsMemoryCacheTime[bangumiId];
-      final cached = _bangumiDetailsMemoryCache[bangumiId];
-      if (cachedAt != null &&
-          cached != null &&
-          DateTime.now().difference(cachedAt) <
-              _currentBangumiDetailsCacheDuration) {
-        return Map<String, dynamic>.from(cached);
-      }
-
-      final inFlight = _bangumiDetailsInFlight[bangumiId];
-      if (inFlight != null) {
-        return Map<String, dynamic>.from(await inFlight);
-      }
-    }
-
-    final requestEpoch = _bangumiDetailsCacheEpoch;
-    final request = _fetchBangumiDetailsFromApi(bangumiId);
-    if (useCache) {
-      _bangumiDetailsInFlight[bangumiId] = request;
-    }
-
-    try {
-      final data = await request;
-      if (useCache &&
-          data['success'] == true &&
-          requestEpoch == _bangumiDetailsCacheEpoch) {
-        _bangumiDetailsMemoryCache[bangumiId] = Map<String, dynamic>.from(data);
-        _bangumiDetailsMemoryCacheTime[bangumiId] = DateTime.now();
-      }
-      return data;
-    } finally {
-      if (useCache && identical(_bangumiDetailsInFlight[bangumiId], request)) {
-        _bangumiDetailsInFlight.remove(bangumiId);
-      }
-    }
+    final baseUrl = await getApiBaseUrl();
+    return _details.get(
+      endpoint: baseUrl,
+      id: bangumiId,
+      maxAge: _currentBangumiDetailsCacheDuration,
+      useCache: useCache,
+      load: () => _fetchBangumiDetailsFromApi(bangumiId, baseUrl),
+    );
   }
 
   static Future<Map<String, dynamic>> _fetchBangumiDetailsFromApi(
     int bangumiId,
+    String baseUrl,
   ) async {
     try {
       final appSecret = await getAppSecret();
@@ -2114,7 +1590,7 @@ class DandanplayService {
       debugPrint('[弹弹play服务] 获取番剧详情: $bangumiId');
 
       final response = await http.get(
-        Uri.parse('${await getApiBaseUrl()}$apiPath'),
+        Uri.parse('$baseUrl$apiPath'),
         headers: headers,
       );
 
@@ -2650,7 +2126,7 @@ class DandanplayService {
         'comment': comment,
       };
 
-      debugPrint('[弹弹play服务] 发送弹幕到: $episodeId, 内容: $comment');
+      debugPrint('[弹弹play服务] 发送弹幕到: $episodeId');
 
       final response = await http.post(
         Uri.parse('${await getApiBaseUrl()}$apiPath'),

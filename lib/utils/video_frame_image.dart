@@ -204,3 +204,15 @@ _RawFrameSpec? _matchRawFrameSpec(VideoFrameImageRequest frame) {
 
   return null;
 }
+
+const int timelinePreviewMaxHeight = 180;
+
+/// Timeline previews may legitimately fall on a dark fade or a black cut.
+Uint8List? encodeTimelineThumbnail(VideoFrameImageRequest request) {
+  final image = decodeVideoFrameImage(request);
+  if (image == null) return null;
+  final resized = image.height > timelinePreviewMaxHeight
+      ? img.copyResize(image, height: timelinePreviewMaxHeight)
+      : image;
+  return img.encodeJpg(resized, quality: 60);
+}

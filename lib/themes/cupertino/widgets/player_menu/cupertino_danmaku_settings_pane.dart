@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io' as io;
 
 import 'package:file_selector/file_selector.dart';
+import 'package:nipaplay/player_menu/font_picker.dart';
 import 'package:nipaplay/themes/cupertino/cupertino_imports.dart';
 import 'package:nipaplay/themes/cupertino/cupertino_adaptive_platform_ui.dart'
     show AdaptiveButton, AdaptiveButtonStyle;
@@ -13,7 +14,6 @@ import 'package:nipaplay/themes/cupertino/widgets/player_menu/cupertino_player_s
 import 'package:nipaplay/themes/nipaplay/widgets/blur_snackbar.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/large_screen_mode_scope.dart';
 import 'package:nipaplay/utils/danmaku/style.dart';
-import 'package:nipaplay/utils/danmaku_history_sync.dart';
 import 'package:nipaplay/danmaku_abstraction/danmaku_kernel_factory.dart';
 import 'package:nipaplay/player_abstraction/player_factory.dart';
 import 'package:nipaplay/utils/video_player_state.dart';
@@ -85,57 +85,15 @@ class _CupertinoDanmakuSettingsPaneState
   }
 
   Future<void> _handleManualMatch() async {
-    final videoState = widget.videoState;
-    final initialVideoPath = videoState.currentVideoPath;
-    final String? initialSearchKeyword = initialVideoPath == null
-        ? null
-        : (initialVideoPath.startsWith('jellyfin://') ||
-                initialVideoPath.startsWith('emby://'))
-            ? (videoState.animeTitle?.trim().isNotEmpty == true
-                ? videoState.animeTitle!.trim()
-                : null)
-            : p.basenameWithoutExtension(initialVideoPath);
-    final result = await ManualDanmakuMatcher.instance.showManualMatchDialog(
-      context,
-      initialVideoTitle: initialSearchKeyword,
+    await widget.videoState.matchDanmakuManually(
+      (keyword) => ManualDanmakuMatcher.instance.showManualMatchDialog(
+        context,
+        initialVideoTitle: keyword,
+      ),
+      feedback: (message) {
+        if (mounted) BlurSnackBar.show(context, message);
+      },
     );
-    if (result == null) return;
-
-    if (videoState.isDisposed ||
-        videoState.currentVideoPath != initialVideoPath) {
-      debugPrint('视频已切换或播放器已销毁，取消加载弹幕');
-      return;
-    }
-
-    final episodeId = result['episodeId']?.toString() ?? '';
-    final animeId = result['animeId']?.toString() ?? '';
-
-    if (episodeId.isEmpty || animeId.isEmpty) {
-      if (mounted) {
-        BlurSnackBar.show(context, '未选择有效的弹幕记录');
-      }
-      return;
-    }
-
-    try {
-      final currentPath = videoState.currentVideoPath;
-      if (currentPath != null) {
-        await DanmakuHistorySync.updateHistoryWithDanmakuInfo(
-          videoPath: currentPath,
-          episodeId: episodeId,
-          animeId: animeId,
-          animeTitle: result['animeTitle']?.toString(),
-          episodeTitle: result['episodeTitle']?.toString(),
-        );
-        videoState.setAnimeTitle(result['animeTitle']?.toString() ?? '');
-        videoState.setEpisodeTitle(result['episodeTitle']?.toString() ?? '');
-      }
-    } catch (_) {}
-
-    videoState.loadDanmaku(episodeId, animeId);
-    if (mounted) {
-      BlurSnackBar.show(context, '已开始加载弹幕');
-    }
   }
 
   Future<void> _saveDanmaku(_DanmakuExportFormat format) async {
@@ -209,22 +167,12 @@ class _CupertinoDanmakuSettingsPaneState
   }
 
   Future<void> _pickDanmakuFontFile() async {
-    final selected = await openFile(
-      acceptedTypeGroups: const [
-        XTypeGroup(
-          label: 'Font',
-          extensions: ['ttf', 'otf', 'ttc', 'otc'],
-        ),
-      ],
+    final message = await pickPlayerFonts(
+      multiple: false,
+      danmaku: true,
+      importFiles: widget.videoState.importDanmakuFonts,
     );
-    if (selected == null) return;
-
-    final success =
-        await widget.videoState.importDanmakuFontFile(selected.path);
-    if (!mounted) return;
-    _showMessage(
-      success ? '已应用字体: ${p.basename(selected.path)}' : '字体加载失败，请选择有效的字体文件',
-    );
+    if (message != null) _showMessage(message);
   }
 
   Future<void> _resetDanmakuFont() async {

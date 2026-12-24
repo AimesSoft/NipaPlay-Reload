@@ -111,6 +111,41 @@ void main() {
     expect(await store.database.rawQuery('PRAGMA foreign_key_check'), isEmpty);
   });
 
+  test('recovery matches each file once and ignores old or unverified facts',
+      () async {
+    final job = await submit(conversation: false);
+    final context = await executor.entered.future;
+    for (final index in [1, 2, 3, 4]) {
+      await followups.register({
+        'when': {
+          'event': 'download.file_completed',
+          'objectId': '${job.jobId}:$index'
+        },
+        'threadId': 'original',
+        'instruction': '等待第 $index 集'
+      }, Invocation(origin: 'harness_cli'));
+    }
+    await followups.close();
+    await context.report(checkpoint: {
+      'completedFiles': [
+        file(job, 0),
+        file(job, 2),
+        file(job, 1),
+        file(job, 3)..['completedAt'] = DateTime.utc(2000).toIso8601String(),
+        file(job, 4)..['verification'] = 'unknown',
+      ]
+    });
+    followups = Followups(store.database, engine, location);
+    await followups.sweep();
+    await followups.sweep();
+    final rows = await followups.list();
+    expect(rows.map((r) => r['state']), ['ready', 'ready', 'waiting', 'waiting']);
+    for (final row in rows.take(2)) {
+      expect((row['trigger'] as Map)['objectId'],
+          (row['condition'] as Map)['objectId']);
+    }
+  });
+
   test('an unresolved stall goes back at once, a passed one never', () async {
     final job = await submit();
     final context = await executor.entered.future;
@@ -155,6 +190,25 @@ void main() {
     expect(
         (((await followups.list()).single['trigger'] as Map)['facts'] as List),
         hasLength(1));
+  });
+
+  test('startup returns files completed before cancellation exactly once',
+      () async {
+    final job = await submit();
+    final context = await executor.entered.future;
+    await followups.close();
+    await context.report(checkpoint: {
+      'completedFiles': [file(job, 0)]
+    });
+    await engine.cancel(job.jobId);
+    await context.cancelled(JobReceipt(
+        verification: VerificationLevel.acknowledged, details: const {}));
+    followups = Followups(store.database, engine, location);
+    expect((await store.returnCandidates('download')).single.jobId, job.jobId);
+    await followups.sweep();
+    expect(await store.returnCandidates('download'), isEmpty);
+    expect((await followups.list()).single['downloadObjects'],
+        ['${job.jobId}:0']);
   });
 
   test(

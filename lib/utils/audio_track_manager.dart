@@ -17,166 +17,92 @@ class AudioTrackManager {
 
   AudioTrackManager({required Player player}) : _player = player;
 
-  /// 更新播放器引用（内核热切换时调用）
+  int _generation = 0;
+  Future<void>? _pending;
+
+  void _invalidate() {
+    _generation++;
+    _pending = null;
+    _externalAudioPath = null;
+  }
+
   void updatePlayer(Player newPlayer) {
+    if (identical(_player, newPlayer)) return;
+    _invalidate();
     _player = newPlayer;
   }
 
-  /// 设置当前视频路径
   void setCurrentVideoPath(String? path) {
+    if (_currentVideoPath != path || path == null) _invalidate();
     _currentVideoPath = path;
-    if (path == null) {
-      _externalAudioPath = null;
-    }
   }
 
-  /// 当前加载的外部音频路径
   String? get externalAudioPath => _externalAudioPath;
 
-  /// 检测同名.mka文件路径（不加载，仅返回路径）
-  /// 用于在主媒体打开前获取MKA路径
-  /// 支持本地文件和共享远程媒体库
-  Future<String?> detectExternalAudioPath(String videoPath) async {
-    if (kIsWeb) return null;
-    if (MediaSourceUtils.isContentUri(videoPath)) return null;
-    if (kDebugMode) debugPrint('[MKA_DEBUG] detectExternalAudioPath: videoPath=$videoPath');
-
-    // 检查是否来自共享远程媒体库
+  Future<String?> _detect(String videoPath, bool Function() current) async {
+    if (kIsWeb || MediaSourceUtils.isContentUri(videoPath)) return null;
     if (videoPath.startsWith('http://') || videoPath.startsWith('https://')) {
-      return _detectRemoteExternalAudioPath(videoPath);
-    }
-
-    // 非本地文件协议不支持
-    if (videoPath.startsWith('jellyfin://') ||
-        videoPath.startsWith('emby://')) {
+      final remote = RemoteSubtitleService.instance;
+      final candidates = await remote.listExternalAudioForVideo(videoPath);
+      if (!current()) return null;
+      for (final candidate in candidates) {
+        // A directory may include OP/ED songs and other episodes.
+        if (candidate.isLikelyMatch) return remote.ensureAudioCached(candidate);
+      }
       return null;
     }
-
-    try {
-      final videoFile = File(videoPath);
-      if (!videoFile.existsSync()) return null;
-
-      final videoDir = videoFile.parent.path;
-      final videoName = p.basenameWithoutExtension(videoPath);
-      final mkaPath = p.join(videoDir, '$videoName.mka');
-
-      final mkaFile = File(mkaPath);
-      if (!mkaFile.existsSync()) {
-        debugPrint('AudioTrackManager: 未找到同名MKA文件: $mkaPath');
-        return null;
-      }
-
-      debugPrint('AudioTrackManager: 找到同名MKA文件: $mkaPath');
-      return mkaPath;
-    } catch (e) {
-      debugPrint('AudioTrackManager: 检测外部音频失败: $e');
+    if (videoPath.contains('://') ||
+        p.extension(videoPath).toLowerCase() == '.mka') {
       return null;
     }
-  }
-
-  /// 检测远程共享媒体库的外挂音轨，下载到缓存后返回本地路径
-  Future<String?> _detectRemoteExternalAudioPath(String videoPath) async {
-    try {
-      if (!RemoteSubtitleService.instance.isPotentialRemoteVideoPath(videoPath)) {
-        if (kDebugMode) debugPrint('[MKA_DEBUG] _detectRemoteExternalAudioPath: 不是远程视频路径');
-        return null;
-      }
-
-      if (kDebugMode) debugPrint('[MKA_DEBUG] _detectRemoteExternalAudioPath: 调用 listExternalAudioForVideo...');
-      final candidates = await RemoteSubtitleService.instance
-          .listExternalAudioForVideo(videoPath);
-      if (kDebugMode) debugPrint('[MKA_DEBUG] listExternalAudioForVideo 返回 ${candidates.length} 个候选');
-      for (int i = 0; i < candidates.length; i++) {
-        final c = candidates[i];
-        if (kDebugMode) debugPrint('[MKA_DEBUG] 音轨候选[$i]: name=${c.name}, ext=${c.extension}, isLikelyMatch=${c.isLikelyMatch}, uri=${c.audioUri}');
-      }
-      if (candidates.isEmpty) {
-        if (kDebugMode) debugPrint('[MKA_DEBUG] 远程媒体库未找到外挂音轨');
-        return null;
-      }
-
-      // 优先选择 isLikelyMatch 的候选（同名 MKA）
-      // 无匹配候选时返回 null，避免加载不相关音频（如 OP/ED 或其他集数音轨）
-      RemoteAudioCandidate? best;
-      for (final c in candidates) {
-        if (c.isLikelyMatch) {
-          best = c;
-          break;
-        }
-      }
-      if (best == null) {
-        if (kDebugMode) debugPrint('[MKA_DEBUG] 无 isLikelyMatch 候选，跳过不相关音轨');
-        return null;
-      }
-
-      if (kDebugMode) debugPrint('[MKA_DEBUG] 选中音轨: ${best.name}, 正在下载到缓存...');
-      final cachedPath = await RemoteSubtitleService.instance
-          .ensureAudioCached(best);
-      if (kDebugMode) debugPrint('[MKA_DEBUG] 远程外挂音轨已缓存: $cachedPath');
-      return cachedPath;
-    } catch (e) {
-      if (kDebugMode) debugPrint('[MKA_DEBUG] 检测远程外挂音轨失败: $e');
-      return null;
+    final base = p.withoutExtension(videoPath);
+    for (final extension in ['.mka', '.MKA']) {
+      final path = '$base$extension';
+      if (await File(path).exists()) return path;
+      if (!current()) break;
     }
+    return null;
   }
 
-  /// 为MediaKit内核预加载外部音频（必须在主媒体打开前调用）
-  /// 通过setMedia(audio)将路径暂存到_pendingExternalAudioFile，
-  /// MediaKit适配器会在主媒体加载后通过audio-add命令将外部音频添加为轨道
-  void preloadExternalAudioForMediaKit(String mkaPath) {
-    try {
-      _player.setMedia(mkaPath, MediaType.audio);
-      _externalAudioPath = mkaPath;
-      debugPrint('AudioTrackManager: MediaKit预加载外部音频: $mkaPath');
-    } catch (e) {
-      debugPrint('AudioTrackManager: MediaKit预加载外部音频失败: $e');
+  /// A remote track can take much longer than opening the actual video.
+  /// Only attach it while this exact playback session is still active.
+  Future<void> autoDetectAndLoadExternalAudio(
+    String videoPath, {
+    bool Function()? cancelled,
+  }) {
+    final player = _player;
+    final generation = _generation;
+    bool current() =>
+        generation == _generation &&
+        videoPath == _currentVideoPath &&
+        cancelled?.call() != true;
+    if (!current() ||
+        !player.supportsExternalAudio ||
+        _externalAudioPath != null) {
+      return Future.value();
     }
-  }
-
-  /// 为MDK内核加载外部音频（必须在主媒体prepare成功后调用）
-  void loadExternalAudioForMdk(String mkaPath) {
-    try {
-      _player.setMedia(mkaPath, MediaType.audio);
-      _externalAudioPath = mkaPath;
-      debugPrint('AudioTrackManager: MDK加载外部音频: $mkaPath');
-    } catch (e) {
-      debugPrint('AudioTrackManager: MDK加载外部音频失败: $e');
-    }
-  }
-
-  /// 自动检测并加载外部音频（兼容两种内核）
-  /// MediaKit: 需在主媒体打开前调用detectExternalAudioPath + preloadExternalAudioForMediaKit
-  /// MDK: 需在主媒体prepare成功后调用此方法
-  Future<void> autoDetectAndLoadExternalAudio(String videoPath) async {
-    final mkaPath = await detectExternalAudioPath(videoPath);
-    if (mkaPath == null) return;
-
-    final kernelName = _player.getPlayerKernelName();
-    if (kernelName == 'MDK') {
-      loadExternalAudioForMdk(mkaPath);
-    }
-    // MediaKit内核应使用 preloadExternalAudioForMediaKit 在主媒体打开前设置
-  }
-
-  /// 清除外部音频
-  /// 对于MediaKit: 清除待加载的外挂音频路径（已加载的外部轨道会在下次打开新视频时自动清除）
-  /// 对于MDK: 通过setMedia空路径卸载
-  void clearExternalAudio() {
-    if (_externalAudioPath != null) {
+    Future<void> load() async {
       try {
-        final kernelName = _player.getPlayerKernelName();
-        if (kernelName == 'Media Kit') {
-          // 清除待加载路径，阻止延迟加载
-          _player.setMedia('', MediaType.audio);
-          // 注意：已加载的外部音频轨道会在下次_player.open(新Media)时被mpv自动清除
-        } else if (kernelName == 'MDK') {
-          _player.setMedia('', MediaType.audio);
+        final path = await _detect(videoPath, current);
+        if (path == null || !current()) return;
+        if (await player.attachExternalAudio(path, isCurrent: current) &&
+            current()) {
+          _externalAudioPath = path;
         }
-      } catch (e) {
-        debugPrint('AudioTrackManager: 清除外部音频失败: $e');
+      } catch (error) {
+        if (current()) debugPrint('外挂音轨加载失败 (${error.runtimeType})');
+      } finally {
+        if (generation == _generation) _pending = null;
       }
-      _externalAudioPath = null;
     }
+
+    return _pending ??= load();
+  }
+
+  void clearExternalAudio() {
+    final attached = _externalAudioPath != null;
+    _invalidate();
+    if (attached) _player.setMedia('', MediaType.audio);
   }
 
   /// 保存视频→外部音频的映射

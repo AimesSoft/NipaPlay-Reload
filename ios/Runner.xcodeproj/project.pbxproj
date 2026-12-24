@@ -23,6 +23,7 @@
 		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
 		A1B2C3D4E5F60718293A4B01 /* NipaKeychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B02 /* NipaKeychain.swift */; };
 		A1B2C3D4E5F60718293A4B03 /* NipaMeshBonjour.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B04 /* NipaMeshBonjour.swift */; };
+		B766AC9AD1A35B63228A9C45 /* FontFolderPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = B766AC9AD1A35B63228A9C46 /* FontFolderPicker.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -82,6 +83,7 @@
 		FCC932FF89A351E4F0FC0689 /* Pods-RunnerTests.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-RunnerTests.debug.xcconfig"; path = "Target Support Files/Pods-RunnerTests/Pods-RunnerTests.debug.xcconfig"; sourceTree = "<group>"; };
 		A1B2C3D4E5F60718293A4B02 /* NipaKeychain.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = NipaKeychain.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60718293A4B04 /* NipaMeshBonjour.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = NipaMeshBonjour.swift; sourceTree = "<group>"; };
+		B766AC9AD1A35B63228A9C46 /* FontFolderPicker.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = FontFolderPicker.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -160,6 +162,7 @@
 				74858FAE1ED2DC5600515810 /* AppDelegate.swift */,
 				99730E336024249904B4E085 /* AirPlayRoutePickerView.swift */,
 				A1B2C3D4E5F60718293A4B04 /* NipaMeshBonjour.swift */,
+				B766AC9AD1A35B63228A9C46 /* FontFolderPicker.swift */,
 				A1B2C3D4E5F60718293A4B02 /* NipaKeychain.swift */,
 				A7918AA69985E98260C93DF7 /* SceneDelegate.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
@@ -431,6 +434,7 @@
 			files = (
 				2A13A0579AAD2516E5C99E8F /* AirPlayRoutePickerView.swift in Sources */,
 				A1B2C3D4E5F60718293A4B03 /* NipaMeshBonjour.swift in Sources */,
+				B766AC9AD1A35B63228A9C45 /* FontFolderPicker.swift in Sources */,
 				A1B2C3D4E5F60718293A4B01 /* NipaKeychain.swift in Sources */,
 				2A3DC672E6F345126A052B2F /* SceneDelegate.swift in Sources */,
 				74858FAF1ED2DC5600515810 /* AppDelegate.swift in Sources */,

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -5,9 +6,11 @@ import 'package:nipa_harness/nipa_harness.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:nipaplay/utils/subtitle_file_utils.dart';
+import 'package:nipaplay/utils/subtitle_language_utils.dart';
+import 'package:nipaplay/utils/subtitle_preferences.dart';
+import 'package:nipaplay/utils/local_subtitle_candidates.dart';
 
 import '../media/identity_store.dart';
-import 'detection.dart';
 import 'webvtt.dart';
 
 /// Everything from Classic that a subtitle scan needs, captured once in the UI
@@ -40,20 +43,21 @@ final class SubtitleIndexPreferences {
         'values': values,
       };
 
-  ({List<Map<String, dynamic>> subtitles, int? activeIndex}) classicFor(
-      String path, int size) {
+  ClassicSubtitlePreferences classicFor(String path, int size) {
     final key = '${p.basename(path)}-$size';
-    final stored = values['external_subtitles_$key'] as String?;
-    return (
-      subtitles: stored == null
-          ? <Map<String, dynamic>>[]
-          : (jsonDecode(stored) as List)
-              .map((s) => Map<String, dynamic>.from(s as Map))
-              .toList(),
-      activeIndex: values['last_active_subtitle_$key'] as int?,
+    return decodeClassicSubtitlePreferences(
+      values['external_subtitles_$key'],
+      values['last_active_subtitle_$key'],
     );
   }
 }
+
+typedef SubtitleFilePreferences = ({
+  ClassicSubtitlePreferences? classic,
+  Object? savedPath,
+  String languageMode,
+  bool traditional,
+});
 
 /// The complete subtitle pass, kept in one worker message. Results are built
 /// and compared here; the UI isolate receives only counters and status.
@@ -65,17 +69,34 @@ Future<JsonMap> reconcileSubtitleIndex({
   required Future<JsonMap> Function(String) probe,
   required SubtitleIndexPreferences preferences,
 }) async {
-  final changes = <({String id, JsonMap value, bool initialEmpty})>[];
+  final changes = <({String id, JsonMap value})>[];
+  final mapping = decodeSubtitlePathMap(preferences.videoSubtitleMap);
+  final subtitles = LocalSubtitleIndex(includeLanguageFolders: true);
   var failed = 0;
   String? lastRun, lastError;
   for (final row in locations) {
     final id = row['file_id'] as String;
     final path = row['locator'] as String;
     try {
-      final result =
-          await _build(db, identities, root, id, path, probe, preferences);
+      final result = await buildSubtitleUpdate(
+        identities: identities,
+        root: root,
+        id: id,
+        path: path,
+        old: await readSubtitleFacts(db, id),
+        probe: probe,
+        candidates: subtitles.forVideo,
+        preferencesFor: (size) => (
+          classic: size == null ? null : preferences.classicFor(path, size),
+          savedPath: mapping[path],
+          languageMode: preferences.languageMode,
+          traditional: preferences.traditional,
+        ),
+      );
       if (result != null) {
-        changes.add((id: id, value: result.$1, initialEmpty: result.$2));
+        final value = result.facts;
+        value['revision'] = (value['revision'] as int? ?? 0) + 1;
+        changes.add((id: id, value: value));
       }
       lastRun = DateTime.now().toUtc().toIso8601String();
       lastError = null;
@@ -102,18 +123,10 @@ Future<JsonMap> reconcileSubtitleIndex({
   };
 }
 
-Future<(JsonMap, bool)?> _build(
-    Database db,
-    IdentityStore identities,
-    Directory root,
-    String id,
-    String path,
-    Future<JsonMap> Function(String) probe,
-    SubtitleIndexPreferences preferences) async {
-  final before = await File(path).stat();
+Future<JsonMap> readSubtitleFacts(Database db, String id) async {
   final rows =
       await db.query('file_subtitles', where: 'file_id=?', whereArgs: [id]);
-  final old = rows.isEmpty
+  return rows.isEmpty
       ? <String, Object?>{
           'fileId': id,
           'revision': 0,
@@ -122,21 +135,37 @@ Future<(JsonMap, bool)?> _build(
           'selection': null
         }
       : decodeMediaJson(rows.single['facts']);
+}
+
+/// Interactive inspections and bulk scans share the same facts and choices.
+/// The caller owns database writes, revision changes and UI notifications.
+Future<({JsonMap facts, bool initialEmpty})?> buildSubtitleUpdate({
+  required IdentityStore identities,
+  required Directory root,
+  required String id,
+  required String path,
+  required JsonMap old,
+  required Future<JsonMap> Function(String) probe,
+  required Future<List<LocalSubtitleCandidate>> Function(String) candidates,
+  required FutureOr<SubtitleFilePreferences> Function(int? size) preferencesFor,
+}) async {
+  final before = await File(path).stat();
   final tracks = (old['tracks'] as List).cast<JsonMap>();
   final fingerprint =
       '${before.size}:${before.modified.toUtc().toIso8601String()}';
   final exists = before.type == FileSystemEntityType.file;
-  final entity = await identities.entity(id);
-  final indexed = (entity['attributes'] as JsonMap)['probe'] as JsonMap;
-  final indexedFingerprint = '${indexed['size']}:${indexed['modifiedAt']}';
-  final embedded = old['fingerprint'] == fingerprint &&
-          old['embeddedStatus'] == 'ready'
-      ? null
-      : exists
-          ? indexed['subtitles'] != null && indexedFingerprint == fingerprint
-              ? indexed
-              : await probe(path)
-          : <String, Object?>{};
+  JsonMap? embedded;
+  if (!exists) {
+    embedded = <String, Object?>{};
+  } else if (old['fingerprint'] != fingerprint ||
+      old['embeddedStatus'] != 'ready') {
+    final entity = await identities.entity(id);
+    final indexed = (entity['attributes'] as JsonMap)['probe'] as JsonMap;
+    final indexedFingerprint = '${indexed['size']}:${indexed['modifiedAt']}';
+    embedded = indexed['subtitles'] != null && indexedFingerprint == fingerprint
+        ? indexed
+        : await probe(path);
+  }
   final updated = <JsonMap>[
     if (embedded == null)
       ...tracks.where((t) => t['origin'] == 'embedded')
@@ -158,8 +187,9 @@ Future<(JsonMap, bool)?> _build(
         },
   ];
   if (exists) {
-    for (final candidate in await subtitleCandidates(path)) {
+    for (final candidate in await candidates(path)) {
       final stat = await File(candidate.path).stat();
+      if (stat.type != FileSystemEntityType.file) continue;
       final title = p.basename(candidate.path);
       updated.add({
         'id': stableMediaId('subtitle', candidate.path),
@@ -191,7 +221,8 @@ Future<(JsonMap, bool)?> _build(
           : await File(t['path'] as String).exists()
     });
   }
-  final classic = exists ? preferences.classicFor(path, before.size) : null;
+  final preferences = await preferencesFor(exists ? before.size : null);
+  final classic = preferences.classic;
   if (classic != null) {
     for (final t in classic.subtitles) {
       final subPath = t['path'] as String;
@@ -205,7 +236,7 @@ Future<(JsonMap, bool)?> _build(
         'origin': 'classic',
         'path': subPath,
         'title': t['name'] ?? p.basename(subPath),
-        'format': p.extension(subPath).substring(1),
+        'format': p.extension(subPath).replaceFirst('.', '').toLowerCase(),
         'available': await File(subPath).exists(),
         'language':
             subtitleLanguage(t['name'] as String? ?? p.basename(subPath)),
@@ -225,23 +256,19 @@ Future<(JsonMap, bool)?> _build(
             : 'unavailable',
     'tracks': updated
   };
-  value['selection'] = _defaultSelection(path, value, preferences, classic);
+  value['selection'] = defaultSubtitleSelection(value, preferences);
   if (jsonEncode(old) == jsonEncode(value)) return null;
   value['checkedAt'] = DateTime.now().toUtc().toIso8601String();
-  value['revision'] = (old['revision'] as int? ?? 0) + 1;
   return (
-    value,
-    (old['revision'] as int? ?? 0) == 0 &&
+    facts: value,
+    initialEmpty: (old['revision'] as int? ?? 0) == 0 &&
         updated.isEmpty &&
         value['selection'] == null
   );
 }
 
-JsonMap? _defaultSelection(
-    String path,
-    JsonMap facts,
-    SubtitleIndexPreferences preferences,
-    ({List<Map<String, dynamic>> subtitles, int? activeIndex})? classic) {
+JsonMap? defaultSubtitleSelection(
+    JsonMap facts, SubtitleFilePreferences preferences) {
   final old = facts['selection'] as JsonMap?;
   final tracks = (facts['tracks'] as List)
       .cast<JsonMap>()
@@ -253,21 +280,24 @@ JsonMap? _defaultSelection(
     return old;
   }
   if (tracks.isEmpty) return null;
-  final mapping =
-      jsonDecode(preferences.videoSubtitleMap) as Map<String, dynamic>;
-  final choices = classic?.subtitles ?? const <Map<String, dynamic>>[];
+  JsonMap? byPath(Object? path) {
+    if (path is! String || path.isEmpty) return null;
+    return tracks
+        .where((t) => t['path'] == path || t['playbackPath'] == path)
+        .firstOrNull;
+  }
+
+  // The path uniquely identifies the user's saved choice. A menu index may be
+  // stale after reordering or removing a different entry.
+  final classic = preferences.classic;
   final active = classic?.activeIndex;
-  final previous = tracks
-      .where((t) =>
-          (mapping[path] is String &&
-              (t['path'] == mapping[path] ||
-                  t['playbackPath'] == mapping[path])) ||
-          (active != null &&
+  final previous = byPath(preferences.savedPath) ??
+      (classic != null &&
+              active != null &&
               active >= 0 &&
-              active < choices.length &&
-              (t['path'] == choices[active]['path'] ||
-                  t['playbackPath'] == choices[active]['path'])))
-      .firstOrNull;
+              active < classic.subtitles.length
+          ? byPath(classic.subtitles[active]['path'])
+          : null);
   if (previous != null &&
       facts['automaticSelection'] != true &&
       !(old?['basis'] == 'language_preference' &&
@@ -281,16 +311,9 @@ JsonMap? _defaultSelection(
           t['format'] != 'sup' &&
           (t['format'] != 'sub' || !isVobSubBinaryFile(t['path'] as String)))
       .toList();
-  final preferred = [
-    preferences.traditional ? 'zh-Hant' : 'zh-Hans',
-    preferences.traditional ? 'zh-Hans' : 'zh-Hant',
-    'zh',
-    'en'
-  ];
-  int rank(JsonMap t) {
-    final index = preferred.indexOf(t['language'] as String);
-    return index < 0 ? 0 : (preferred.length - index) * 100;
-  }
+  final language =
+      SubtitleLanguagePreference(traditional: preferences.traditional);
+  int rank(JsonMap t) => language.score(t['language'] as String?);
 
   external.sort((a, b) {
     final score = (rank(b) + (b['matchScore'] as int? ?? 0))
@@ -307,7 +330,7 @@ JsonMap? _defaultSelection(
       : {
           'trackId': chosen['id'],
           'basis': 'language_preference',
-          'preferredLanguages': preferred,
+          'preferredLanguages': language.languages,
           'languageMode': preferences.languageMode,
           'externalTextFirst': true
         };

@@ -15,6 +15,36 @@ import 'package:media_kit_video/media_kit_video.dart';
 import './abstract_player.dart';
 import './player_enums.dart';
 import './player_data_models.dart';
+import './subtitle_track_selection.dart';
+import '../utils/subtitle_language_utils.dart';
+
+/// Read only the mpv dimensions needed to size the video surface. The full
+/// diagnostics include tracks, HDR and dozens of unrelated native properties.
+Future<PlayerVideoDimensions?> readMediaKitVideoDimensions(
+  Future<String?> Function(String) read, {
+  int? fallbackWidth,
+  int? fallbackHeight,
+}) async {
+  Future<int?> first(List<String> keys, [int? fallback]) async {
+    for (final key in keys) {
+      final value = num.tryParse(await read(key) ?? '');
+      if (value != null && value.isFinite && value >= 1) return value.round();
+    }
+    return fallback != null && fallback > 0 ? fallback : null;
+  }
+
+  final width = await first(const ['video-params/w'], fallbackWidth);
+  final height = await first(const ['video-params/h'], fallbackHeight);
+  if (width == null || height == null) return null;
+  return (
+    width: width,
+    height: height,
+    displayWidth:
+        await first(const ['dwidth', 'video-out-params/w', 'video-params/dw']),
+    displayHeight:
+        await first(const ['dheight', 'video-out-params/h', 'video-params/dh']),
+  );
+}
 
 @visibleForTesting
 void applyMediaKitUserAgentProperty(
@@ -61,6 +91,9 @@ bool isRetryableMediaKitLoadError(String message) {
 /// MediaKit播放器适配器
 class MediaKitPlayerAdapter
     implements AbstractPlayer, MediaLoadAwarePlayer, AsyncDisposablePlayer,
+        AsyncSeekPlayer,
+        ExternalAudioPlayer,
+        AsyncStopPlayer,
         BufferingAwarePlayer,
         PlatformVideoSurfaceTarget,
         TickerProvider {
@@ -271,27 +304,34 @@ class MediaKitPlayerAdapter
   String _currentMedia = '';
   PlayerMediaInfo _mediaInfo = PlayerMediaInfo(duration: 0);
   PlayerPlaybackState _state = PlayerPlaybackState.stopped;
+  Future<void>? _pendingStop;
+  bool _stopRequested = false;
   final ValueNotifier<bool> _buffering = ValueNotifier<bool>(false);
-  StreamSubscription<bool>? _bufferingSubscription;
+  final _eventSubscriptions = <StreamSubscription<Object?>>[];
+  Timer? _dimensionFallback;
+  Timer? _aspectSetup;
 
   @override
   ValueListenable<bool> get buffering => _buffering;
+  Stream<Duration> get durationChanges => _player.stream.duration;
   final _activeSubtitleTracks = ValueNotifier<List<int>>(const []);
   Listenable get subtitleTrackChanges => _activeSubtitleTracks;
-  List<int> _activeAudioTracks = [];
+  bool _subtitleSelectionRequested = false;
+  String? _activeAudioId;
+  String? _pendingAudioId;
+  int _audioSelection = 0;
+  final _audioTrackVersion = ValueNotifier<int>(0);
+  @override
+  Listenable get audioTrackChanges => _audioTrackVersion;
 
   String? _lastKnownActiveSubtitleId;
-  StreamSubscription<Track>? _trackSubscription;
-  // [FIX-L1] 订阅 mpv 真实 position 流，校正 _lastActualPosition，消除纯墙钟插值漂移。
-  // 根因：原实现未订阅 stream.position，_lastActualPosition 仅 playing/seek 时设一次，
-  // 正常播放纯墙钟插值，永不被 mpv 真实 position 校正  与 mpv 漂移  下游 big-fwd snap  回弹。
-  StreamSubscription<Duration>? _positionSubscription;
   bool _isDisposed = false;
   final Set<String> _callsAfterTeardown = {};
   // MKV 章节列表是否已成功获取过（用于 _refreshChapters 去重，避免 duration
   // stream 每次触发都重复 getProperty chapter-list）。切集时在 _openMainMedia
   // 重置为 false。
   bool _chaptersFetched = false;
+  int? _chapterReadGeneration;
   // 章节列表获取重试计数（P3 修复：网络流媒体 duration 可能先于 chapter-list
   // 就绪，首次探测 chapter-list/count 返回空表示未就绪时延迟重试，避免
   // _chaptersFetched 被无条件置 true 导致章节永久为空无重试机会）。
@@ -328,9 +368,14 @@ class MediaKitPlayerAdapter
   String? _pendingExternalAudioFile;
   // 标记_pendingExternalAudioFile是否由当前视频的setMedia(audio)刚设置
   bool _pendingExternalAudioIsFresh = false;
+  int _externalAudioRequest = 0;
   // 媒体加载代数计数器，用于作废旧的外挂音频延迟加载操作
   int _mediaLoadGeneration = 0;
   Completer<bool> _mediaReadyCompleter = Completer<bool>();
+  Completer<void>? _pendingTimeline;
+  ({int from, bool forward, Completer<int?> done})? _pendingFrame;
+  ({int target, Completer<void> done})? _pausedSeek;
+  Completer<void>? _waitingForPicture;
   bool _mediaReady = false;
   bool _hasReceivedRealPosition = false;
   bool _mediaLoadFailed = false;
@@ -438,7 +483,10 @@ class MediaKitPlayerAdapter
     setMedia(path, PlayerMediaType.video);
   }
 
-  Future<void> seekForSession(Duration target) => _player.seek(target);
+  Future<void> seekForSession(Duration target) {
+    _beginSeek(target.inMilliseconds);
+    return _player.seek(target);
+  }
 
   /// Turns tracks on and returns once mpv has taken the request. [audio] and
   /// [subtitles] index [mediaInfo]'s lists; an empty [subtitles] turns the
@@ -454,7 +502,7 @@ class MediaKitPlayerAdapter
             _player.state.tracks.audio.where((t) => t.id == id).firstOrNull;
         if (track != null) {
           await _player.setAudioTrack(track);
-          _activeAudioTracks = [audio];
+          _activeAudioId = track.id;
         }
       }
     }
@@ -1082,10 +1130,20 @@ class MediaKitPlayerAdapter
     }
   }
 
+  void _listenToPlayer<T>(
+    Stream<T> events,
+    void Function(T) handle, {
+    void Function(Object)? onError,
+    bool includeStopped = false,
+  }) {
+    _eventSubscriptions.add(events.listen((event) {
+      if (!_isDisposed && (includeStopped || !_stopRequested)) handle(event);
+    }, onError: onError));
+  }
+
   void _addEventListeners() {
     _buffering.value = _player.state.buffering;
-    _bufferingSubscription = _player.stream.buffering.listen((buffering) {
-      if (_isDisposed) return;
+    _listenToPlayer(_player.stream.buffering, (buffering) {
       // Do not extrapolate through a native clock stop, or include the wait
       // in the first position sample after recovery.
       _lastActualPosition = _player.state.position;
@@ -1093,13 +1151,14 @@ class MediaKitPlayerAdapter
       _lastPositionTimestampUs = DateTime.now().microsecondsSinceEpoch;
       _buffering.value = buffering;
     });
-    _player.stream.playing.listen((playing) {
+    _listenToPlayer(_player.stream.playing, (playing) {
       _state = playing
           ? PlayerPlaybackState.playing
           : (_player.state.position.inMilliseconds > 0
               ? PlayerPlaybackState.paused
               : PlayerPlaybackState.stopped);
       if (playing) {
+        _scheduleDimensionFallback();
         _lastActualPosition = _player.state.position;
         _lastPositionTimestampUs = DateTime.now().microsecondsSinceEpoch;
         if (_ticker != null && !_ticker!.isActive) {
@@ -1121,19 +1180,9 @@ class MediaKitPlayerAdapter
       }
     });
 
-    _player.stream.tracks.listen((tracks) {
-      _updateMediaInfo(tracks);
-      final hasPlayableTrack =
-          _filterRealTracks<VideoTrack>(tracks.video).isNotEmpty ||
-              _filterRealTracks<AudioTrack>(tracks.audio).isNotEmpty;
-      if (hasPlayableTrack) {
-        _markCurrentMediaReady('tracks');
-      }
-    });
+    _listenToPlayer(_player.stream.tracks, _updateMediaInfo);
 
-    // 添加对视频尺寸变化的监听
-    //debugPrint('[MediaKit] 设置videoParams监听器');
-    _player.stream.videoParams.listen((params) {
+    _listenToPlayer(_player.stream.videoParams, (params) {
       //debugPrint('[MediaKit] 视频参数变化: dw=${params.dw}, dh=${params.dh}');
       // 当视频尺寸可用时，重新更新媒体信息
       if (params.dw != null &&
@@ -1145,36 +1194,12 @@ class MediaKitPlayerAdapter
       }
     });
 
-    // 添加对播放状态的监听，在播放时检查视频尺寸
-    _player.stream.playing.listen((playing) {
-      if (playing) {
-        //debugPrint('[MediaKit] 视频开始播放，检查视频尺寸');
-        // 延迟一点时间确保视频已经真正开始播放
-        Future.delayed(const Duration(milliseconds: 500), () {
-          // 热切换/退出后原生 player 已销毁：不能再读 _player.state，
-          // 否则触发 "[Player] has been disposed" 断言（debug）/ 释放后访问（release）
-          if (_isDisposed) return;
-          if (_player.state.width != null &&
-              _player.state.height != null &&
-              _player.state.width! > 0 &&
-              _player.state.height! > 0) {
-            //debugPrint('[MediaKit] 播放时获取到视频尺寸: ${_player.state.width}x${_player.state.height}');
-            // 强制更新媒体信息
-            _updateMediaInfoWithVideoDimensions(
-              _player.state.width!,
-              _player.state.height!,
-            );
-          }
-        });
-      }
-    });
-
     // [FIX-L1] 订阅 mpv 真实 position 流，将 _lastActualPosition 锚定到 mpv 真实位置。
     // 每当 mpv 推送 time-pos 时刷新锚点 + 重置墙钟时间戳，使后续 _onTick 插值
     // 始终从最新的 mpv 真实位置出发，消除纯墙钟插值的累积漂移。
     // 单调保护：仅当 mpv position 前进（或恢复后首帧）才更新锚点，避免 mpv 偶发
     // 回退把插值位置往回拉（回退由下游平滑时钟的 drift 修正处理）。
-    _positionSubscription = _player.stream.position.listen((position) {
+    _listenToPlayer(_player.stream.position, (position) {
       // [FIX-L1] 移除 !_player.state.playing 检查：暂停恢复后首帧 position 推送
       // 可能在 playing state 翻转前到达，原检查会跳过该帧导致 _lastActualPosition
       // 锚点未重建。暂停时 mpv 不推送 time-pos（无变化），seek 触发的 position
@@ -1182,6 +1207,19 @@ class MediaKitPlayerAdapter
       if (_isDisposed) return;
       _hasReceivedRealPosition = true;
       final newMs = position.inMilliseconds;
+      if (newMs > 0) _signalTimeline();
+      final seek = _pausedSeek;
+      if (seek != null &&
+          !seek.done.isCompleted &&
+          (newMs - seek.target).abs() <= 125) {
+        seek.done.complete();
+      }
+      final step = _pendingFrame;
+      if (step != null &&
+          !step.done.isCompleted &&
+          (step.forward ? newMs > step.from : newMs < step.from)) {
+        step.done.complete(newMs);
+      }
       final actualMs = _lastActualPosition.inMilliseconds;
       // 仅前进场景更新锚点；回退/相等则保留锚点（下游 drift 修正处理）。
       // 恢复首帧：newMs 可能略小于 actualMs（mpv 回退几十 ms），此时保留旧锚点
@@ -1196,61 +1234,70 @@ class MediaKitPlayerAdapter
       }
     });
 
-    _trackSubscription = _player.stream.track.listen(
-      (trackEvent) {
-        // //debugPrint('MediaKitAdapter: Active track changed event received. Subtitle ID from event: ${trackEvent.subtitle.id}, Title: ${trackEvent.subtitle.title}');
-        // The listener callback itself is not async, so we don't await _handleActiveSubtitleTrackDataChange here.
-        // _handleActiveSubtitleTrackDataChange will run its async operations independently.
-        _handleActiveSubtitleTrackDataChange(trackEvent.subtitle);
+    _listenToPlayer(
+      _player.stream.track,
+      (event) {
+        final id = event.audio.id;
+        if (_pendingAudioId == null && _audioIndex(id) >= 0) {
+          _confirmAudioTrack(id);
+        }
+        unawaited(_handleActiveSubtitleTrackDataChange(event.subtitle));
       },
-      onError: (error) {
-        //debugPrint('MediaKitAdapter: Error in player.stream.track: $error');
-      },
-      onDone: () {
-        //debugPrint('MediaKitAdapter: player.stream.track was closed.');
-      },
+      onError: (error) {},
     );
 
-    _player.stream.error.listen((error) {
+    _listenToPlayer(_player.stream.error, (error) {
       debugPrint('MediaKit错误: $error');
       _recordCurrentMediaLoadError(error);
       _handleStreamingError(error);
     });
 
-    _player.stream.duration.listen((duration) {
-      if (duration.inMilliseconds > 0 &&
-          _mediaInfo.duration != duration.inMilliseconds) {
+    _listenToPlayer(_player.stream.duration, (duration) {
+      // mpv sends a zero duration while clearing a playlist. Its chapter
+      // count is also zero at this point, even when the new file has chapters.
+      if (_currentMedia.isEmpty || duration.inMilliseconds <= 0) return;
+      if (_mediaInfo.duration != duration.inMilliseconds) {
         _mediaInfo = _mediaInfo.copyWith(duration: duration.inMilliseconds);
       }
-      if (duration.inMilliseconds > 0) {
-        _markCurrentMediaReady('duration');
-      }
-      // 时长确定后尝试获取 MKV 章节列表（chapter-list 在 file-loaded 后可用，
-      // 且常随 duration 一起就绪）。参考 REFERENCE/mpv/player/lua/osc.lua:3201
-      // observe_cached("chapter-list")。此处用一次性 getProperty 兜底，避免
-      // observeProperty 对 MPV_FORMAT_NODE_ARRAY 的兼容性问题。
-      // _chaptersFetched 去重：同一媒体只获取一次，切集时 _openMainMedia 重置。
-      // P3 修复：网络流媒体 duration 可能先于 chapter-list 就绪，_refreshChapters
-      // 内部会先探测 chapter-list/count，未就绪则延迟重试（最多 3 次），不再
-      // 无条件置 _chaptersFetched=true 导致章节永久为空。
-      _refreshChapters();
+      _signalTimeline();
+      _markCurrentMediaReady('duration');
+      unawaited(_refreshChapters());
     });
 
-    _player.stream.log.listen((log) {
+    _listenToPlayer(_player.stream.log, (log) {
       if (_mpvDiagnosticsEnabled) {
         debugPrint('MediaKit MPV日志: [${log.level}/${log.prefix}] ${log.text}');
       }
       PlayerNativeLogTap.observer?.call('media_kit', identityHashCode(this),
           log.level, log.prefix, log.text);
+    }, includeStopped: true);
+  }
+
+  void _scheduleDimensionFallback() {
+    final codec = _mediaInfo.video?.firstOrNull?.codec;
+    if (codec != null && codec.width > 0 && codec.height > 0) return;
+    _dimensionFallback?.cancel();
+    _dimensionFallback = Timer(const Duration(milliseconds: 500), () {
+      if (_isDisposed) return;
+      final state = _player.state;
+      final width = state.width;
+      final height = state.height;
+      if (width != null && width > 0 && height != null && height > 0) {
+        _updateMediaInfoWithVideoDimensions(width, height);
+      }
     });
   }
 
   void _resetMediaLoadState({required bool preserveRetryCount}) {
+    _cancelTimelineWait();
+    _dimensionFallback?.cancel();
+    _aspectSetup?.cancel();
     if (!_mediaReadyCompleter.isCompleted) {
       _mediaReadyCompleter.complete(false);
     }
     _mediaReadyCompleter = Completer<bool>();
     _mediaReady = false;
+    _subtitleSelectionRequested = false;
     _hasReceivedRealPosition = false;
     _mediaLoadFailed = false;
     _mediaLoadErrorRetryable = false;
@@ -1269,6 +1316,11 @@ class MediaKitPlayerAdapter
       return;
     }
     _mediaReady = true;
+    // open(play: false) emits playing=false before the first frame. Once
+    // the media is ready it is paused, including at position zero.
+    if (_state == PlayerPlaybackState.stopped && !_player.state.playing) {
+      _state = PlayerPlaybackState.paused;
+    }
     _mediaLoadFailed = false;
     _mediaLoadErrorRetryable = false;
     _mediaLoadError = null;
@@ -1312,15 +1364,8 @@ class MediaKitPlayerAdapter
     );
     for (int i = 0; i < tracks.video.length; i++) {
       final track = tracks.video[i];
-      int? width;
-      int? height;
-      try {
-        width = (track as dynamic).codec?.width;
-        height = (track as dynamic).codec?.height;
-      } catch (_) {
-        width = null;
-        height = null;
-      }
+      final width = track.w;
+      final height = track.h;
       sb.writeln(
         'V[$i] ID:${track.id} 标题:${track.title ?? 'N/A'} 语言:${track.language ?? 'N/A'} 编码:${track.codec ?? 'N/A'} width:$width height:$height',
       );
@@ -1355,28 +1400,79 @@ class MediaKitPlayerAdapter
     }).toList();
   }
 
-  void _updateMediaInfo(Tracks tracks) {
-    //debugPrint('MediaKitAdapter: _updateMediaInfo CALLED. Received tracks: Video=${tracks.video.length}, Audio=${tracks.audio.length}, Subtitle=${tracks.subtitle.length}');
-    _printAllTracksInfo(tracks);
-    // 打印所有视频轨道的宽高
-    final realVideoTracks = _filterRealTracks<VideoTrack>(tracks.video);
-    for (var track in realVideoTracks) {
-      int? width;
-      int? height;
-      try {
-        width = (track as dynamic).codec?.width;
-        height = (track as dynamic).codec?.height;
-      } catch (_) {
-        width = null;
-        height = null;
-      }
-      //debugPrint('[MediaKit] 轨道: id=${track.id}, title=${track.title}, codec=${track.codec}, width=$width, height=$height');
-    }
+  List<PlayerAudioStreamInfo>? _audioStreams(List<AudioTrack> realAudioTracks) {
+    if (realAudioTracks.isEmpty) return null;
+    final audioStreams = <PlayerAudioStreamInfo>[];
+    for (int i = 0; i < realAudioTracks.length; i++) {
+      final track = realAudioTracks[i];
+      // 从AudioTrack提取丰富的元数据
+      final trackTitle = track.title;
+      final trackLanguage = track.language;
+      final isExternal = track.isExternal;
+      final trackCodec = track.codec;
+      final trackChannels = track.channelscount;
+      final trackChannelsStr = track.channels;
+      final trackSampleRate = track.samplerate;
+      final trackBitRate = track.bitrate;
 
+      // 规范化声道名称：mpv可能返回"unknown2"等非友好名称，需转换为stereo/5.1等
+      final friendlyChannels =
+          _normalizeChannelName(trackChannelsStr, trackChannels);
+
+      // 构建可辨识的标题：优先使用容器元数据，否则用轨道索引+编解码器信息
+      String title;
+      if (trackTitle != null && trackTitle.isNotEmpty) {
+        title = trackTitle;
+      } else if (trackLanguage != null && trackLanguage.isNotEmpty) {
+        title = trackLanguage;
+      } else {
+        // 无元数据时，使用轨道索引+编解码器构造可辨识名称
+        final codecPart = trackCodec ?? 'unknown';
+        title =
+            'Audio ${i + 1} ($codecPart${friendlyChannels.isNotEmpty ? ', $friendlyChannels' : ''})';
+      }
+
+      final language = trackLanguage ?? '';
+      audioStreams.add(
+        PlayerAudioStreamInfo(
+          codec: PlayerAudioCodecParams(
+            name: trackCodec ?? title,
+            channels: trackChannels,
+            sampleRate: trackSampleRate,
+            bitRate: trackBitRate,
+          ),
+          title: title,
+          language: language,
+          metadata: {
+            'id': track.id.toString(),
+            'title': title,
+            'language': language,
+            'index': i.toString(),
+            'codec': trackCodec ?? '',
+            'channels': friendlyChannels,
+            'samplerate': trackSampleRate?.toString() ?? '',
+            'bitrate': trackBitRate?.toString() ?? '',
+            'isExternal': isExternal.toString(),
+          },
+          rawRepresentation: 'Audio: $title (ID: ${track.id})',
+          isExternal: isExternal,
+        ),
+      );
+    }
+    return audioStreams;
+  }
+
+  void _updateMediaInfo(Tracks tracks) {
+    if (_mpvDiagnosticsEnabled) _printAllTracksInfo(tracks);
+    final realVideoTracks = _filterRealTracks<VideoTrack>(tracks.video);
     final realAudioTracks = _filterRealTracks<AudioTrack>(tracks.audio);
     final realIncomingSubtitleTracks = _filterRealTracks<SubtitleTrack>(
       tracks.subtitle,
     );
+
+    if (realVideoTracks.isNotEmpty || realAudioTracks.isNotEmpty) {
+      _markCurrentMediaReady('tracks');
+    }
 
     // 针对Jellyfin流媒体的特殊处理
     if (_currentMedia.contains('jellyfin://') ||
@@ -1395,19 +1491,10 @@ class MediaKitPlayerAdapter
     List<PlayerVideoStreamInfo>? videoStreams;
     if (realVideoTracks.isNotEmpty) {
       videoStreams = realVideoTracks.map((track) {
-        // 尝试从轨道信息获取宽高
-        int? width;
-        int? height;
-        try {
-          width = (track as dynamic).codec?.width;
-          height = (track as dynamic).codec?.height;
-        } catch (_) {
-          width = null;
-          height = null;
-        }
-
+        var width = track.w;
+        var height = track.h;
         // 如果轨道信息中没有宽高，从_player.state获取
-        if ((width == null || width == 0) &&
+        if ((width == null || width == 0 || height == null || height == 0) &&
             (_player.state.width != null && _player.state.width! > 0)) {
           width = _player.state.width;
           height = _player.state.height;
@@ -1419,76 +1506,15 @@ class MediaKitPlayerAdapter
             width: width ?? 0,
             height: height ?? 0,
             name: track.title ?? track.language ?? 'Unknown Video',
+            frameRate: track.fps,
+            bitRate: track.bitrate,
           ),
           codecName: track.codec ?? 'Unknown',
         );
       }).toList();
-      // 打印videoStreams的宽高
-      for (var vs in videoStreams) {
-        //debugPrint('[MediaKit] videoStreams: codec.width=${vs.codec.width}, codec.height=${vs.codec.height}, codecName=${vs.codecName}');
-      }
     }
 
-    List<PlayerAudioStreamInfo>? audioStreams;
-    if (realAudioTracks.isNotEmpty) {
-      audioStreams = [];
-      for (int i = 0; i < realAudioTracks.length; i++) {
-        final track = realAudioTracks[i];
-        // 从AudioTrack提取丰富的元数据
-        final trackTitle = track.title;
-        final trackLanguage = track.language;
-        final isExternal = (track as dynamic).isExternal == true;
-        final trackCodec = (track as dynamic).codec as String?;
-        final trackChannels = (track as dynamic).channelscount as int?;
-        final trackChannelsStr = (track as dynamic).channels as String?;
-        final trackSampleRate = (track as dynamic).samplerate as int?;
-        final trackBitRate = (track as dynamic).bitrate as int?;
-
-        // 规范化声道名称：mpv可能返回"unknown2"等非友好名称，需转换为stereo/5.1等
-        final friendlyChannels =
-            _normalizeChannelName(trackChannelsStr, trackChannels);
-
-        // 构建可辨识的标题：优先使用容器元数据，否则用轨道索引+编解码器信息
-        String title;
-        if (trackTitle != null && trackTitle.isNotEmpty) {
-          title = trackTitle;
-        } else if (trackLanguage != null && trackLanguage.isNotEmpty) {
-          title = trackLanguage;
-        } else {
-          // 无元数据时，使用轨道索引+编解码器构造可辨识名称
-          final codecPart = trackCodec ?? 'unknown';
-          title =
-              'Audio ${i + 1} ($codecPart${friendlyChannels.isNotEmpty ? ', $friendlyChannels' : ''})';
-        }
-
-        final language = trackLanguage ?? '';
-        audioStreams.add(
-          PlayerAudioStreamInfo(
-            codec: PlayerAudioCodecParams(
-              name: trackCodec ?? title,
-              channels: trackChannels,
-              sampleRate: trackSampleRate,
-              bitRate: trackBitRate,
-            ),
-            title: title,
-            language: language,
-            metadata: {
-              'id': track.id.toString(),
-              'title': title,
-              'language': language,
-              'index': i.toString(),
-              'codec': trackCodec ?? '',
-              'channels': friendlyChannels,
-              'samplerate': trackSampleRate?.toString() ?? '',
-              'bitrate': trackBitRate?.toString() ?? '',
-              'isExternal': isExternal.toString(),
-            },
-            rawRepresentation: 'Audio: $title (ID: ${track.id})',
-            isExternal: isExternal,
-          ),
-        );
-      }
-    }
+    final audioStreams = _audioStreams(realAudioTracks);
 
     List<PlayerSubtitleStreamInfo>? resolvedSubtitleStreams;
     if (embeddedSubtitleTracks.isNotEmpty) {
@@ -1496,7 +1522,7 @@ class MediaKitPlayerAdapter
       for (int i = 0; i < embeddedSubtitleTracks.length; i++) {
         final track =
             embeddedSubtitleTracks[i]; // This is media_kit's SubtitleTrack
-        final trackIdStr = (track as dynamic).id as String;
+        final trackIdStr = track.id;
 
         // Normalize here BEFORE creating PlayerSubtitleStreamInfo
         final normInfo = _normalizeSubtitleTrackInfoHelper(
@@ -1535,6 +1561,7 @@ class MediaKitPlayerAdapter
         ? _mediaInfo.duration
         : _player.state.duration.inMilliseconds;
 
+    final previousAudio = _mediaInfo.audio;
     _mediaInfo = PlayerMediaInfo(
       duration: currentDuration,
       video: videoStreams,
@@ -1544,6 +1571,7 @@ class MediaKitPlayerAdapter
     );
 
     _ensureDefaultTracksSelected();
+    _publishAudioChanges(previousAudio);
 
     // If _mediaInfo was just updated (potentially preserving subtitle list),
     // it's crucial to re-sync the active subtitle track based on the *current* player state.
@@ -1569,6 +1597,8 @@ class MediaKitPlayerAdapter
               width: width,
               height: height,
               name: stream.codec.name,
+              frameRate: stream.codec.frameRate,
+              bitRate: stream.codec.bitRate,
             ),
             codecName: stream.codecName,
           );
@@ -1613,9 +1643,11 @@ class MediaKitPlayerAdapter
           .map(
             (track) => PlayerVideoStreamInfo(
               codec: PlayerVideoCodecParams(
-                width: 0,
-                height: 0,
+                width: track.w ?? 0,
+                height: track.h ?? 0,
                 name: track.title ?? track.language ?? 'Jellyfin Video',
+                frameRate: track.fps,
+                bitRate: track.bitrate,
               ),
               codecName: track.codec ?? 'Unknown',
             ),
@@ -1644,63 +1676,8 @@ class MediaKitPlayerAdapter
           rawRepresentation: 'Audio: Jellyfin Audio Stream',
         ),
       ];
-    } else if (realAudioTracks.isNotEmpty) {
-      audioStreams = [];
-      for (int i = 0; i < realAudioTracks.length; i++) {
-        final track = realAudioTracks[i];
-        // 从AudioTrack提取丰富的元数据
-        final trackTitle = track.title;
-        final trackLanguage = track.language;
-        final isExternal = (track as dynamic).isExternal == true;
-        final trackCodec = (track as dynamic).codec as String?;
-        final trackChannels = (track as dynamic).channelscount as int?;
-        final trackChannelsStr = (track as dynamic).channels as String?;
-        final trackSampleRate = (track as dynamic).samplerate as int?;
-        final trackBitRate = (track as dynamic).bitrate as int?;
-
-        // 规范化声道名称
-        final friendlyChannels =
-            _normalizeChannelName(trackChannelsStr, trackChannels);
-
-        // 构建可辨识的标题
-        String title;
-        if (trackTitle != null && trackTitle.isNotEmpty) {
-          title = trackTitle;
-        } else if (trackLanguage != null && trackLanguage.isNotEmpty) {
-          title = trackLanguage;
-        } else {
-          final codecPart = trackCodec ?? 'unknown';
-          title =
-              'Audio ${i + 1} ($codecPart${friendlyChannels.isNotEmpty ? ', $friendlyChannels' : ''})';
-        }
-
-        final language = trackLanguage ?? '';
-        audioStreams.add(
-          PlayerAudioStreamInfo(
-            codec: PlayerAudioCodecParams(
-              name: trackCodec ?? title,
-              channels: trackChannels,
-              sampleRate: trackSampleRate,
-              bitRate: trackBitRate,
-            ),
-            title: title,
-            language: language,
-            metadata: {
-              'id': track.id.toString(),
-              'title': title,
-              'language': language,
-              'index': i.toString(),
-              'codec': trackCodec ?? '',
-              'channels': friendlyChannels,
-              'samplerate': trackSampleRate?.toString() ?? '',
-              'bitrate': trackBitRate?.toString() ?? '',
-              'isExternal': isExternal.toString(),
-            },
-            rawRepresentation: 'Audio: $title (ID: ${track.id})',
-            isExternal: isExternal,
-          ),
-        );
-      }
+    } else {
+      audioStreams = _audioStreams(realAudioTracks);
     }
 
     // 对于Jellyfin流媒体，通常没有内嵌字幕，所以subtitleStreams保持为null
@@ -1709,16 +1686,19 @@ class MediaKitPlayerAdapter
         ? _mediaInfo.duration
         : _player.state.duration.inMilliseconds;
 
+    final previousAudio = _mediaInfo.audio;
     _mediaInfo = PlayerMediaInfo(
       duration: currentDuration,
       video: videoStreams,
       audio: audioStreams,
       subtitle: subtitleStreams,
+      chapters: _mediaInfo.chapters,
     );
 
     //debugPrint('MediaKitAdapter: Jellyfin流媒体媒体信息更新完成 - 视频轨道: ${videoStreams?.length ?? 0}, 音频轨道: ${audioStreams?.length ?? 0}');
 
     _ensureDefaultTracksSelected();
+    _publishAudioChanges(previousAudio);
   }
 
   // Made async to handle potential future from getProperty
@@ -1840,154 +1820,32 @@ class MediaKitPlayerAdapter
   }
 
   // Helper inside MediaKitPlayerAdapter to check for Chinese subtitle
-  bool _isChineseSubtitle(PlayerSubtitleStreamInfo subInfo) {
-    final title = (subInfo.title ?? '').toLowerCase();
-    final lang = (subInfo.language ?? '').toLowerCase();
-    // Also check metadata which might have more accurate original values from media_kit tracks
-    final metadataTitle = (subInfo.metadata['title'] ?? '').toLowerCase();
-    final metadataLang = (subInfo.metadata['language'] ?? '').toLowerCase();
-
-    final patterns = [
-      'chi', 'chs', 'zh', '中文', '简体', '繁体', 'simplified', 'traditional',
-      'zho', 'zh-hans', 'zh-cn', 'zh-sg', 'sc', 'zh-hant', 'zh-tw', 'zh-hk',
-      'tc',
-      'scjp', 'tcjp', // 支持字幕组常用的简体中文日语(scjp)和繁体中文日语(tcjp)格式
-    ];
-
-    for (var p in patterns) {
-      if (title.contains(p) ||
-          lang.contains(p) ||
-          metadataTitle.contains(p) ||
-          metadataLang.contains(p)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   void _ensureDefaultTracksSelected() {
     // A session's tracks are the plan's, never a default of Classic's.
     if (_sessionOwned) return;
-    // Audio track selection (existing logic)
-    try {
-      if (_mediaInfo.audio != null &&
-          _mediaInfo.audio!.isNotEmpty &&
-          _activeAudioTracks.isEmpty) {
-        _activeAudioTracks = [0];
-
-        final realAudioTracksInMediaInfo = _mediaInfo.audio!;
-        if (realAudioTracksInMediaInfo.isNotEmpty) {
-          final firstRealAudioTrackMpvId =
-              realAudioTracksInMediaInfo[0].metadata['id'];
-          AudioTrack? actualAudioTrackToSet;
-          for (final atd in _player.state.tracks.audio) {
-            if (atd.id == firstRealAudioTrackMpvId) {
-              actualAudioTrackToSet = atd;
-              break;
-            }
-          }
-          if (actualAudioTrackToSet != null) {
-            //debugPrint('MediaKitAdapter: _ensureDefaultTracksSelected - 自动选择第一个有效音频轨道: _mediaInfo index=0, ID=${actualAudioTrackToSet.id}');
-            _player.setAudioTrack(actualAudioTrackToSet);
-          } else {
-            //debugPrint('MediaKitAdapter: _ensureDefaultTracksSelected - 自动选择音频轨道失败: 未在player.state.tracks.audio中找到ID为 $firstRealAudioTrackMpvId 的轨道');
-          }
-        }
-      }
-    } catch (e) {
-      //debugPrint('MediaKitAdapter: _ensureDefaultTracksSelected - 自动选择第一个有效音频轨道失败: $e');
+    if (_mediaInfo.audio?.isNotEmpty == true &&
+        _audioIndex(_activeAudioId) < 0 &&
+        _audioIndex(_pendingAudioId) < 0) {
+      activeAudioTracks = const [0];
     }
 
-    // Subtitle track selection logic
-    // Only attempt to set a default if MPV hasn't already picked a specific track.
-    if (_player.state.track.subtitle.id == 'auto' ||
-        _player.state.track.subtitle.id == 'no') {
-      if (_mediaInfo.subtitle != null &&
-          _mediaInfo.subtitle!.isNotEmpty &&
-          activeSubtitleTracks.isEmpty) {
-        //debugPrint('MediaKitAdapter: _ensureDefaultTracksSelected - Attempting to select a default subtitle track as current selection is "${_player.state.track.subtitle.id}" and _activeSubtitleTracks is empty.');
-        int preferredSubtitleIndex = -1;
-        int firstSimplifiedChineseIndex = -1;
-        int firstTraditionalChineseIndex = -1;
-        int firstGenericChineseIndex = -1;
-
-        for (int i = 0; i < _mediaInfo.subtitle!.length; i++) {
-          final subInfo = _mediaInfo.subtitle![i];
-          // Use original title and language from metadata for more reliable matching against keywords
-          final titleLower =
-              (subInfo.metadata['title'] ?? subInfo.title ?? '').toLowerCase();
-          final langLower =
-              (subInfo.metadata['language'] ?? subInfo.language ?? '')
-                  .toLowerCase();
-
-          bool isSimplified = titleLower.contains('simplified') ||
-              titleLower.contains('简体') ||
-              langLower.contains('zh-hans') ||
-              langLower.contains('zh-cn') ||
-              langLower.contains('sc') ||
-              titleLower.contains('scjp') ||
-              langLower.contains('scjp');
-
-          bool isTraditional = titleLower.contains('traditional') ||
-              titleLower.contains('繁体') ||
-              langLower.contains('zh-hant') ||
-              langLower.contains('zh-tw') ||
-              langLower.contains('tc') ||
-              titleLower.contains('tcjp') ||
-              langLower.contains('tcjp');
-
-          if (isSimplified && firstSimplifiedChineseIndex == -1) {
-            firstSimplifiedChineseIndex = i;
-          }
-          if (isTraditional && firstTraditionalChineseIndex == -1) {
-            firstTraditionalChineseIndex = i;
-          }
-          // Use the _isChineseSubtitle helper which checks more broadly
-          if (_isChineseSubtitle(subInfo) && firstGenericChineseIndex == -1) {
-            firstGenericChineseIndex = i;
-          }
-        }
-
-        if (firstSimplifiedChineseIndex != -1) {
-          preferredSubtitleIndex = firstSimplifiedChineseIndex;
-          //debugPrint('MediaKitAdapter: _ensureDefaultTracksSelected - Found Preferred: Simplified Chinese subtitle at _mediaInfo index: $preferredSubtitleIndex');
-        } else if (firstTraditionalChineseIndex != -1) {
-          preferredSubtitleIndex = firstTraditionalChineseIndex;
-          //debugPrint('MediaKitAdapter: _ensureDefaultTracksSelected - Found Preferred: Traditional Chinese subtitle at _mediaInfo index: $preferredSubtitleIndex');
-        } else if (firstGenericChineseIndex != -1) {
-          preferredSubtitleIndex = firstGenericChineseIndex;
-          //debugPrint('MediaKitAdapter: _ensureDefaultTracksSelected - Found Preferred: Generic Chinese subtitle at _mediaInfo index: $preferredSubtitleIndex');
-        }
-
-        if (preferredSubtitleIndex != -1) {
-          final selectedMediaInfoTrack =
-              _mediaInfo.subtitle![preferredSubtitleIndex];
-          final mpvTrackIdToSelect = selectedMediaInfoTrack.metadata['id'];
-          SubtitleTrack? actualSubtitleTrackToSet;
-          // Iterate through the player's current actual subtitle tracks to find the matching SubtitleTrack object
-          for (final stData in _player.state.tracks.subtitle) {
-            if (stData.id == mpvTrackIdToSelect) {
-              actualSubtitleTrackToSet = stData;
-              break;
-            }
-          }
-
-          if (actualSubtitleTrackToSet != null) {
-            //debugPrint('MediaKitAdapter: _ensureDefaultTracksSelected - Automatically selecting subtitle: _mediaInfo index=$preferredSubtitleIndex, MPV ID=${actualSubtitleTrackToSet.id}, Title=${actualSubtitleTrackToSet.title}');
-            _player.setSubtitleTrack(actualSubtitleTrackToSet);
-            // Note: _activeSubtitleTracks will be updated by the event stream (_handleActiveSubtitleTrackDataChange -> _performSubtitleSyncLogic)
-          } else {
-            //debugPrint('MediaKitAdapter: _ensureDefaultTracksSelected - Could not find SubtitleTrackData in player.state.tracks.subtitle for MPV ID "$mpvTrackIdToSelect" (from _mediaInfo index $preferredSubtitleIndex). Cannot auto-select default subtitle.');
-          }
-        } else {
-          //debugPrint('MediaKitAdapter: _ensureDefaultTracksSelected - No preferred Chinese subtitle track found in _mediaInfo.subtitle. No default selected by this logic.');
-        }
-      } else {
-        //debugPrint('MediaKitAdapter: _ensureDefaultTracksSelected - Conditions not met for default subtitle selection. _mediaInfo.subtitle empty/null: ${_mediaInfo.subtitle == null || _mediaInfo.subtitle!.isEmpty}, _activeSubtitleTracks not empty: ${_activeSubtitleTracks.isNotEmpty}');
-      }
-    } else {
-      //debugPrint('MediaKitAdapter: _ensureDefaultTracksSelected - Player already has a specific subtitle track selected (ID: ${_player.state.track.subtitle.id}). Skipping default selection logic.');
+    // mpv emits more track lists when video dimensions or sidecars change.
+    // A user choosing "no" must not be mistaken for a new media default.
+    final current = _player.state.track.subtitle.id;
+    final subtitles = _mediaInfo.subtitle;
+    if (_subtitleSelectionRequested ||
+        (current != 'auto' && current != 'no') ||
+        subtitles == null ||
+        subtitles.isEmpty ||
+        activeSubtitleTracks.isNotEmpty) {
+      return;
     }
+    final index = preferredEmbeddedSubtitleIndex(
+      subtitles,
+      traditional: false,
+      fallbackToFirst: false,
+    );
+    if (index != null) activeSubtitleTracks = [index];
   }
 
   // mpv 使用三次方音量缩放：gain = (volume/100)^3。
@@ -2039,16 +1897,18 @@ class MediaKitPlayerAdapter
 
   @override
   set state(PlayerPlaybackState value) {
+    if (_isDisposed) return;
     switch (value) {
       case PlayerPlaybackState.stopped:
-        _ticker?.stop();
-        _player.stop();
+        _requestStop(clearMedia: false);
         break;
       case PlayerPlaybackState.paused:
         _ticker?.stop();
         _player.pause();
         break;
       case PlayerPlaybackState.playing:
+        _cancelFrameStep();
+        _stopRequested = false;
         if (_ticker != null && !_ticker!.isActive) {
           _ticker!.start();
         }
@@ -2056,6 +1916,38 @@ class MediaKitPlayerAdapter
         break;
     }
     _state = value;
+  }
+
+  void _requestStop({required bool clearMedia}) {
+    unawaited(stopAndWait(clearMedia: clearMedia).catchError((Object error) {
+      if (!_isDisposed) debugPrint('MediaKit: 停止失败: $error');
+    }));
+  }
+
+  @override
+  Future<void> stopAndWait({bool clearMedia = false}) {
+    if (_isDisposed) return Future<void>.value();
+    // A final playing=false from pause can precede mpv's stop notification.
+    // Do not let events from the old playlist revive a stopped player.
+    _stopRequested = true;
+    _audioSelection++;
+    _pendingAudioId = null;
+    ++_externalAudioRequest;
+    _cancelTimelineWait();
+    _ticker?.stop();
+    _state = PlayerPlaybackState.stopped;
+    _lastActualPosition = Duration.zero;
+    _interpolatedPosition = Duration.zero;
+    _buffering.value = false;
+    if (clearMedia) {
+      _resetMainMedia('');
+      _pendingExternalAudioFile = null;
+      _pendingExternalAudioIsFresh = false;
+      _sessionStart = null;
+    }
+    return _pendingStop ??= _player.stop().whenComplete(() {
+      _pendingStop = null;
+    });
   }
 
   @override
@@ -2077,136 +1969,110 @@ class MediaKitPlayerAdapter
 
   @override
   set activeSubtitleTracks(List<int> value) {
-    try {
-      //debugPrint('MediaKitAdapter: UI wants to set activeSubtitleTracks (indices in _mediaInfo.subtitle) to: $value');
-      final List<PlayerSubtitleStreamInfo>? mediaInfoSubtitles =
-          _mediaInfo.subtitle;
+    if (_isDisposed) return;
+    if (value.isEmpty) {
+      _subtitleSelectionRequested = true;
+      unawaited(_selectSubtitle(SubtitleTrack.no()));
+      return;
+    }
 
-      // Log the current state of _player.state.tracks.subtitle for diagnostics
-      if (_player.state.tracks.subtitle.isNotEmpty) {
-        //debugPrint('MediaKitAdapter: activeSubtitleTracks setter - _player.state.tracks.subtitle (raw from player):');
-        for (var track in _player.state.tracks.subtitle) {
-          debugPrint('  - ID: ${track.id}, Title: ${track.title ?? 'N/A'}');
-        }
-      } else {
-        //debugPrint('MediaKitAdapter: activeSubtitleTracks setter - _player.state.tracks.subtitle is EMPTY.');
-      }
-
-      if (value.isEmpty) {
-        _player.setSubtitleTrack(SubtitleTrack.no());
-        //debugPrint('MediaKitAdapter: UI set no subtitle track. Telling mpv to use "no".');
-        // _activeSubtitleTracks should be updated by _performSubtitleSyncLogic via _handleActiveSubtitleTrackDataChange
-        return;
-      }
-
-      final uiSelectedMediaInfoIndex = value.first;
-
-      // CRITICAL CHECK: If _mediaInfo has been reset (subtitles are null/empty),
-      // do not proceed with trying to set a track based on an outdated index.
-      if (mediaInfoSubtitles == null || mediaInfoSubtitles.isEmpty) {
-        //debugPrint('MediaKitAdapter: CRITICAL - UI requested track index $uiSelectedMediaInfoIndex, but _mediaInfo.subtitle is currently NULL or EMPTY. This likely means player state was reset externally (e.g., by SubtitleManager clearing tracks). IGNORING this subtitle change request to prevent player stop/crash. The UI should resync with the new player state via listeners.');
-        // DO NOT call _player.setSubtitleTrack() here.
-        return; // Exit early
-      }
-
-      // Proceed if _mediaInfo.subtitle is valid
-      if (uiSelectedMediaInfoIndex >= 0 &&
-          uiSelectedMediaInfoIndex < mediaInfoSubtitles.length) {
-        final selectedMediaInfoTrack =
-            mediaInfoSubtitles[uiSelectedMediaInfoIndex];
-        final mpvTrackIdToSelect = selectedMediaInfoTrack.metadata['id'];
-
-        SubtitleTrack? actualSubtitleTrackToSet;
-        for (final stData in _player.state.tracks.subtitle) {
-          if (stData.id == mpvTrackIdToSelect) {
-            actualSubtitleTrackToSet = stData;
-            break;
-          }
-        }
-
-        if (actualSubtitleTrackToSet != null) {
-          //debugPrint('MediaKitAdapter: UI selected _mediaInfo index $uiSelectedMediaInfoIndex (MPV ID: $mpvTrackIdToSelect). Setting player subtitle track with SubtitleTrack(id: ${actualSubtitleTrackToSet.id}, title: ${actualSubtitleTrackToSet.title ?? 'N/A'}).');
-          _player.setSubtitleTrack(actualSubtitleTrackToSet);
-        } else {
-          //debugPrint('MediaKitAdapter: Could not find SubtitleTrackData in player.state.tracks.subtitle for MPV ID "$mpvTrackIdToSelect" (from UI index $uiSelectedMediaInfoIndex). Setting to "no" as a fallback for this specific failure.');
-          _player.setSubtitleTrack(SubtitleTrack.no());
-        }
-      } else {
-        // This case means mediaInfoSubtitles is NOT empty, but the index is out of bounds.
-        //debugPrint('MediaKitAdapter: Invalid UI track index $uiSelectedMediaInfoIndex for a NON-EMPTY _mediaInfo.subtitle list (length: ${mediaInfoSubtitles.length}). Setting to "no" because the requested index is out of bounds.');
-        _player.setSubtitleTrack(SubtitleTrack.no());
-      }
-    } catch (e, s) {
-      //debugPrint('MediaKitAdapter: Error in "set activeSubtitleTracks": $e\\nStack trace:\\n$s. Setting to "no" as a safety measure.');
-      // Avoid crashing, but set to 'no' if an unexpected error occurs.
-      if (!_isDisposed) {
-        // Check if player is disposed before trying to set track
-        try {
-          _player.setSubtitleTrack(SubtitleTrack.no());
-        } catch (playerError) {
-          //debugPrint('MediaKitAdapter: Further error trying to set SubtitleTrack.no() in catch block: $playerError');
-        }
-      }
+    final subtitles = _mediaInfo.subtitle;
+    final index = value.first;
+    if (subtitles == null || index < 0 || index >= subtitles.length) return;
+    final id = subtitles[index].metadata['id'];
+    for (final track in _player.state.tracks.subtitle) {
+      if (track.id != id) continue;
+      _subtitleSelectionRequested = true;
+      unawaited(_selectSubtitle(track));
+      return;
     }
   }
 
+  Future<void> _selectSubtitle(SubtitleTrack track) async {
+    try {
+      await _player.setSubtitleTrack(track);
+    } catch (error) {
+      if (!_isDisposed) debugPrint('MediaKit 字幕选择失败: ${error.runtimeType}');
+    }
+  }
+
+  int _audioIndex(String? id) {
+    if (id == null) return -1;
+    return _mediaInfo.audio
+            ?.indexWhere((track) => track.metadata['id'] == id) ??
+        -1;
+  }
+
+  void _publishAudioChanges(List<PlayerAudioStreamInfo>? previous) {
+    final tracks = _mediaInfo.audio;
+    if (previous?.length == tracks?.length) {
+      if (tracks == null || previous == null) return;
+      var changed = false;
+      for (var i = 0; i < tracks.length; i++) {
+        if (!mapEquals(previous[i].metadata, tracks[i].metadata)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return;
+    }
+    _audioTrackVersion.value++;
+  }
+
+  void _confirmAudioTrack(String id) {
+    if (id == _activeAudioId) return;
+    _activeAudioId = id;
+    _audioTrackVersion.value++;
+  }
+
   @override
-  List<int> get activeAudioTracks => _activeAudioTracks;
+  List<int> get activeAudioTracks {
+    final index = _audioIndex(_activeAudioId);
+    return index < 0 ? const [] : [index];
+  }
 
   @override
   set activeAudioTracks(List<int> value) {
+    unawaited(
+        selectAudioTrack(value.firstOrNull ?? 0).catchError((Object error) {
+      debugPrint('MediaKit: 切换音轨失败 (${error.runtimeType})');
+      return false;
+    }));
+  }
+
+  /// The list may reorder while mpv opens an external file. Match the
+  /// accepted ID against the latest list instead of saving a row number.
+  Future<bool> selectAudioTrack(int index) async {
+    final tracks = _mediaInfo.audio;
+    if (_isDisposed ||
+        _stopRequested ||
+        tracks == null ||
+        index < 0 ||
+        index >= tracks.length) {
+      return false;
+    }
+    final id = tracks[index].metadata['id'];
+    final track =
+        _player.state.tracks.audio.where((t) => t.id == id).firstOrNull;
+    if (track == null) return false;
+    final request = ++_audioSelection;
+    final generation = _mediaLoadGeneration;
+    _pendingAudioId = track.id;
+    bool current() =>
+        !_isDisposed &&
+        !_stopRequested &&
+        generation == _mediaLoadGeneration &&
+        request == _audioSelection;
     try {
-      _activeAudioTracks = value;
-      final List<PlayerAudioStreamInfo>? mediaInfoAudios = _mediaInfo.audio;
-
-      if (value.isEmpty) {
-        if (mediaInfoAudios != null && mediaInfoAudios.isNotEmpty) {
-          final firstRealAudioTrackMpvId = mediaInfoAudios[0].metadata['id'];
-          AudioTrack? actualTrackData;
-          for (final atd in _player.state.tracks.audio) {
-            if (atd.id == firstRealAudioTrackMpvId) {
-              actualTrackData = atd;
-              break;
-            }
-          }
-          if (actualTrackData != null) {
-            debugPrint('默认设置第一个音频轨道 (ID: ${actualTrackData.id})');
-            _player.setAudioTrack(actualTrackData);
-            _activeAudioTracks = [0];
-          }
-        }
-        return;
-      }
-
-      final uiSelectedMediaInfoIndex = value.first;
-      if (mediaInfoAudios != null &&
-          uiSelectedMediaInfoIndex >= 0 &&
-          uiSelectedMediaInfoIndex < mediaInfoAudios.length) {
-        final selectedMediaInfoTrack =
-            mediaInfoAudios[uiSelectedMediaInfoIndex];
-        final mpvTrackIdToSelect = selectedMediaInfoTrack.metadata['id'];
-
-        AudioTrack? actualTrackData;
-        for (final atd in _player.state.tracks.audio) {
-          if (atd.id == mpvTrackIdToSelect) {
-            actualTrackData = atd;
-            break;
-          }
-        }
-        if (actualTrackData != null) {
-          debugPrint(
-            '设置音频轨道: _mediaInfo索引=$uiSelectedMediaInfoIndex, ID=${actualTrackData.id}',
-          );
-          _player.setAudioTrack(actualTrackData);
-        } else {
-          _player.setAudioTrack(AudioTrack.auto());
-        }
-      } else {
-        _player.setAudioTrack(AudioTrack.auto());
-      }
-    } catch (e) {
-      debugPrint('设置音频轨道失败: $e');
-      _player.setAudioTrack(AudioTrack.auto());
+      await _player.setAudioTrack(track);
+      if (!current() || _audioIndex(track.id) < 0) return false;
+      _confirmAudioTrack(track.id);
+      return true;
+    } catch (_) {
+      if (!current()) return false;
+      rethrow;
+    } finally {
+      if (request == _audioSelection) _pendingAudioId = null;
     }
   }
 
@@ -2233,10 +2099,7 @@ class MediaKitPlayerAdapter
     if (_mediaReady) return true;
     if (_mediaLoadFailed && !_mediaLoadErrorRetryable) return false;
     final completer = _mediaReadyCompleter;
-    return Future.any<bool>([
-      completer.future,
-      Future<bool>.delayed(timeout, () => false),
-    ]);
+    return completer.future.timeout(timeout, onTimeout: () => false);
   }
 
   bool get _currentMainMediaIsNetwork {
@@ -2363,7 +2226,8 @@ class MediaKitPlayerAdapter
     }
 
     if (type == PlayerMediaType.audio) {
-      // 外部音频文件（如MKA），记录路径，会在主媒体加载后通过audio-add命令加载
+      // Legacy callers may stage the path immediately before opening a video.
+      ++_externalAudioRequest;
       if (path.isEmpty) {
         _pendingExternalAudioFile = null;
         _pendingExternalAudioIsFresh = false;
@@ -2375,17 +2239,13 @@ class MediaKitPlayerAdapter
       return;
     }
 
-    // --- Original logic for Main Video/Audio Media ---
-    _currentMedia = path;
-    _activeSubtitleTracks.value = const [];
-    _activeAudioTracks = [];
-    _lastKnownActiveSubtitleId = null;
-    _mediaInfo = PlayerMediaInfo(duration: 0);
-    // 标记需要在 AO 就绪后重新同步音量（首次 playing 事件时执行）
-    _volumeResyncNeeded = true;
-    // 递增代数计数器，使旧的延迟加载操作作废
-    _mediaLoadGeneration++;
-    _resetMediaLoadState(preserveRetryCount: false);
+    // An empty path releases the current media. Passing it to Media()
+    // would start a second open while the old player is shutting down.
+    if (path.isEmpty) {
+      _requestStop(clearMedia: true);
+      return;
+    }
+    _resetMainMedia(path);
     // 清除不属于当前视频的残留外部音频路径，防止旧视频的MKA被加载到新视频上
     if (!_pendingExternalAudioIsFresh) {
       _pendingExternalAudioFile = null;
@@ -2422,45 +2282,37 @@ class MediaKitPlayerAdapter
       }
     }
 
-    // 设置mpv底层video-aspect属性，确保保持原始宽高比
-    Future.delayed(const Duration(milliseconds: 500), () {
-      // 热切换/退出后原生 player 已销毁：延迟回调不能再访问 platform，
-      // 否则触发 "[Player] has been disposed" 断言（debug，实测热切换复现）
-      // 或释放后访问原生对象（release）。与下方 track-info 延迟块同样加守卫。
+    // Keep the original aspect ratio. A new medium or teardown cancels
+    // this fallback; an old load must never change the new player's options.
+    _aspectSetup = Timer(const Duration(milliseconds: 500), () async {
       if (_isDisposed) return;
       try {
         final dynamic platform = _player.platform;
-        if (platform != null && platform.setProperty != null) {
-          // 设置video-aspect为-1，让mpv自动保持原始宽高比
-          platform.setProperty('video-aspect', '-1');
-          //debugPrint('[MediaKit] 设置mpv底层video-aspect为-1（保持原始比例）');
-
-          // 延迟检查设置是否生效
-          Future.delayed(const Duration(milliseconds: 500), () async {
-            if (_isDisposed) return;
-            try {
-              var videoAspect = platform.getProperty('video-aspect');
-              if (videoAspect is Future) {
-                videoAspect = await videoAspect;
-              }
-              //debugPrint('[MediaKit] mpv底层 video-aspect 设置后: $videoAspect');
-            } catch (e) {
-              //debugPrint('[MediaKit] 获取mpv底层video-aspect失败: $e');
-            }
-          });
-        }
-      } catch (e) {
-        //debugPrint('[MediaKit] 设置mpv底层video-aspect失败: $e');
+        await platform?.setProperty('video-aspect', '-1');
+      } catch (error) {
+        if (_mpvDiagnosticsEnabled) debugPrint('MediaKit: video-aspect: $error');
       }
     });
+  }
 
-    // This delayed block might still be useful for printing initial track info after the player has processed the new media.
-    Future.delayed(const Duration(milliseconds: 500), () {
-      if (!_isDisposed) {
-        _printAllTracksInfo(_player.state.tracks);
-        //debugPrint('MediaKitAdapter: setMedia (MAIN VIDEO/AUDIO) - Delayed block executed. Initial track info printed.');
-      }
-    });
+  void _resetMainMedia(String path) {
+    _mediaLoadGeneration++;
+    _stopRequested = path.isEmpty;
+    _currentMedia = path;
+    _pendingPlatformMedia = null;
+    _lastPreparedMainMedia = null;
+    _jellyfinRetryTimer?.cancel();
+    _chapterRetryTimer?.cancel();
+    _activeSubtitleTracks.value = const [];
+    _audioSelection++;
+    _activeAudioId = null;
+    _pendingAudioId = null;
+    _lastKnownActiveSubtitleId = null;
+    final previousAudio = _mediaInfo.audio;
+    _mediaInfo = PlayerMediaInfo(duration: 0);
+    _publishAudioChanges(previousAudio);
+    _volumeResyncNeeded = true;
+    _resetMediaLoadState(preserveRetryCount: false);
   }
 
   void _openMainMedia(Media media) {
@@ -2496,6 +2348,7 @@ class MediaKitPlayerAdapter
           await _setMpvRuntimeProperty(platform, 'force-window', 'no');
           unawaited(_dumpPlatformMpvVideoDiagnostics('before-open'));
         }
+        if (_isDisposed || openGeneration != _mediaLoadGeneration) return;
         await _player.open(media, play: false);
         if (_isDisposed || openGeneration != _mediaLoadGeneration) {
           return;
@@ -2535,69 +2388,45 @@ class MediaKitPlayerAdapter
     }());
     _scheduleMacOSHdrDiagnostics();
 
-    // 在主媒体加载后，通过audio-add命令加载外部音频文件（如MKA）
-    _loadPendingExternalAudio();
+    final staged = _pendingExternalAudioFile;
+    if (staged != null) unawaited(attachExternalAudio(staged));
   }
 
-  /// 通过mpv的audio-add命令加载待处理的外部音频文件
-  /// 使用auto标志添加轨道但不自动选择，保持当前音频轨道不变
-  void _loadPendingExternalAudio() {
-    final mkaPath = _pendingExternalAudioFile;
-    if (mkaPath == null || mkaPath.isEmpty) return;
-
-    // 捕获当前代数，用于作废旧操作
-    final currentGeneration = _mediaLoadGeneration;
-
-    // 延迟执行，等待主媒体完全加载后再添加外部音频
-    Future.delayed(const Duration(milliseconds: 1500), () async {
-      // 代数检查：如果已加载新的主媒体，则放弃本次外挂音频加载
-      if (currentGeneration != _mediaLoadGeneration) {
-        debugPrint(
-            'MediaKitAdapter: 外挂音频加载被作废（代数不匹配: $currentGeneration vs $_mediaLoadGeneration）');
-        return;
-      }
-      if (_isDisposed || _currentMedia.isEmpty) return;
+  /// Add a track to the already opened video without changing the user's
+  /// current selection. A later open, stop or explicit clear cancels the wait.
+  @override
+  Future<bool> attachExternalAudio(String path,
+      {bool Function()? isCurrent}) async {
+    final generation = _mediaLoadGeneration;
+    final request = ++_externalAudioRequest;
+    bool current() =>
+        !_isDisposed &&
+        !_stopRequested &&
+        _currentMedia.isNotEmpty &&
+        generation == _mediaLoadGeneration &&
+        request == _externalAudioRequest &&
+        (isCurrent?.call() ?? true);
+    if (!current() || path.isEmpty) return false;
+    if (!_mediaReady && !await _mediaReadyCompleter.future) return false;
+    for (var attempt = 0; attempt < 2 && current(); attempt++) {
       try {
-        final dynamic nativePlayer = _player.platform;
-        if (nativePlayer != null) {
-          // audio-add语法: audio-add <url> [<flags> [<title> [<lang>]]]
-          // auto标志：添加轨道但不自动选择，保持当前音频轨道不变
-          // title参数：帮助用户识别外挂音频
-          // audio-add语法: audio-add <url> [<flags> [<title> [<lang>]]]
-          // 不传title/lang参数，让mpv从MKA容器中读取真实的轨道元数据
-          await nativePlayer.command([
-            'audio-add',
-            mkaPath,
-            'auto',
-          ]);
-          debugPrint('MediaKitAdapter: 已通过audio-add(auto)加载外部音频: $mkaPath');
-          _pendingExternalAudioFile = null;
+        final dynamic platform = _player.platform;
+        if (platform == null) return false;
+        await platform.command(['audio-add', path, 'auto']);
+        if (!current()) return false;
+        if (_pendingExternalAudioFile == path) _pendingExternalAudioFile = null;
+        return true;
+      } catch (error) {
+        if (!current()) return false;
+        if (attempt == 0) {
+          // Only retry a command the native player actually rejected.
+          await Future<void>.delayed(const Duration(milliseconds: 300));
         } else {
-          debugPrint('MediaKitAdapter: 无法加载外部音频 - nativePlayer为null');
+          debugPrint('MediaKit: 外挂音轨加载失败 (${error.runtimeType})');
         }
-      } catch (e) {
-        debugPrint('MediaKitAdapter: 加载外部音频失败: $e');
-        // 一次重试：再等1秒后尝试
-        Future.delayed(const Duration(milliseconds: 1000), () async {
-          if (currentGeneration != _mediaLoadGeneration) return;
-          if (_isDisposed || _currentMedia.isEmpty) return;
-          try {
-            final dynamic nativePlayer = _player.platform;
-            if (nativePlayer != null) {
-              await nativePlayer.command([
-                'audio-add',
-                mkaPath,
-                'auto',
-              ]);
-              debugPrint('MediaKitAdapter: 重试成功加载外部音频: $mkaPath');
-              _pendingExternalAudioFile = null;
-            }
-          } catch (e2) {
-            debugPrint('MediaKitAdapter: 重试加载外部音频仍失败: $e2');
-          }
-        });
       }
-    });
+    }
+    return false;
   }
 
   void _scheduleMacOSHdrDiagnostics() {
@@ -2688,18 +2517,71 @@ class MediaKitPlayerAdapter
     if (!_usesPlatformVideoSurface) {
       await updateTexture();
     }
-    if (!_isDisposed) {
+    if (!_isDisposed && _mpvDiagnosticsEnabled) {
       _printAllTracksInfo(_player.state.tracks);
     }
   }
 
   @override
   void seek({required int position}) {
+    unawaited(seekAndWait(position: position).catchError((Object error) {
+      if (!_isDisposed) debugPrint('MediaKit: 跳转失败: $error');
+    }));
+  }
+
+  void _signalTimeline() {
+    final pending = _pendingTimeline;
+    if (pending != null && !pending.isCompleted) pending.complete();
+  }
+
+  void _cancelFrameStep() {
+    final seek = _pausedSeek;
+    _pausedSeek = null;
+    if (seek != null && !seek.done.isCompleted) seek.done.complete();
+    final picture = _waitingForPicture;
+    if (picture != null && !picture.isCompleted) picture.complete();
+    final step = _pendingFrame;
+    _pendingFrame = null;
+    if (step != null && !step.done.isCompleted) step.done.complete(null);
+  }
+
+  void _cancelTimelineWait() {
+    _cancelFrameStep();
+    _signalTimeline();
+    _pendingTimeline = null;
+  }
+
+  void _beginSeek(int position) {
+    _cancelTimelineWait();
+    if (!_player.state.playing) {
+      _pausedSeek = (target: position, done: Completer<void>());
+    }
+  }
+
+  @override
+  Future<void> seekAndWait({required int position}) async {
+    if (_isDisposed || _stopRequested) return;
+    _beginSeek(position);
+    // mpv can publish tracks, then acknowledge a seek *before* it can
+    // apply it. Only a nonzero resume needs to wait. Live streams can
+    // lack a duration altogether, so keep the wait bounded.
+    if (position > 0 &&
+        _currentMedia.isNotEmpty &&
+        _mediaInfo.duration <= 0 &&
+        _player.state.position <= Duration.zero) {
+      final pending = _pendingTimeline = Completer<void>();
+      await pending.future.timeout(
+        const Duration(milliseconds: 500),
+        onTimeout: () {},
+      );
+      if (!identical(_pendingTimeline, pending)) return;
+      _pendingTimeline = null;
+    }
     final seekPosition = Duration(milliseconds: position);
-    _player.seek(seekPosition);
     _interpolatedPosition = seekPosition;
     _lastActualPosition = seekPosition;
     _lastPositionTimestampUs = DateTime.now().microsecondsSinceEpoch;
+    await _player.seek(seekPosition);
   }
 
   Future<void>? _disposeAsyncFuture;
@@ -2716,13 +2598,16 @@ class MediaKitPlayerAdapter
 
   Future<void> _disposeAsyncInternal() async {
     _isDisposed = true;
+    _cancelTimelineWait();
     if (!_mediaReadyCompleter.isCompleted) _mediaReadyCompleter.complete(false);
     _ticker?.dispose();
-    await _trackSubscription?.cancel();
-    await _positionSubscription?.cancel();
-    await _bufferingSubscription?.cancel();
+    _dimensionFallback?.cancel();
+    _aspectSetup?.cancel();
+    await Future.wait(_eventSubscriptions.map((subscription) => subscription.cancel()));
+    _eventSubscriptions.clear();
     _buffering.dispose();
     _activeSubtitleTracks.dispose();
+    _audioTrackVersion.dispose();
     _jellyfinRetryTimer?.cancel();
     _chapterRetryTimer?.cancel();
     if (_textureIdListenerAttached && _controller != null) {
@@ -2769,7 +2654,6 @@ class MediaKitPlayerAdapter
 
       if (bytes != null) {
         // debugPrint('MediaKit: 成功获取截图，大小: ${bytes.length} 字节，尺寸: ${actualWidth}x$actualHeight');
-        final String base64Image = base64Encode(bytes);
         return PlayerFrame(
           bytes: bytes,
           width: actualWidth,
@@ -2876,26 +2760,19 @@ class MediaKitPlayerAdapter
   /// `chapter-list/N/title` 子属性读取（m_property.c:604 m_property_read_list
   /// 支持 count 子键与 N 子索引，command.c:1086 mp_property_list_chapters
   /// 转发到 get_chapter_entry 返回 node map）。
-  Future<List<PlayerChapter>> _fetchChaptersViaSubProperties() async {
-    final countRaw = await _getMpvPropertyForDiagnostics('chapter-list/count');
-    if (countRaw == null || countRaw.isEmpty) {
-      debugPrint(
-          '[CHAPTER-DIAG] _fetchChaptersViaSubProperties: chapter-list/count 返回空');
-      return const [];
-    }
-    final count = int.tryParse(countRaw.trim());
-    if (count == null || count <= 0) {
-      debugPrint(
-          '[CHAPTER-DIAG] _fetchChaptersViaSubProperties: count 无效 (raw="$countRaw")');
-      return const [];
-    }
+  Future<List<PlayerChapter>> _fetchChaptersViaSubProperties(
+    int count,
+    int generation,
+  ) async {
     final result = <PlayerChapter>[];
     for (int i = 0; i < count; i++) {
-      if (_isDisposed) return const [];
+      if (_isDisposed || generation != _mediaLoadGeneration) return const [];
       final timeRaw =
           await _getMpvPropertyForDiagnostics('chapter-list/$i/time');
+      if (_isDisposed || generation != _mediaLoadGeneration) return const [];
       final titleRaw =
           await _getMpvPropertyForDiagnostics('chapter-list/$i/title');
+      if (_isDisposed || generation != _mediaLoadGeneration) return const [];
       // time 为秒（double），mpv get_property_string 返回 "1.234" 形式
       double timeSec = 0.0;
       if (timeRaw != null && timeRaw.isNotEmpty) {
@@ -2935,57 +2812,33 @@ class MediaKitPlayerAdapter
   /// 被无条件置 true 导致后续 duration stream 去重跳过、章节永久为空。
   /// count 返回有效数字 <=0 表示确实无章节  置 _chaptersFetched=true 终止。
   Future<void> _refreshChapters() async {
-    if (_isDisposed) return;
-    if (_chaptersFetched) {
-      // 同一媒体已获取过，避免 duration stream 重复触发 getProperty
+    final generation = _mediaLoadGeneration;
+    bool current() => !_isDisposed && generation == _mediaLoadGeneration;
+    if (!current() || _chaptersFetched || _chapterReadGeneration == generation) {
       return;
     }
+    _chapterReadGeneration = generation;
     try {
-      // 先探测 chapter-list/count 判断就绪状态
-      final countRaw =
-          await _getMpvPropertyForDiagnostics('chapter-list/count');
-      if (_isDisposed) return;
-      if (countRaw == null || countRaw.trim().isEmpty) {
-        // count 返回空：chapter-list 尚未就绪（网络流媒体 duration 先行场景）
-        _scheduleChapterRetry();
-        return;
-      }
-      final count = int.tryParse(countRaw.trim());
+      final raw = await _getMpvPropertyForDiagnostics('chapter-list/count');
+      if (!current()) return;
+      final count = int.tryParse(raw?.trim() ?? '');
       if (count == null) {
-        // count 无法解析：按未就绪处理，延迟重试
         _scheduleChapterRetry();
         return;
       }
-      if (count <= 0) {
-        // count<=0：确实无章节（mpv 明确返回 0），标记已获取避免重复探测
-        _chaptersFetched = true;
-        _chapterRetryCount = 0;
-        debugPrint(
-            '[CHAPTER-DIAG] _refreshChapters: chapter-list/count=$count，无章节，标记已获取');
-        return;
+      if (count > 0) {
+        final chapters = await _fetchChaptersViaSubProperties(count, generation);
+        if (!current()) return;
+        _mediaInfo = _mediaInfo.copyWith(chapters: chapters);
       }
-      // count>0：chapter-list 已就绪，逐项读取子属性
-      final chapters = await _fetchChaptersViaSubProperties();
       _chaptersFetched = true;
       _chapterRetryCount = 0;
-      // 仅在变化时更新，避免无谓重建
-      final prev = _mediaInfo.chapters;
-      final changed = prev == null ||
-          prev.length != chapters.length ||
-          (chapters.isNotEmpty &&
-              (prev[0].startMs != chapters[0].startMs ||
-                  prev.last.startMs != chapters.last.startMs));
-      if (changed) {
-        _mediaInfo = _mediaInfo.copyWith(chapters: chapters);
-        debugPrint(
-            '[CHAPTER-DIAG] _refreshChapters: 章节列表已更新，共 ${chapters.length} 个章节');
-      } else {
-        debugPrint('[CHAPTER-DIAG] _refreshChapters: 章节列表未变化，跳过更新');
-      }
     } catch (e) {
+      if (!current()) return;
       debugPrint('[CHAPTER-DIAG] _refreshChapters: 获取 chapter-list 失败: $e');
-      // 异常也尝试重试（可能是临时 IPC 抖动）
       _scheduleChapterRetry();
+    } finally {
+      if (_chapterReadGeneration == generation) _chapterReadGeneration = null;
     }
   }
 
@@ -3025,7 +2878,7 @@ class MediaKitPlayerAdapter
     // 是因为 platform 是 NativePlayer 内部实现对象（media_kit API 未公开稳定类型）。
     // 若 media_kit 升级导致 platform 结构变化，try-catch 兜底安静失败（章节跳转降级为
     // 仅 seekTo 精确 seek，不影响播放）。升级 media_kit 时需回归验证此处。
-    if (index < 0) return;
+    if (_isDisposed || index < 0) return;
     try {
       final dynamic platform = _player.platform;
       if (platform == null) {
@@ -3181,12 +3034,30 @@ class MediaKitPlayerAdapter
 
   @override
   Future<void> playDirectly() async {
+    if (_isDisposed) return;
+    _cancelFrameStep();
+    _stopRequested = false;
     await _player.play();
   }
 
   @override
   Future<void> pauseDirectly() async {
+    if (_isDisposed || _stopRequested) return;
     await _player.pause();
+  }
+
+  Future<PlayerVideoDimensions?> videoSurfaceDimensions() async {
+    if (_isDisposed) return null;
+    final generation = _mediaLoadGeneration;
+    bool current() => !_isDisposed && generation == _mediaLoadGeneration;
+    final codec = _mediaInfo.video?.firstOrNull?.codec;
+    final state = _player.state;
+    final result = await readMediaKitVideoDimensions(
+      (key) => current() ? _getMpvPropertyForDiagnostics(key) : Future.value(),
+      fallbackWidth: state.width ?? codec?.width,
+      fallbackHeight: state.height ?? codec?.height,
+    );
+    return current() ? result : null;
   }
 
   @override
@@ -3199,30 +3070,80 @@ class MediaKitPlayerAdapter
   }
 
   @override
-  void stepForward() {
+  Future<int?> stepForward() => _stepFrame(forward: true);
+
+  @override
+  Future<int?> stepBackward() => _stepFrame(forward: false);
+
+  // time-pos first reports the requested time while mpv is still decoding.
+  // A frame-step then would only unpause until the seek's own first frame.
+  // Observe seeking only on this overlap, never poll during normal playback.
+  Future<int?> _positionAfterSeek(
+    dynamic platform,
+    ({int target, Completer<void> done}) seek,
+  ) async {
+    bool current() => !_isDisposed && _pausedSeek?.done == seek.done;
+    await seek.done.future.timeout(
+      const Duration(milliseconds: 600),
+      onTimeout: () {},
+    );
+    if (!current()) return null;
+    final seeking = await _getMpvPropertyForDiagnostics('seeking');
+    if (!current()) return null;
+    if (seeking != 'yes') return _player.state.position.inMilliseconds;
+
+    final ready = _waitingForPicture = Completer<void>();
+    var watching = false;
     try {
-      final dynamic platform = _player.platform;
-      if (platform != null) {
-        // frame-step 是 mpv 命令而非属性，必须用 command() 而非 setProperty()
-        platform.command?.call(['frame-step']);
-      }
-    } catch (e) {
-      debugPrint('MediaKit: 逐帧前进失败: $e');
+      await platform.observeProperty('seeking', (String value) async {
+        if (value == 'no' && !ready.isCompleted) ready.complete();
+      });
+      watching = true;
+      if (!current()) return null;
+      await ready.future.timeout(const Duration(seconds: 2));
+      if (!current()) return null;
+      // Native property notifications and the position stream can arrive
+      // in either order. Read the confirmed PTS before enqueuing the step.
+      final raw = await _getMpvPropertyForDiagnostics('time-pos');
+      final seconds = double.tryParse(raw ?? '');
+      if (seconds == null || !seconds.isFinite || seconds < 0) return null;
+      return (seconds * 1000).floor();
+    } finally {
+      if (identical(_waitingForPicture, ready)) _waitingForPicture = null;
+      if (watching && !_isDisposed) await platform.unobserveProperty('seeking');
     }
   }
 
-  @override
-  void stepBackward() {
+  Future<int?> _stepFrame({required bool forward}) async {
+    if (_isDisposed || _stopRequested) return null;
+    final dynamic platform = _player.platform;
+    if (kIsWeb || platform == null) return null;
+    final seek = _pausedSeek;
+    final from = seek == null
+        ? _player.state.position.inMilliseconds
+        : await _positionAfterSeek(platform, seek);
+    if (from == null || _pausedSeek?.done != seek?.done) return null;
+    if (!forward && from <= 0) return null;
+    _cancelFrameStep();
+    final done = Completer<int?>();
+    _pendingFrame = (from: from, forward: forward, done: done);
     try {
-      // frame-back-step 会跳回上一个关键帧导致循环问题，
-      // 改用 seek 相对后退一帧（约 42ms @24fps）
-      final currentPosition = _player.state.position;
-      final targetMs = currentPosition.inMilliseconds - 42;
-      if (targetMs > 0) {
-        _player.seek(Duration(milliseconds: targetMs));
-      }
-    } catch (e) {
-      debugPrint('MediaKit: 逐帧后退失败: $e');
+      // mpv acknowledges commands before presenting the picture. Another
+      // frame-back-step at that point would supersede this one.
+      final Future<void> issued =
+          platform.command(<String>[forward ? 'frame-step' : 'frame-back-step']);
+      await issued.timeout(const Duration(seconds: 2));
+      final at = await done.future.timeout(
+        const Duration(seconds: 1),
+        onTimeout: () => null,
+      );
+      if (at == null || at < 0 || _pendingFrame?.done != done) return null;
+      // The normal interpolation clock deliberately ignores backward samples.
+      _interpolatedPosition = _lastActualPosition = Duration(milliseconds: at);
+      _lastPositionTimestampUs = DateTime.now().microsecondsSinceEpoch;
+      return at;
+    } finally {
+      if (_pendingFrame?.done == done) _pendingFrame = null;
     }
   }
 
@@ -3517,11 +3438,6 @@ class MediaKitPlayerAdapter
         ];
         final slangString = preferredSlangs.join(',');
         platform.setProperty?.call("slang", slangString);
-        //debugPrint('MediaKitAdapter: Set MPV preferred subtitle languages (slang) to: $slangString');
-
-        _player.stream.tracks.listen((tracks) {
-          // _updateMediaInfo (called by this listener) will then call _ensureDefaultTracksSelected.
-        });
       }
     } catch (e) {
       //debugPrint('MediaKitAdapter: 设置默认轨道选择策略失败: $e');
@@ -3709,321 +3625,171 @@ class MediaKitPlayerAdapter
     }
   }
 
-  // 提供详细播放技术信息
+  static const _diagnosticProperties = [
+    'container-fps',
+    'estimated-vf-fps',
+    'video-bitrate',
+    'audio-bitrate',
+    'demuxer-bitrate',
+    'container-bitrate',
+    'bitrate',
+    'hwdec',
+    'hwdec-current',
+    'hwdec-active',
+    'current-vo',
+    'vo-configured',
+    'gpu-api',
+    'gpu-context',
+    'video-format',
+    'video-params/colormatrix',
+    'video-params/colorprimaries',
+    'video-params/transfer',
+    'video-params/w',
+    'video-params/h',
+    'video-params/dw',
+    'video-params/dh',
+    'video-codec',
+    'audio-codec',
+    'audio-codec-name',
+    'audio-samplerate',
+    'audio-channels',
+    'audio-params/channel-count',
+    'audio-channel-layout',
+    'audio-params/channel-layout',
+    'audio-params/format',
+    'dwidth',
+    'dheight',
+    'video-out-params/w',
+    'video-out-params/h',
+    'video-out-params/colorprimaries',
+    'video-out-params/transfer',
+    'video-out-params/pixelformat',
+    'target-colorspace-hint',
+    'target-colorspace-hint-mode',
+    'target-prim',
+    'target-trc',
+    'target-peak',
+    'tone-mapping',
+    'hdr-compute-peak',
+    'vid',
+    'aid',
+    'sid',
+  ];
+
+  // A synchronous UI read must never enqueue native work.
   Map<String, dynamic> getDetailedMediaInfo() {
-    final Map<String, dynamic> result = {
-      'kernel': 'MediaKit',
-      'mpvProperties': <String, dynamic>{},
-      'videoParams': <String, dynamic>{},
-      'audioParams': <String, dynamic>{},
-      'tracks': <String, dynamic>{},
-    };
-
-    // 尝试获取mpv底层属性
-    try {
-      final dynamic platform = _player.platform;
-      if (platform != null) {
-        dynamic _gp(String name) {
-          // Keep this synchronous method side-effect free. Calling mpv's async
-          // get-property API without awaiting can fill the mpv event queue.
-          return _properties[name];
-        }
-
-        final mpv = <String, dynamic>{
-          // fps
-          'container-fps': _gp('container-fps'),
-          'estimated-vf-fps': _gp('estimated-vf-fps'),
-          // bitrate
-          'video-bitrate': _gp('video-bitrate'),
-          'audio-bitrate': _gp('audio-bitrate'),
-          'demuxer-bitrate': _gp('demuxer-bitrate'),
-          'container-bitrate': _gp('container-bitrate'),
-          'bitrate': _gp('bitrate'),
-          // hwdec
-          'hwdec': _gp('hwdec'),
-          'hwdec-current': _gp('hwdec-current'),
-          'hwdec-active': _gp('hwdec-active'),
-          'current-vo': _gp('current-vo'),
-          'vo-configured': _gp('vo-configured'),
-          'gpu-api': _gp('gpu-api'),
-          'gpu-context': _gp('gpu-context'),
-          // video params
-          'video-format': _gp('video-format'),
-          'video-params/colormatrix': _gp('video-params/colormatrix'),
-          'video-params/colorprimaries': _gp('video-params/colorprimaries'),
-          'video-params/transfer': _gp('video-params/transfer'),
-          'video-params/w': _gp('video-params/w'),
-          'video-params/h': _gp('video-params/h'),
-          'video-params/dw': _gp('video-params/dw'),
-          'video-params/dh': _gp('video-params/dh'),
-          // codecs
-          'video-codec': _gp('video-codec'),
-          'audio-codec': _gp('audio-codec'),
-          'audio-codec-name': _gp('audio-codec-name'),
-          // audio params
-          'audio-samplerate': _gp('audio-samplerate'),
-          'audio-channels': _gp('audio-channels'),
-          'audio-params/channel-count': _gp('audio-params/channel-count'),
-          'audio-channel-layout': _gp('audio-channel-layout'),
-          'audio-params/channel-layout': _gp('audio-params/channel-layout'),
-          'audio-params/format': _gp('audio-params/format'),
-          // track ids
-          'dwidth': _gp('dwidth'),
-          'dheight': _gp('dheight'),
-          'video-out-params/w': _gp('video-out-params/w'),
-          'video-out-params/h': _gp('video-out-params/h'),
-          'video-out-params/colorprimaries': _gp(
-            'video-out-params/colorprimaries',
-          ),
-          'video-out-params/transfer': _gp('video-out-params/transfer'),
-          'video-out-params/pixelformat': _gp(
-            'video-out-params/pixelformat',
-          ),
-          'target-colorspace-hint': _gp('target-colorspace-hint'),
-          'target-colorspace-hint-mode': _gp(
-            'target-colorspace-hint-mode',
-          ),
-          'target-prim': _gp('target-prim'),
-          'target-trc': _gp('target-trc'),
-          'target-peak': _gp('target-peak'),
-          'tone-mapping': _gp('tone-mapping'),
-          'hdr-compute-peak': _gp('hdr-compute-peak'),
-          'vid': _gp('vid'),
-          'aid': _gp('aid'),
-          'sid': _gp('sid'),
-        }..removeWhere((k, v) => v == null);
-
-        result['mpvProperties'] = mpv;
-      }
-    } catch (_) {}
-
-    // 视频参数
-    try {
-      result['videoParams'] = <String, dynamic>{
-        'width': _player.state.width,
-        'height': _player.state.height,
-      };
-    } catch (_) {}
-
-    // 音频参数
-    try {
-      result['audioParams'] = <String, dynamic>{
-        'channels': _player.state.audioParams.channels,
-        'sampleRate': _player.state.audioParams.sampleRate,
-        'format': _player.state.audioParams.format,
-      };
-    } catch (_) {}
-
-    // 轨道信息
-    try {
-      final tracks = _player.state.tracks;
-      result['tracks'] = {
-        'video': tracks.video
-            .map(
-              (t) => {
-                'id': t.id,
-                'title': t.title,
-                'language': t.language,
-                'codec': t.codec,
-              },
-            )
-            .toList(),
-        'audio': tracks.audio
-            .map(
-              (t) => {
-                'id': t.id,
-                'title': t.title,
-                'language': t.language,
-                'codec': t.codec,
-              },
-            )
-            .toList(),
-        'subtitle': tracks.subtitle
-            .map((t) => {'id': t.id, 'title': t.title, 'language': t.language})
-            .toList(),
-      };
-    } catch (_) {}
-
-    // 估算比特率（若mpv未提供）
-    // 省略基于文件大小的码率估算以保持跨平台稳定
-    try {
-      if (!(result['mpvProperties'] as Map).containsKey('video-bitrate')) {
-        // 留空，UI可根据 mpvProperties 中的其他字段或自行估算
-      }
-    } catch (_) {}
-
-    return result;
+    if (_isDisposed) return const {};
+    return _mediaSnapshot({
+      for (final name in _diagnosticProperties)
+        if (_properties[name] case final String value) name: value,
+    });
   }
 
-  // 异步版本：等待 mpv 属性获取，填充更多字段
-  Future<Map<String, dynamic>> getDetailedMediaInfoAsync() async {
-    final Map<String, dynamic> result = {
-      'kernel': 'MediaKit',
-      'mpvProperties': <String, dynamic>{},
-      'videoParams': <String, dynamic>{},
-      'audioParams': <String, dynamic>{},
-      'tracks': <String, dynamic>{},
-    };
+  ({int generation, String? audio, int? subtitle}) get _snapshotKey => (
+        generation: _mediaLoadGeneration,
+        audio: _activeAudioId,
+        subtitle: activeSubtitleTracks.firstOrNull,
+      );
 
-    // 获取 mpv 属性（await）
-    try {
-      final dynamic platform = _player.platform;
-      if (platform != null) {
-        Future<dynamic> _gp(String name) async {
-          try {
-            final v = platform.getProperty?.call(name);
-            if (v is Future) return await v; // 等待实际值
-            return v;
-          } catch (_) {
-            return null;
-          }
-        }
+  ({int generation, String? audio, int? subtitle})? _pendingSnapshotKey;
+  Future<Map<String, dynamic>>? _pendingSnapshot;
 
-        final mpv = <String, dynamic>{
-          'container-fps': await _gp('container-fps'),
-          'estimated-vf-fps': await _gp('estimated-vf-fps'),
-          'video-bitrate': await _gp('video-bitrate'),
-          'audio-bitrate': await _gp('audio-bitrate'),
-          'demuxer-bitrate': await _gp('demuxer-bitrate'),
-          'container-bitrate': await _gp('container-bitrate'),
-          'bitrate': await _gp('bitrate'),
-          'hwdec': await _gp('hwdec'),
-          'hwdec-current': await _gp('hwdec-current'),
-          'hwdec-active': await _gp('hwdec-active'),
-          'current-vo': await _gp('current-vo'),
-          'vo-configured': await _gp('vo-configured'),
-          'gpu-api': await _gp('gpu-api'),
-          'gpu-context': await _gp('gpu-context'),
-          'video-format': await _gp('video-format'),
-          'video-params/colormatrix': await _gp('video-params/colormatrix'),
-          'video-params/colorprimaries': await _gp(
-            'video-params/colorprimaries',
-          ),
-          'video-params/transfer': await _gp('video-params/transfer'),
-          'video-params/w': await _gp('video-params/w'),
-          'video-params/h': await _gp('video-params/h'),
-          'video-params/dw': await _gp('video-params/dw'),
-          'video-params/dh': await _gp('video-params/dh'),
-          'video-codec': await _gp('video-codec'),
-          'audio-codec': await _gp('audio-codec'),
-          'audio-codec-name': await _gp('audio-codec-name'),
-          'audio-samplerate': await _gp('audio-samplerate'),
-          'audio-channels': await _gp('audio-channels'),
-          'audio-params/channel-count': await _gp('audio-params/channel-count'),
-          'audio-channel-layout': await _gp('audio-channel-layout'),
-          'audio-params/channel-layout': await _gp(
-            'audio-params/channel-layout',
-          ),
-          'audio-params/format': await _gp('audio-params/format'),
-          'dwidth': await _gp('dwidth'),
-          'dheight': await _gp('dheight'),
-          'video-out-params/w': await _gp('video-out-params/w'),
-          'video-out-params/h': await _gp('video-out-params/h'),
-          'video-out-params/colorprimaries': await _gp(
-            'video-out-params/colorprimaries',
-          ),
-          'video-out-params/transfer': await _gp(
-            'video-out-params/transfer',
-          ),
-          'video-out-params/pixelformat': await _gp(
-            'video-out-params/pixelformat',
-          ),
-          'target-colorspace-hint': await _gp('target-colorspace-hint'),
-          'target-colorspace-hint-mode': await _gp(
-            'target-colorspace-hint-mode',
-          ),
-          'target-prim': await _gp('target-prim'),
-          'target-trc': await _gp('target-trc'),
-          'target-peak': await _gp('target-peak'),
-          'tone-mapping': await _gp('tone-mapping'),
-          'hdr-compute-peak': await _gp('hdr-compute-peak'),
-          'vid': await _gp('vid'),
-          'aid': await _gp('aid'),
-          'sid': await _gp('sid'),
-        }..removeWhere((k, v) => v == null);
-
-        result['mpvProperties'] = mpv;
-      }
-    } catch (_) {}
-
-    // 视频参数
-    try {
-      result['videoParams'] = <String, dynamic>{
-        'width': _player.state.width,
-        'height': _player.state.height,
-      };
-    } catch (_) {}
-
-    // 音频参数
-    try {
-      result['audioParams'] = <String, dynamic>{
-        'channels': _player.state.audioParams.channels,
-        'sampleRate': _player.state.audioParams.sampleRate,
-        'format': _player.state.audioParams.format,
-      };
-    } catch (_) {}
-
-    // 轨道信息
-    try {
-      final tracks = _player.state.tracks;
-      result['tracks'] = {
-        'video': tracks.video
-            .map(
-              (t) => {
-                'id': t.id,
-                'title': t.title,
-                'language': t.language,
-                'codec': t.codec,
-              },
-            )
-            .toList(),
-        'audio': tracks.audio
-            .map(
-              (t) => {
-                'id': t.id,
-                'title': t.title,
-                'language': t.language,
-                'codec': t.codec,
-              },
-            )
-            .toList(),
-        'subtitle': tracks.subtitle
-            .map((t) => {'id': t.id, 'title': t.title, 'language': t.language})
-            .toList(),
-      };
-    } catch (_) {}
-
-    return result;
+  Future<Map<String, dynamic>> getDetailedMediaInfoAsync() {
+    if (_isDisposed || _stopRequested) return Future.value(const {});
+    final key = _snapshotKey;
+    final pending = _pendingSnapshot;
+    if (pending != null && _pendingSnapshotKey == key) return pending;
+    _pendingSnapshotKey = key;
+    bool current() =>
+        !_isDisposed &&
+        !_stopRequested &&
+        key == _pendingSnapshotKey &&
+        key == _snapshotKey;
+    late final Future<Map<String, dynamic>> read;
+    read = _readMediaSnapshot(current).whenComplete(() {
+      if (identical(read, _pendingSnapshot)) _pendingSnapshot = null;
+    });
+    _pendingSnapshot = read;
+    return read;
   }
-}
 
-// Helper map similar to SubtitleManager's languagePatterns
-const Map<String, String> _subtitleNormalizationPatterns = {
-  r'simplified|简体|chs|zh-hans|zh-cn|zh-sg|sc$|scjp': '简体中文',
-  r'traditional|繁体|cht|zh-hant|zh-tw|zh-hk|tc$|tcjp': '繁体中文',
-  r'chi|zho|chinese|中文': '中文', // General Chinese as a fallback
-  r'eng|en|英文|english': '英文',
-  r'jpn|ja|日文|japanese': '日语',
-  r'kor|ko|韩文|korean': '韩语',
-  // Add other languages as needed
-};
-
-String _getNormalizedLanguageHelper(String input) {
-  // Renamed to avoid conflict if class has a member with same name
-  if (input.isEmpty) return '';
-  final lowerInput = input.toLowerCase();
-  for (final entry in _subtitleNormalizationPatterns.entries) {
-    final pattern = RegExp(entry.key, caseSensitive: false);
-    if (pattern.hasMatch(lowerInput)) {
-      return entry.value; // Return "简体中文", "繁体中文", "中文", "英文", etc.
+  Future<Map<String, dynamic>> _readMediaSnapshot(
+      bool Function() current) async {
+    // Keep mpv's command queue available for seeks and stop. Finish any
+    // in-flight group but never ask a new source for the previous one's data.
+    const batch = 6;
+    final properties = <String, String>{};
+    for (var i = 0; i < _diagnosticProperties.length; i += batch) {
+      final keys = _diagnosticProperties.skip(i).take(batch);
+      final values = await Future.wait(keys.map(_getMpvPropertyForDiagnostics));
+      if (!current()) return const {};
+      for (final (offset, name) in keys.indexed) {
+        final value = values[offset];
+        if (value != null) properties[name] = value;
+      }
     }
+    return _mediaSnapshot(properties);
   }
-  return input; // Return original if no pattern matches
+
+  Map<String, dynamic> _mediaSnapshot(Map<String, String> properties) {
+    final result = <String, dynamic>{
+      'kernel': 'MediaKit',
+      'mpvProperties': properties,
+      'videoParams': <String, dynamic>{},
+      'audioParams': <String, dynamic>{},
+      'tracks': <String, dynamic>{},
+    };
+    // 视频参数
+    try {
+      result['videoParams'] = <String, dynamic>{
+        'width': _player.state.width,
+        'height': _player.state.height,
+      };
+    } catch (_) {}
+
+    // 音频参数
+    try {
+      result['audioParams'] = <String, dynamic>{
+        'channels': _player.state.audioParams.channels,
+        'sampleRate': _player.state.audioParams.sampleRate,
+        'format': _player.state.audioParams.format,
+      };
+    } catch (_) {}
+
+    // 轨道信息
+    try {
+      final tracks = _player.state.tracks;
+      result['tracks'] = {
+        'video': tracks.video
+            .map(
+              (t) => {
+                'id': t.id,
+                'title': t.title,
+                'language': t.language,
+                'codec': t.codec,
+              },
+            )
+            .toList(),
+        'audio': tracks.audio
+            .map(
+              (t) => {
+                'id': t.id,
+                'title': t.title,
+                'language': t.language,
+                'codec': t.codec,
+              },
+            )
+            .toList(),
+        'subtitle': tracks.subtitle
+            .map((t) => {'id': t.id, 'title': t.title, 'language': t.language})
+            .toList(),
+      };
+    } catch (_) {}
+
+    return result;
+  }
 }
 
-/// 规范化mpv返回的声道名称
-/// mpv的demux-channels属性可能返回"unknown2"、"unknown6"等非友好名称
-/// 此方法将其转换为stereo、5.1等常见友好名称
 String _normalizeChannelName(String? channelsStr, int? channelsCount) {
   if (channelsStr != null && channelsStr.isNotEmpty) {
     final lower = channelsStr.toLowerCase();
@@ -4088,134 +3854,29 @@ String _channelCountToFriendlyName(int count) {
   String? rawLang,
   int trackIndexForFallback,
 ) {
-  String originalTitle = rawTitle ?? '';
-  String originalLangCode = rawLang ?? '';
+  final title = rawTitle?.trim() ?? '';
+  final code = rawLang?.trim() ?? '';
+  final tag = recognizedSubtitleLanguage(code);
+  final fromTitle = recognizedSubtitleLanguage(title);
+  final language = (tag == null || tag == '中文')
+      ? (fromTitle == '简体中文' || fromTitle == '繁体中文'
+          ? fromTitle!
+          : tag ?? fromTitle)
+      : tag;
 
-  String determinedLanguage = '';
-
-  // Priority 1: Determine language from rawLang
-  if (originalLangCode.isNotEmpty) {
-    determinedLanguage = _getNormalizedLanguageHelper(originalLangCode);
+  // Preserve descriptive titles such as "Commentary" or "Signs & Songs".
+  // Leave unknown codes intact so the menu and diagnostics can display them.
+  final label = language ?? (code.isNotEmpty ? code : '未知');
+  if (title.isEmpty || title.toLowerCase() == 'n/a') {
+    return (
+      title: label == '未知' ? '轨道 ${trackIndexForFallback + 1}' : label,
+      language: label,
+    );
   }
-
-  // Priority 2: If language from rawLang is generic ("中文") or unrecognized,
-  // try to get a more specific one (简体中文/繁体中文) from rawTitle.
-  if (originalTitle.isNotEmpty) {
-    String langFromTitle = _getNormalizedLanguageHelper(originalTitle);
-    if (langFromTitle == '简体中文' || langFromTitle == '繁体中文') {
-      if (determinedLanguage != '简体中文' && determinedLanguage != '繁体中文') {
-        // Title provides a more specific Chinese variant than lang code did (or lang code was not Chinese)
-        determinedLanguage = langFromTitle;
-      }
-    } else if (determinedLanguage.isEmpty ||
-        determinedLanguage == originalLangCode) {
-      // If lang code didn't yield a recognized language (or was empty),
-      // and title yields a recognized one (even if just "中文" or "英文"), use it.
-      if (langFromTitle != originalTitle &&
-          _subtitleNormalizationPatterns.containsValue(langFromTitle)) {
-        determinedLanguage = langFromTitle;
-      }
-    }
-  }
-
-  // If still no recognized language, use originalLangCode or originalTitle if available, otherwise "未知"
-  if (determinedLanguage.isEmpty ||
-      (determinedLanguage == originalLangCode &&
-          !_subtitleNormalizationPatterns.containsValue(determinedLanguage))) {
-    // 优先使用原始语言代码，如果没有则使用原始标题，最后才是"未知"
-    if (originalLangCode.isNotEmpty) {
-      determinedLanguage = originalLangCode;
-    } else if (originalTitle.isNotEmpty) {
-      determinedLanguage = originalTitle;
-    } else {
-      determinedLanguage = '未知';
-    }
-  }
-
-  String finalTitle;
-  final String finalLanguage = determinedLanguage;
-
-  if (originalTitle.isNotEmpty) {
-    String originalTitleAsLang = _getNormalizedLanguageHelper(originalTitle);
-
-    // Case 1: The original title string itself IS a direct representation of the final determined language.
-    // Example: finalLanguage="简体中文", originalTitle="简体" or "Simplified Chinese".
-    // In this scenario, the title should just be the clean, finalLanguage.
-    if (originalTitleAsLang == finalLanguage) {
-      // Check if originalTitle is essentially just the language or has more info.
-      // If originalTitle is "简体中文 (Director's Cut)" -> originalTitleAsLang is "简体中文"
-      // originalTitle is NOT simple.
-      // If originalTitle is "简体" -> originalTitleAsLang is "简体中文"
-      // originalTitle IS simple.
-      bool titleIsSimpleRepresentation = true;
-      // A simple heuristic: if stripping common language keywords from originalTitle leaves little else,
-      // or if originalTitle does not contain typical annotation markers like '('.
-      // This is tricky; for now, if originalTitleAsLang matches finalLanguage,
-      // we assume originalTitle might be a shorter/variant form and prefer finalLanguage as the base title.
-      // If originalTitle had extra info, it means originalTitleAsLang would likely NOT be finalLanguage,
-      // OR originalTitle would be longer.
-
-      if (originalTitle.length > finalLanguage.length + 3 &&
-          originalTitle.contains(finalLanguage)) {
-        // e.g. originalTitle = "简体中文 (Forced)", finalLanguage = "简体中文"
-        finalTitle = originalTitle;
-      } else if (finalLanguage.contains(originalTitle) &&
-          finalLanguage.length >= originalTitle.length) {
-        // e.g. originalTitle = "简体", finalLanguage = "简体中文" -> title should be "简体中文"
-        finalTitle = finalLanguage;
-      } else if (originalTitle == originalTitleAsLang) {
-        //e.g. originalTitle = "简体中文", finalLanguage = "简体中文"
-        finalTitle = finalLanguage;
-      } else {
-        // originalTitle might be "Simplified" and finalLanguage "简体中文".
-        // Or, originalTitle is "Chinese (Commentary)" (originalTitleAsLang="中文") and finalLanguage="中文".
-        // If originalTitle is more descriptive than just the language it normalizes to.
-        finalTitle = originalTitle;
-      }
-    } else {
-      // Case 2: The original title is NOT a direct representation of the final language.
-      // Example: finalLanguage="简体中文", originalTitle="Commentary track".
-      // Or finalLanguage="印尼语", originalTitle="Bahasa Indonesia". (Here originalTitleAsLang might be "印尼语")
-      // We should combine them if originalTitle isn't already reflecting the language.
-      if (finalLanguage != '未知' &&
-          !originalTitle.toLowerCase().contains(
-                finalLanguage.toLowerCase().substring(
-                      0,
-                      finalLanguage.length > 2 ? 2 : 1,
-                    ),
-              )) {
-        // Avoids "简体中文 (简体中文 Commentary)" if originalTitle was "简体中文 Commentary"
-        // Check if originalTitle already contains the language (or part of it)
-        bool titleAlreadyHasLang = false;
-        for (var patValue in _subtitleNormalizationPatterns.values) {
-          if (patValue != "未知" && originalTitle.contains(patValue)) {
-            titleAlreadyHasLang = true;
-            break;
-          }
-        }
-        if (titleAlreadyHasLang) {
-          finalTitle = originalTitle;
-        } else {
-          finalTitle = "$finalLanguage ($originalTitle)";
-        }
-      } else {
-        finalTitle = originalTitle;
-      }
-    }
-  } else {
-    // originalTitle is empty, so title is just the language.
-    finalTitle = finalLanguage;
-  }
-
-  // Fallback if title somehow ended up empty or generic "n/a"
-  if (finalTitle.isEmpty || finalTitle.toLowerCase() == 'n/a') {
-    finalTitle = (finalLanguage != '未知' && finalLanguage.isNotEmpty)
-        ? finalLanguage
-        : "轨道 ${trackIndexForFallback + 1}";
-  }
-  if (finalTitle.isEmpty) finalTitle = "轨道 ${trackIndexForFallback + 1}";
-
-  return (title: finalTitle, language: finalLanguage);
+  return (
+    title: language == null || fromTitle != null ? title : '$language ($title)',
+    language: label,
+  );
 }
 
 class _PreparedNetworkMedia {

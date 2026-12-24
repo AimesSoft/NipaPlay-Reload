@@ -1,3 +1,4 @@
+import 'package:nipaplay/utils/audio_track_labels.dart';
 import 'package:flutter/material.dart';
 import 'package:nipaplay/utils/video_player_state.dart';
 import 'package:provider/provider.dart';
@@ -19,50 +20,6 @@ class AudioTracksMenu extends StatelessWidget {
     required this.onClose,
     this.onHoverChanged,
   });
-
-  String _getLanguageName(String language) {
-    // 语言代码映射
-    final Map<String, String> languageCodes = {
-      'chi': '中文',
-      'eng': '英文',
-      'jpn': '日语',
-      'kor': '韩语',
-      'fra': '法语',
-      'deu': '德语',
-      'spa': '西班牙语',
-      'ita': '意大利语',
-      'rus': '俄语',
-    };
-
-    // 常见的语言标识符
-    final Map<String, String> languagePatterns = {
-      r'chi|chs|zh|中文|简体|繁体|chi.*?simplified|chinese': '中文',
-      r'eng|en|英文|english': '英文',
-      r'jpn|ja|日文|japanese': '日语',
-      r'kor|ko|韩文|korean': '韩语',
-      r'fra|fr|法文|french': '法语',
-      r'ger|de|德文|german': '德语',
-      r'spa|es|西班牙文|spanish': '西班牙语',
-      r'ita|it|意大利文|italian': '意大利语',
-      r'rus|ru|俄文|russian': '俄语',
-    };
-
-    // 首先检查语言代码映射
-    final mappedLanguage = languageCodes[language.toLowerCase()];
-    if (mappedLanguage != null) {
-      return mappedLanguage;
-    }
-
-    // 然后检查语言标识符
-    for (final entry in languagePatterns.entries) {
-      final pattern = RegExp(entry.key, caseSensitive: false);
-      if (pattern.hasMatch(language.toLowerCase())) {
-        return entry.value;
-      }
-    }
-
-    return language;
-  }
 
   List<_ServerAudioTrack> _getServerAudioTracks(VideoPlayerState videoState) {
     final session = videoState.currentPlaybackSession;
@@ -197,11 +154,10 @@ class AudioTracksMenu extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: serverTracks.map((track) {
                 final isActive = track.index == selectedIndex;
-                final language = track.language == null ||
-                        track.language!.isEmpty ||
-                        track.language == '未知'
-                    ? '未知'
-                    : _getLanguageName(track.language!);
+                final language = audioLanguageLabel(
+                  track.language,
+                  title: track.title,
+                );
                 String title = track.title?.isNotEmpty == true
                     ? track.title!
                     : '轨道 ${track.index + 1}';
@@ -296,52 +252,26 @@ class AudioTracksMenu extends StatelessWidget {
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (audioTracks != null)
+              if (audioTracks == null || audioTracks.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.all(20),
+                  child: Text(
+                    '未检测到可切换的音频轨道',
+                    style: TextStyle(color: menuColors.secondaryForeground),
+                  ),
+                )
+              else
                 ...audioTracks.asMap().entries.map((entry) {
                   final index = entry.key;
                   final track = entry.value; // track is PlayerAudioStreamInfo
                   final isActive =
                       videoState.player.activeAudioTracks.contains(index);
 
-                  // 从PlayerAudioStreamInfo获取标题和语言
-                  String title = track.title ?? '轨道 $index';
-                  String language = track.language ?? '未知';
-
-                  // 如果语言不是"未知"，则尝试获取更友好的名称
-                  if (language != '未知') {
-                    language = _getLanguageName(language);
-                  }
-                  // 如果标题是 "Audio track X" 并且元数据中有标题，优先使用元数据的标题
-                  if (title == '轨道 $index' &&
-                      track.metadata['title'] != null &&
-                      track.metadata['title']!.isNotEmpty) {
-                    title = track.metadata['title']!;
-                  }
-
-                  // 为外挂轨道添加前缀和辨识信息
-                  if (track.isExternal) {
-                    title = '[外挂] $title';
-                    // 从元数据中提取编解码器和声道信息以增强辨识度
-                    final codecInfo = track.metadata['codec'] ?? '';
-                    final channelsInfo = track.metadata['channels'] ?? '';
-                    final samplerateInfo = track.metadata['samplerate'] ?? '';
-                    final detailParts = <String>[];
-                    if (codecInfo.isNotEmpty) detailParts.add(codecInfo);
-                    if (channelsInfo.isNotEmpty && channelsInfo != '0')
-                      detailParts.add(channelsInfo);
-                    if (samplerateInfo.isNotEmpty && samplerateInfo != '0')
-                      detailParts.add('${samplerateInfo}Hz');
-                    if (detailParts.isNotEmpty && !title.contains(codecInfo)) {
-                      title += ' (${detailParts.join(', ')})';
-                    }
-                  } else {
-                    // 非外挂轨道：如果有编解码器名称，附加到标题上
-                    if (track.codec.name != null &&
-                        track.codec.name!.isNotEmpty &&
-                        track.codec.name != 'Unknown Audio Codec') {
-                      title += " (${track.codec.name})";
-                    }
-                  }
+                  final title = audioTrackLabel(index, track);
+                  final language = audioLanguageLabel(
+                    track.language,
+                    title: track.title,
+                  );
 
                   return Material(
                     color: Colors.transparent,
@@ -357,15 +287,19 @@ class AudioTracksMenu extends StatelessWidget {
                           final preference = isEmby
                               ? preferenceForEmbyNativeAudio(track)
                               : null;
+                          var selected = false;
                           try {
                             await runMediaServerMenuSelection(
                               MediaServerMenuSurface.nipaplayAudio,
                               isEmby,
                               () async {
-                                videoState.selectEmbeddedAudioTrack(index);
+                                selected = await videoState
+                                    .selectEmbeddedAudioTrack(index);
                               },
                               () async {
-                                if (source == null || preference == null) {
+                                if (!selected ||
+                                    source == null ||
+                                    preference == null) {
                                   return false;
                                 }
                                 return videoState.persistCurrentEmbyManualPatch(

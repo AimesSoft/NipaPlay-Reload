@@ -417,6 +417,69 @@ exec /bin/sleep 10
       expect(session.isClosed, isTrue);
     });
 
+    test('尚未报告播放状态的慢启动仍保留非零退出码和诊断', () async {
+      final session =
+          await makeSession('sleep 0.7; echo "option not found" >&2; exit 2');
+      await expectLater(
+        session.launch(),
+        throwsA(isA<ProcessException>()
+            .having((error) => error.errorCode, '退出码', 2)
+            .having(
+                (error) => error.message, '诊断', contains('option not found'))),
+      );
+      expect(session.isClosed, isTrue);
+    });
+
+    test('启动等待有效的 IPC 播放状态，初次属性不可用后重试', () async {
+      final session = await makeSession('exec /bin/sleep 10');
+      final launch = session.launch();
+      await _waitUntil(() => session.ipcPath != null);
+      final server = await ServerSocket.bind(
+        InternetAddress(session.ipcPath!, type: InternetAddressType.unix),
+        0,
+      );
+      addTearDown(server.close);
+      var connections = 0;
+      server.listen((client) {
+        final attempt = ++connections;
+        client
+            .cast<List<int>>()
+            .transform(utf8.decoder)
+            .transform(const LineSplitter())
+            .listen((line) {
+          final request = jsonDecode(line) as Map<String, dynamic>;
+          final id = request['request_id'];
+          client.writeln(jsonEncode({
+            'data': id == 1
+                ? 1.25
+                : id == 2
+                    ? 123.0
+                    : true,
+            'error': attempt == 1 ? 'property unavailable' : 'success',
+            'request_id': id,
+          }));
+        }, onDone: client.destroy, onError: (_) => client.destroy());
+        client.done.catchError((Object _) {});
+      });
+      await launch;
+      expect(connections, greaterThanOrEqualTo(2));
+      expect(session.duration, const Duration(seconds: 123));
+      expect(session.position, const Duration(milliseconds: 1250));
+      expect(session.isPaused, isTrue);
+      expect(session.isClosed, isFalse);
+    });
+
+    test('启动中拒绝重复启动，主动终止后不会再次报告启动成功', () async {
+      final session = await makeSession('exec /bin/sleep 10');
+      final launch = expectLater(session.launch(), throwsStateError);
+      await expectLater(session.launch(), throwsStateError);
+      await _waitUntil(() => session.ipcPath != null);
+      session.terminate();
+      await launch;
+      expect(session.isClosed, isTrue);
+      await expectLater(session.launch(), throwsStateError);
+    });
+
     testWidgets('启动失败时显示提示并回退到内置播放器', (tester) async {
       final executable = (await tester.runAsync(
         () => makeExecutable('echo "option not found" >&2; exit 2'),

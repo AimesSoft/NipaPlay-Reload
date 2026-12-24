@@ -11,6 +11,7 @@ class _NativePlayer extends Fake implements mdk.Player {
   final mediaCleared = Completer<void>();
   String? requestedMedia;
   mdk.PlaybackState? requestedState;
+  bool failStop = false;
 
   @override
   Future<void> setMediaOffThread(String value) {
@@ -21,6 +22,7 @@ class _NativePlayer extends Fake implements mdk.Player {
   @override
   Future<void> setStateOffThread(mdk.PlaybackState value) {
     requestedState = value;
+    if (failStop) return Future<void>.error(StateError('stop failed'));
     return stopped.future;
   }
 
@@ -52,6 +54,21 @@ class _NativePlayer extends Fake implements mdk.Player {
 }
 
 void main() {
+  test('a failed stop does not poison the next release', () async {
+    final native = _NativePlayer()..failStop = true;
+    final adapter = MdkPlayerAdapter.withPlayer(native);
+    await expectLater(adapter.stopAndWait(clearMedia: true), throwsStateError);
+    expect(native.requestedMedia, isNull);
+    native.failStop = false;
+    native.stopped.complete();
+    native.mediaCleared.complete();
+    await adapter.stopAndWait(clearMedia: true);
+    expect(native.requestedMedia, '');
+    native.completion.complete();
+    await adapter.disposeAsync();
+    expect(native.disposals, 1);
+  });
+
   test('disposal keeps the native handle alive until queued clear finishes',
       () async {
     final native = _NativePlayer();

@@ -123,7 +123,7 @@ class SkipIdResolver {
     _inflight[cacheKey] = request;
     try {
       final outcome = await request;
-      if (outcome.definitive) {
+      if (outcome.definitive && identical(_inflight[cacheKey], request)) {
         _malFromTitleCache[cacheKey] = outcome.malId;
         _evictCacheIfNeeded();
       }
@@ -146,7 +146,7 @@ class SkipIdResolver {
   }
 
   static String _titleCacheKey(List<String> titles, int? year) =>
-      '${titles.join('|')}#${year ?? 0}';
+      jsonEncode([year, titles]);
 
   static Future<_ResolveOutcome> _requestMalIdFromTitles(
     List<String> titles,
@@ -156,9 +156,11 @@ class SkipIdResolver {
     // 只要有任何一跳是「请求失败」而非「确定没有」，最终结论就标记为不确定，
     // 调用方据此放弃入缓存（见 _malFromTitleCache 注释）。
     var definitive = true;
+    final tried = <String>{};
     for (final title in titles) {
       final variants = _searchVariants(title);
       for (final variant in variants) {
+        if (!tried.add(variant)) continue;
         final outcome = await _searchAniList(variant, premiereYear);
         if (outcome.malId != null) {
           debugPrint('[跳过片头] "$variant" → MAL ${outcome.malId}');
@@ -299,10 +301,12 @@ query ($search: String) {
       if (data is! Map) return (malId: null, definitive: false);
       final media = data['Media'];
       if (media is! Map) {
-        // AniList 正常返回，只是没有匹配条目——这是确定答案。
-        return (malId: null, definitive: true);
+        final errors = decoded['errors'];
+        final missing = data.containsKey('Media') &&
+            media == null &&
+            (errors == null || (errors is List && errors.isEmpty));
+        return (malId: null, definitive: missing);
       }
-
       final idMal = _toInt(media['idMal']);
       if (idMal == null || idMal <= 0) {
         debugPrint('[跳过片头] AniList 命中 "$title" 但没有 idMal');

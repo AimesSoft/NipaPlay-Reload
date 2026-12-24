@@ -428,22 +428,12 @@ final class MediaKitDriver extends AdapterDriver
   /// by the position it then reports.
   @override
   Future<SeekOutcome> stepFrame(int delta) => queue.run(() async {
-        final from = lastKnownPosition;
-        final landed = expectSample(from);
-        try {
-          final reply = await adapter
-              .runMpvCommand([delta < 0 ? 'frame-back-step' : 'frame-step']);
-          queue.live();
-          if (reply.error != null) {
-            return const SeekOutcome(SeekResult.rejected, null);
-          }
-          final at = await landed.landed ?? await readPosition();
-          queue.live();
-          if (at == null) return const SeekOutcome(SeekResult.rejected, null);
-          return SeekOutcome(SeekResult.done, at);
-        } finally {
-          landed.cancel();
-        }
+        final at = delta < 0
+            ? await adapter.stepBackward()
+            : await adapter.stepForward();
+        queue.live();
+        if (at == null) return const SeekOutcome(SeekResult.rejected, null);
+        return SeekOutcome(SeekResult.done, Duration(milliseconds: at));
       });
 
   /// mpv's own screenshot, subtitles drawn by libass in it, decoded to RGBA

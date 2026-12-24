@@ -40,11 +40,14 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
     MediaLibraryScope? mediaLibraryScope,
     String? mediaKey,
     bool resetManualDanmakuOffset = true,
+    DanmakuPlaybackSnapshot? danmakuSnapshot,
     bool restartCompleted = true,
     bool preserveEmbyAccountKey = false,
     bool manualMatchHandled = false,
     bool episodeFileSelectionHandled = false,
     bool allowAutomaticRetry = true,
+    bool startPaused = false,
+    Duration? resumeAt,
   }) async {
     final previousReset = _playerResetFuture;
     if (previousReset != null) {
@@ -101,6 +104,19 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
       playbackDetailContext = selected.detailContext;
       mediaLibraryScope = selected.mediaLibraryScope;
       mediaKey = selected.mediaKey;
+    }
+    final recovered = MediaSourceUtils.restoreWebDavProxyPath(videoPath);
+    if (recovered != null) {
+      await WebDAVService.instance.initialize();
+      if (resolutionCancelled()) return;
+      videoPath = MediaSourceUtils.migrateWebDavPath(recovered) ?? recovered;
+      mediaKey = MediaIdentityResolver.forPath(videoPath);
+      historyItem = historyItem?.copyWith(filePath: videoPath, mediaKey: mediaKey);
+      if (historyFilePath != null) {
+        historyFilePath = MediaSourceUtils.restoreWebDavProxyPath(historyFilePath) ??
+            historyFilePath;
+      }
+      actualPlayUrl = null;
     }
     if (actualPlayUrl == null &&
         resolutionContext != null &&
@@ -477,14 +493,6 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
     _episodeId = historyItem?.episodeId; // 保存从历史记录传入的 episodeId
     _animeId = historyItem?.animeId ?? resolvedDetailContext.animeId;
 
-    // 跳过片头：在这里也起一次 AniSkip。
-    // 弹幕加载完成后还会再起一次（那时 duration 就绪，能传 episodeLength
-    // 让服务端过滤片长不符的标注）。这里先起一份是为了兜底——弹幕可能因为
-    // 未登录弹弹play、番剧无弹幕等原因拿不到，而 AniSkip 只依赖 animeId + 集数，
-    // 不该被弹幕拖累。重复调用几乎零成本：_malIdResolved 标志保证只解析一次 ID，
-    // AniSkipService 也有结果缓存。
-    unawaited(fetchAniSkipSegments());
-
     String message = '正在初始化播放器: ${p.basename(videoPath)}';
     if (_animeTitle != null) {
       message = '正在初始化播放器: $_animeTitle $_episodeTitle';
@@ -535,37 +543,8 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
 
       _error = null;
 
-      //debugPrint('2. 重置播放器状态...');
-      // 完全重置播放器
-      final stopWatch = Stopwatch()..start();
-      if (player.state != PlaybackState.stopped) {
-        player.state = PlaybackState.stopped;
-      }
-      // 清除视频资源
-      player.state = PlaybackState.stopped;
-      // MDK 停止时会在当前线程重启系统音频队列；系统音频响应慢时整个界面会在这里卡住，
-      // 随后纹理阶段超时。记下来，免得把它当成播放器自己的问题。
-      if (stopWatch.elapsedMilliseconds > 2000) {
-        debugPrint('[PlayerSetup] 停止上一个媒体用了 ${stopWatch.elapsedMilliseconds}ms（多半是系统音频响应慢）');
-      }
       final bool isMediaKitKernel = player.getPlayerKernelName() == 'Media Kit';
-      if (!isMediaKitKernel) {
-        player.setMedia("", MediaType.video); // 使用空字符串和视频类型清除媒体
-      }
-
-      // 释放旧纹理
-      if (player.textureId.value != null) {
-        // Keep the null check for reading
-        // player.textureId.value = null; // COMMENTED OUT - ValueListenable has no setter
-      }
-      // 等待纹理完全释放
-      await Future.delayed(const Duration(milliseconds: 500));
-      if (superseded()) return;
-      // 重置播放器状态
-      if (!isMediaKitKernel) {
-        player.media = '';
-      }
-      await Future.delayed(const Duration(milliseconds: 100));
+      await player.releaseForMediaChange();
       if (superseded()) return;
       final bool shouldPrewarmPlatformVideoSurface =
           player.prefersPlatformVideoSurface;
@@ -580,33 +559,13 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
       _error = null;
       if (shouldPrewarmPlatformVideoSurface) {
         _setStatus(PlayerStatus.loading, message: '正在初始化播放器...');
-        await Future.delayed(const Duration(milliseconds: 150));
-      } else {
-        // _setStatus(PlayerStatus.idle);
-        // notice:
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+        if (superseded()) return;
       }
 
       //debugPrint('3. 设置媒体源...');
       // 设置媒体源 - 如果提供了播放会话URL则使用它，否则使用videoPath
       String playUrl = resolvedActualPlayUrl ?? videoPath;
-
-      // MediaKit/mpv: 通过audio-add命令在主媒体加载后添加外部音频
-      if (isMediaKitKernel) {
-        if (kDebugMode)
-          debugPrint('[MKA_DEBUG] MediaKit内核: 开始检测外挂音轨, videoPath=$videoPath');
-        final mkaPath =
-            await _audioTrackManager.detectExternalAudioPath(videoPath);
-        if (kDebugMode)
-          debugPrint(
-              '[MKA_DEBUG] MediaKit内核: detectExternalAudioPath 返回 mkaPath=$mkaPath');
-        if (mkaPath != null) {
-          _audioTrackManager.preloadExternalAudioForMediaKit(mkaPath);
-          if (kDebugMode)
-            debugPrint('[MKA_DEBUG] MediaKit内核: 已预加载外部音频: $mkaPath');
-        } else {
-          if (kDebugMode) debugPrint('[MKA_DEBUG] MediaKit内核: 未检测到外挂音轨');
-        }
-      }
 
       // 应用自定义 User-Agent（须在打开媒体前设置；空字符串 = 用内核默认 UA）。
       // 优先用一次性 UA（串流菜单设置，仅本次有效，用后即清），否则用持久 UA。
@@ -684,10 +643,12 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
           'VideoPlayerState: MediaKit媒体就绪，等待${readyStopwatch.elapsedMilliseconds}ms',
         );
       } else {
-        // 其他内核保持原有最多10秒的兼容轮询，不改变其启动体验。
-        // 就绪判定必须等到 paused/playing（MDK prepare 契约），否则打开失败
-        // 的媒体会带着 duration>0 蒙混过关，最终在 updateTexture 上超时并
-        // 触发静默的错误恢复级联（issue #1010）。详见 waitForPlaybackReady。
+        // Some adapters return a permanent format error without throwing.
+        // A stopped decoder with no error still needs the first-frame gate.
+        if (player.state == PlaybackState.stopped) {
+          final detail = player.mediaInfo.specificErrorMessage?.trim();
+          if (detail != null && detail.isNotEmpty) throw FormatException(detail);
+        }
         await waitForPlaybackReady(
           player,
           cancelled: superseded,
@@ -699,6 +660,12 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
       debugPrint('[PlayerSetup] 媒体就绪检查完成 state=${player.state} '
           '进入纹理阶段');
 
+      _audioTrackManager.setCurrentVideoPath(videoPath);
+      unawaited(_audioTrackManager.autoDetectAndLoadExternalAudio(
+        videoPath,
+        cancelled: superseded,
+      ));
+
       //debugPrint('5. 获取视频纹理...');
       // 获取视频纹理
       stage = _SetupStage.texture;
@@ -706,50 +673,46 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
       if (superseded()) return;
       //debugPrint('获取到纹理ID: $textureId');
 
-      // !!!!! 在这里启动或重启UI更新定时器（已包含位置保存功能）!!!!!
-      _startUiUpdateTimer(); // 启动UI更新定时器（已包含位置保存功能）
-      // !!!!! ------------------------------------------- !!!!!
-
-      // MediaKit已经通过真实metadata事件完成放行，无需再增加固定延迟。
-      if (!isMediaKitKernel) {
-        await Future.delayed(const Duration(milliseconds: 200));
-      }
-
-      //debugPrint('6. 分析媒体信息...');
-      // 分析并打印媒体信息，特别是字幕轨道
+      _startUiUpdateTimer();
       if (superseded()) return;
+
       stage = _SetupStage.metadata;
-      MediaInfoHelper.analyzeMediaInfo(player.mediaInfo);
+      final info = player.mediaInfo;
+      MediaInfoHelper.analyzeMediaInfo(info);
 
       // 设置视频宽高比
-      if (player.mediaInfo.video != null &&
-          player.mediaInfo.video!.isNotEmpty) {
-        final videoTrack = player.mediaInfo.video![0];
+      final videoTrack = info.video?.firstOrNull;
+      if (videoTrack != null) {
         if (videoTrack.codec.width > 0 && videoTrack.codec.height > 0) {
           _aspectRatio = videoTrack.codec.width / videoTrack.codec.height;
           debugPrint(
             'VideoPlayerState: 从mediaInfo设置视频宽高比: $_aspectRatio (${videoTrack.codec.width}x${videoTrack.codec.height})',
           );
         } else {
-          // 备用方案：从播放器状态获取视频尺寸
-          debugPrint('VideoPlayerState: mediaInfo中视频尺寸为0，尝试从播放器状态获取');
-          // 延迟获取，因为播放器状态可能还没有准备好
-          Future.delayed(const Duration(milliseconds: 1000), () {
-            // 尝试从播放器的snapshot方法获取视频尺寸
+          // Late metadata or a snapshot may arrive after another episode opens.
+          unawaited(Future<void>.delayed(const Duration(seconds: 1), () async {
+            if (superseded()) return;
             try {
-              player.snapshot().then((frame) {
-                if (frame != null && frame.width > 0 && frame.height > 0) {
-                  _aspectRatio = frame.width / frame.height;
-                  debugPrint(
-                    'VideoPlayerState: 从snapshot设置视频宽高比: $_aspectRatio (${frame.width}x${frame.height})',
-                  );
-                  _notifyListeners(); // 通知UI更新
+              final info = player.mediaInfo.video?.firstOrNull?.codec;
+              if (info != null && info.width > 0 && info.height > 0) {
+                _aspectRatio = info.width / info.height;
+              } else {
+                final frame = await player.snapshot();
+                if (superseded() ||
+                    frame == null ||
+                    frame.width <= 0 ||
+                    frame.height <= 0) {
+                  return;
                 }
-              });
-            } catch (e) {
-              debugPrint('VideoPlayerState: 从snapshot获取视频尺寸失败: $e');
+                _aspectRatio = frame.width / frame.height;
+              }
+              _notifyListeners();
+            } catch (error) {
+              if (!superseded()) {
+                debugPrint('从播放器获取视频尺寸失败: ${error.runtimeType}');
+              }
             }
-          });
+          }));
         }
 
         // 更新当前解码器信息
@@ -773,118 +736,34 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
 
       stage = _SetupStage.subtitles;
       // 优先选择中文相关的字幕轨道，根据程序语言设置决定优先级
-      if (player.mediaInfo.subtitle != null) {
-        final subtitles = player.mediaInfo.subtitle!;
-        int? preferredSubtitleIndex;
-
-        // 定义简体和繁体中文的关键字
-        const simplifiedKeywords = ['简体', '简中', 'chs', 'sc', 'simplified'];
-        const traditionalKeywords = ['繁體', '繁体', 'cht', 'tc', 'traditional'];
-
-        // 获取当前程序语言设置（从设置中读取）
+      final subtitles = player.mediaInfo.subtitle;
+      if (subtitles != null && subtitles.isNotEmpty) {
         bool isTraditionalChinese = false;
         try {
           final prefs = await SharedPreferences.getInstance();
           final languageMode =
               prefs.getString(SettingsKeys.appLanguageMode) ?? 'auto';
-          if (languageMode == 'traditional') {
-            isTraditionalChinese = true;
-          } else if (languageMode == 'auto') {
-            // 如果是自动模式，根据系统语言判断
-            final systemLocale =
-                WidgetsBinding.instance.platformDispatcher.locale;
-            isTraditionalChinese =
-                AppLocaleUtils.isTraditionalChineseLocale(systemLocale);
-          }
+          isTraditionalChinese =
+              AppLocaleUtils.prefersTraditionalChinese(languageMode);
         } catch (e) {
           debugPrint('VideoPlayerState: 获取语言设置失败: $e');
         }
 
         // 根据语言设置决定搜索顺序
-        final primaryKeywords =
-            isTraditionalChinese ? traditionalKeywords : simplifiedKeywords;
-        final secondaryKeywords =
-            isTraditionalChinese ? simplifiedKeywords : traditionalKeywords;
-        final primaryType = isTraditionalChinese ? '繁体' : '简体';
-        final secondaryType = isTraditionalChinese ? '简体' : '繁体';
-
-        // 优先级 1: 查找首选语言的字幕轨道
-        for (var i = 0; i < subtitles.length; i++) {
-          final track = subtitles[i];
-          final fullString = track.toString().toLowerCase();
-          if (primaryKeywords.any((kw) => fullString.contains(kw))) {
-            preferredSubtitleIndex = i;
-            debugPrint(
-              'VideoPlayerState: 自动选择${primaryType}中文字幕: ${track.title ?? fullString}',
-            );
-            break;
-          }
+        if (superseded()) return;
+        final preferred = preferredEmbeddedSubtitleIndex(
+          subtitles,
+          traditional: isTraditionalChinese,
+        );
+        if (preferred != null) {
+          player.activeSubtitleTracks = [preferred];
+          _subtitleManager.updateSubtitleTrackInfo('embedded_subtitle', {
+            'index': preferred,
+            'title': subtitles[preferred].toString(),
+            'isActive': true,
+          });
         }
 
-        // 优先级 2: 如果没有找到首选语言，则查找次选语言的字幕轨道
-        if (preferredSubtitleIndex == null) {
-          for (var i = 0; i < subtitles.length; i++) {
-            final track = subtitles[i];
-            final fullString = track.toString().toLowerCase();
-            if (secondaryKeywords.any((kw) => fullString.contains(kw))) {
-              preferredSubtitleIndex = i;
-              debugPrint(
-                'VideoPlayerState: 自动选择${secondaryType}中文字幕: ${track.title ?? fullString}',
-              );
-              break;
-            }
-          }
-        }
-
-        // 优先级 3: 如果还没有，则查找任何语言代码为中文的轨道 (chi/zho)
-        if (preferredSubtitleIndex == null) {
-          for (var i = 0; i < subtitles.length; i++) {
-            final track = subtitles[i];
-            if (track.language == 'chi' || track.language == 'zho') {
-              preferredSubtitleIndex = i;
-              debugPrint(
-                'VideoPlayerState: 自动选择语言代码为中文的字幕: ${track.title ?? track.toString().toLowerCase()}',
-              );
-              break;
-            }
-          }
-        }
-
-        // 优先级 4: 如果没有找到任何中文轨道，且存在其他有效字幕轨道（非auto/no），则默认选择第一条有效轨道
-        if (preferredSubtitleIndex == null) {
-          for (var i = 0; i < subtitles.length; i++) {
-            final track = subtitles[i];
-            // 排除 auto 和 no 轨道
-            final trackId = track.metadata['id'];
-            if (trackId != 'auto' && trackId != 'no') {
-              preferredSubtitleIndex = i;
-              debugPrint(
-                'VideoPlayerState: 未找到符合条件的中文字幕轨道，默认选择第一条有效字幕: ${track.title ?? track.toString()} (Index: $i)',
-              );
-              break;
-            }
-          }
-        }
-
-        // 如果找到了优先的字幕轨道，就激活它
-        if (preferredSubtitleIndex != null) {
-          player.activeSubtitleTracks = [preferredSubtitleIndex];
-
-          // 更新字幕轨道信息
-          if (player.mediaInfo.subtitle != null &&
-              preferredSubtitleIndex < player.mediaInfo.subtitle!.length) {
-            final track = player.mediaInfo.subtitle![preferredSubtitleIndex];
-            _subtitleManager.updateSubtitleTrackInfo('embedded_subtitle', {
-              'index': preferredSubtitleIndex,
-              'title': track.toString(),
-              'isActive': true,
-            });
-          }
-        } else {
-          debugPrint('VideoPlayerState: 未找到符合条件的中文字幕轨道，将使用播放器默认设置。');
-        }
-
-        // 无论是否有优先字幕轨道，都更新所有字幕轨道信息
         _subtitleManager.updateAllSubtitleTracksInfo();
 
         // 通知字幕轨道变化
@@ -902,6 +781,9 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
 
       final previousSubtitleDelay = subtitleDelaySeconds;
       _duration = Duration(milliseconds: player.mediaInfo.duration);
+      // The path and duration now belong to this video. Start even if it has
+      // no danmaku, without using the duration of the previously opened file.
+      unawaited(fetchAniSkipSegments());
       // Whole-block overlay mode: sync the kernel render switch for the
       // new video and drop the previous video's residue text (polling
       // refills it).
@@ -926,10 +808,11 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
 
       stage = _SetupStage.resume;
       // 获取上次播放位置
-      final lastPosition = await _getVideoPosition(
-        videoPath,
-        restartCompleted: restartCompleted,
-      );
+      final lastPosition = resumeAt?.inMilliseconds ??
+          await _getVideoPosition(
+            videoPath,
+            restartCompleted: restartCompleted,
+          );
       debugPrint(
         'VideoPlayerState: lastPosition for $videoPath = $lastPosition (raw value from _getVideoPosition)',
       );
@@ -1097,131 +980,61 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
             _playbackGeneration == danmakuLoadGeneration;
 
         if (!canContinue()) return;
-        final danmakuAutoLoadSettings = await _resolveDanmakuAutoLoadSettings();
-        if (!canContinue()) return;
-        debugPrint(
-          '[弹幕自动匹配] 启动加载流程: path=$videoPath, '
-          'strategy=${danmakuAutoLoadSettings.strategy.name}, '
-          'skipMatching=${danmakuAutoLoadSettings.skipMatching}, '
-          'existingAnimeId=$_animeId, existingEpisodeId=$_episodeId',
+        final revision = _remoteDanmakuRevision;
+        final settings = await _resolveDanmakuAutoLoadSettings();
+        if (!canContinue() || revision != _remoteDanmakuRevision) return;
+        // The history IDs and titles were already restored when opening this
+        // video. Apply the same source policy for files, Emby and Jellyfin.
+        final episode = _episodeId;
+        final anime = _animeId;
+        final plan = planDanmakuAutoLoad(
+          settings,
+          hasEpisode: episode != null && episode > 0 && anime != null && anime > 0,
+          matchHandled: manualMatchHandled,
         );
 
-        // “跳过弹幕匹配”表示启动时完全跳过弹幕流程。手动搜索只能由用户
-        // 从播放器弹幕菜单主动触发，不能在这里自动弹出。
-        if (danmakuAutoLoadSettings.skipMatching) {
-          _clearDanmakuAutoLoadState();
-          _addStatusMessage('已跳过弹幕匹配');
-          _applyTimelineDanmakuTrackForCurrentVideo();
-          _updateMergedDanmakuList();
-          return;
-        }
-
-        if (manualMatchHandled) {
-          if (_episodeId != null &&
-              _animeId != null &&
-              _episodeId! > 0 &&
-              _animeId! > 0) {
-            try {
-              await loadDanmaku(_episodeId.toString(), _animeId.toString());
-            } catch (e) {
-              if (!canContinue()) return;
+        switch (plan.remote) {
+          case DanmakuRemoteLoad.none:
+            if (settings.skipMatching) {
               _clearDanmakuAutoLoadState();
-              _addStatusMessage('手动匹配的弹幕加载失败');
+              _addStatusMessage('已跳过弹幕匹配');
             }
-          }
-          if (!canContinue()) return;
-          _applyTimelineDanmakuTrackForCurrentVideo();
-          _updateMergedDanmakuList();
-          return;
+            break;
+          case DanmakuRemoteLoad.episode:
+            _addStatusMessage('正在加载已匹配的弹幕...');
+            if (!canContinue() || revision != _remoteDanmakuRevision) return;
+            await loadDanmaku(episode.toString(), anime.toString());
+            break;
+          case DanmakuRemoteLoad.recognize:
+            await _recognizeVideo(
+              videoPath,
+              probePath: resolvedActualPlayUrl,
+            );
+            break;
         }
 
-        // 针对Jellyfin流媒体视频的特殊处理
-        bool jellyfinDanmakuHandled = false;
-        try {
-          // 检查是否是Jellyfin视频并尝试使用historyItem中的IDs直接加载弹幕
-          jellyfinDanmakuHandled = await _checkAndLoadStreamingDanmaku(
-            videoPath,
-            historyItem,
-          );
-        } catch (e) {
-          debugPrint('检查Jellyfin弹幕时出错: $e');
-          // 错误处理时不设置jellyfinDanmakuHandled为true，下面会继续常规处理
-        }
         if (!canContinue()) return;
-
-        // 如果不是Jellyfin视频或者Jellyfin视频没有预设的弹幕IDs，则检查是否有手动匹配的弹幕
-        if (!jellyfinDanmakuHandled) {
-          Future<void> loadRemoteDanmakuForCurrentVideo() async {
-            if (!canContinue()) return;
-            // 检查是否有手动匹配的弹幕ID
-            if (_episodeId != null &&
-                _animeId != null &&
-                _episodeId! > 0 &&
-                _animeId! > 0) {
-              debugPrint(
-                '检测到手动匹配的弹幕ID，直接加载: episodeId=$_episodeId, animeId=$_animeId',
-              );
-              try {
-                _setStatus(PlayerStatus.recognizing, message: '正在加载手动匹配的弹幕...');
-                await loadDanmaku(_episodeId.toString(), _animeId.toString());
-              } catch (e) {
-                if (!canContinue()) return;
-                debugPrint('加载手动匹配的弹幕失败: $e');
-                _clearDanmakuAutoLoadState();
-                _addStatusMessage('手动匹配的弹幕加载失败');
-              }
-            } else {
-              // 没有手动匹配的弹幕ID，使用常规方式识别和加载弹幕
-              try {
-                debugPrint('[弹幕自动匹配] 没有可用的现成 ID，开始远程识别');
-                await _recognizeVideo(
-                  videoPath,
-                  probePath: resolvedActualPlayUrl,
-                );
-              } catch (e) {
-                if (!canContinue()) return;
-                debugPrint('[弹幕自动匹配] 远程识别流程抛出异常: $e');
-                // 设置空弹幕列表，确保播放不受影响
-                _clearDanmakuAutoLoadState();
-                _addStatusMessage('无法连接服务器，跳过加载弹幕');
-              }
-            }
-          }
-
-          switch (danmakuAutoLoadSettings.strategy) {
-            case DanmakuAutoLoadStrategy.remoteAndLocal:
-              await loadRemoteDanmakuForCurrentVideo();
-              if (!canContinue()) return;
+        if (plan.local) {
+          final loaded =
               await _autoDetectAndLoadLocalDanmakuFromVideoDirectory(videoPath);
-              break;
-            case DanmakuAutoLoadStrategy.remote:
-              await loadRemoteDanmakuForCurrentVideo();
-              break;
-            case DanmakuAutoLoadStrategy.local:
-              _clearDanmakuAutoLoadState();
-              final localLoaded =
-                  await _autoDetectAndLoadLocalDanmakuFromVideoDirectory(
-                videoPath,
-              );
-              if (!canContinue()) return;
-              if (!localLoaded) {
-                _addStatusMessage('未找到同名本地弹幕，跳过弹幕');
-              }
-              break;
-            case DanmakuAutoLoadStrategy.manual:
-              break;
+          if (!canContinue()) return;
+          if (!loaded && settings.strategy == DanmakuAutoLoadStrategy.local) {
+            _addStatusMessage('未找到同名本地弹幕');
           }
         }
-
         if (!canContinue()) return;
         // 应用时间轴告知弹幕轨道：避免开关默认开启但轨道未生成导致“无效”
         _applyTimelineDanmakuTrackForCurrentVideo();
-        _updateMergedDanmakuList();
+        if (canContinue()) _danmakuReadyGeneration = danmakuLoadGeneration;
       }
 
-      if (!fastPlaybackStartup || forceDfmDanmakuBeforePlayback) {
+      final restoredDanmaku = _restoreDanmakuForKernelSwap(danmakuSnapshot);
+      if (restoredDanmaku) {
+        await _prebuildGPUDanmakuCharsetIfNeeded();
+      } else if (!fastPlaybackStartup || forceDfmDanmakuBeforePlayback) {
         await loadInitialDanmaku();
       }
+      if (superseded()) return;
 
       final shouldGateDfmStartup = forceDfmDanmakuBeforePlayback &&
           !isNativeDanmakuActive &&
@@ -1260,10 +1073,16 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
       //debugPrint('11. 设置准备就绪状态...');
       // 设置状态为准备就绪
       stage = _SetupStage.ready;
+      final initialRate = effectivePlaybackRate;
+      if (initialRate != 1.0 || player.playbackRate != initialRate) {
+        player.setPlaybackRate(initialRate);
+      }
+      final readyIntent = _playbackIntentGeneration;
       _setStatus(PlayerStatus.ready, message: '准备就绪');
 
       // 新视频加载后应用超分辨率/CRT 等设置（避免播放中切换导致卡顿）
       await applyAnime4KProfileToCurrentPlayer();
+      if (superseded()) return;
       await applyErikaUpscalerModeToCurrentPlayer();
 
       if (_isDisposed || initializationGeneration != _playbackGeneration) {
@@ -1307,31 +1126,36 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
 
       if (superseded()) return;
       //debugPrint('12. 设置最终播放状态 (在可能的横屏切换之后)...');
-      if (lastPosition == 0) {
-        // 从头播放
-        play(); // Call our central play method
-      } else {
-        // 从中间恢复
+      final automaticStart = readyIntent == _playbackIntentGeneration;
+      if (automaticStart && startPaused) {
+        // A paused kernel swap must not start audio or advance the timeline
+        // while loading sidecars, then try to pause several frames later.
         if (player.state == PlaybackState.playing) {
-          // Player is already playing after seek (e.g., underlying engine auto-resumed)
-          _setStatus(
-            PlayerStatus.playing,
-            message: '正在播放 (恢复)',
-          ); // Sync our status
-          _startScreenshotTimer(); // Start timer directly
+          await player.pauseDirectly();
+          if (superseded()) return;
+        }
+        if (readyIntent == _playbackIntentGeneration) {
+          _pausedPlaybackTimeMs = _playbackTimeMs.value;
+          _uiUpdateTicker?.stop();
+          _setStatus(PlayerStatus.paused, message: '已暂停');
+        }
+      } else if (automaticStart) {
+        if (lastPosition > 0 && player.state == PlaybackState.playing) {
+          _setStatus(PlayerStatus.playing, message: '正在播放 (恢复)');
+          _startScreenshotTimer();
         } else {
-          // Player did not auto-play after seek, or was paused. We need to start it.
-          // _status should be 'ready' from earlier _setStatus call in initializePlayer
-          play(); // Call our central play method
+          play();
         }
       }
 
-      if (fastPlaybackStartup && !forceDfmDanmakuBeforePlayback) {
+      final startupIntent = _playbackIntentGeneration;
+      if (!restoredDanmaku && fastPlaybackStartup && !forceDfmDanmakuBeforePlayback) {
         _startBackgroundDanmakuLoading(videoPath, loadInitialDanmaku);
       }
 
       if (!isFullscreen && autoFullscreenEnabled) {
         await toggleFullscreen();
+        if (superseded()) return;
       }
 
       // 尝试自动检测和加载字幕
@@ -1340,56 +1164,38 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
           _currentEmbyTrackSelection!.subtitle.mode ==
               EmbyResolvedTrackMode.followDefault;
       if (!isAndroidContentUri && shouldAutoDetectSubtitle) {
-        await _subtitleManager.autoDetectAndLoadSubtitle(videoPath);
-      }
-
-      // 尝试自动检测和加载同名MKA外部音频
-      // MediaKit已通过audio-add在主媒体加载后添加外部音频，此处仅处理MDK内核
-      _audioTrackManager.setCurrentVideoPath(videoPath);
-      if (!isAndroidContentUri && !isMediaKitKernel) {
-        await _audioTrackManager.autoDetectAndLoadExternalAudio(videoPath);
-      }
-
-      // 不在此处注册热键，由main.dart的_manageHotkeys统一管理
-      debugPrint('[VideoPlayerState] 跳过热键注册，由主页面统一管理');
-
-      // 等待一小段时间确保播放器状态稳定
-      await Future.delayed(const Duration(milliseconds: 300));
-      if (superseded()) return;
-
-      // 应用保存的播放速度设置
-      if (hasVideo && _playbackRate != 1.0) {
-        player.setPlaybackRate(_playbackRate);
-        debugPrint('VideoPlayerState: 应用保存的播放速度设置: ${_playbackRate}x');
-      }
-
-      // 再次检查播放器实际状态并同步 _status
-      if (player.state == PlaybackState.playing) {
-        if (_status != PlayerStatus.playing) {
-          // 如果横屏操作导致状态变化，但最终是播放，则同步
-          _setStatus(PlayerStatus.playing, message: '正在播放 (状态确认)');
-        }
-        //debugPrint('VideoPlayerState: Final check - Player IS PLAYING.');
-      } else {
-        debugPrint(
-          'VideoPlayerState: Final check - Player IS NOT PLAYING. Current _status: $_status, player.state: ${player.state}',
+        await _subtitleManager.autoDetectAndLoadSubtitle(
+          videoPath,
+          waitForCandidates: false,
         );
-        // play() 通过 playDirectly() 异步启动播放器，底层状态转换需要时间。
-        // _status == ready 表示刚完成初始化、play() 已调用但异步结果尚未返回，
-        // 此时 player.state 可能在 paused/ready/stopped 之间，强制暂停会取消
-        // 正在进行的 playDirectly()，导致画面卡在第一帧、时间为 00:00。
-        // 只应在 _status 明确为 playing（即 play() 回调已确认播放在进行）而
-        // player.state 却未反映时才纠正。
-        if (_status == PlayerStatus.playing) {
-          // play() 的 .then() 已触发但底层状态未同步，强制暂停以保持一致
-          player.state = PlaybackState.paused;
-          _setStatus(PlayerStatus.paused, message: '已暂停 (播放失败后同步)');
-          debugPrint(
-            'VideoPlayerState: Corrected to PAUSED (sync after play attempt failed)',
-          );
-        }
-        // _status 为 ready 时：play() 异步尚未完成，不干预，让底层自然过渡到播放。
-        // 若底层最终未进入播放，Ticker 的异常检测会捕获并设置 error 状态。
+        if (superseded()) return;
+      }
+
+      // Wait only for an outstanding native acknowledgement. A controller
+      // with no pending command must not hold up a playlist or kernel swap.
+      final command = _currentPlaybackCommand;
+      if (command != null) {
+        await command.settled.future.timeout(
+          const Duration(milliseconds: 300),
+          onTimeout: () {},
+        );
+      }
+      bool awaitingStart() =>
+          !superseded() &&
+          automaticStart &&
+          !startPaused &&
+          startupIntent == _playbackIntentGeneration &&
+          _currentPlaybackCommand == null &&
+          _status == PlayerStatus.playing &&
+          player.state != PlaybackState.playing;
+      if (awaitingStart()) {
+        // MDK's state event can trail the play call. Reconcile only if
+        // there is still a mismatch after the original grace period.
+        unawaited(Future<void>.delayed(const Duration(milliseconds: 300), () {
+          if (awaitingStart() && !player.buffering.value) {
+            _setStatus(PlayerStatus.paused, message: '已暂停 (播放失败后同步)');
+          }
+        }));
       }
     } catch (e, stack) {
       if (superseded()) return;
@@ -1482,8 +1288,11 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
         resetManualDanmakuOffset: false,
         preserveEmbyAccountKey: preserveEmbyAccountKey,
         manualMatchHandled: manualMatchHandled,
+        danmakuSnapshot: danmakuSnapshot,
         episodeFileSelectionHandled: true,
         allowAutomaticRetry: false,
+        startPaused: startPaused,
+        resumeAt: resumeAt,
       );
     }
   }
@@ -1512,41 +1321,54 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
     Future<void> Function() task,
   ) {
     final generation = _playbackGeneration;
-    unawaited(() async {
-      // Wait until the player reports that playback really started. This also
-      // keeps recognition and network requests behind the first video frame.
-      for (var attempt = 0; attempt < 100; attempt++) {
-        if (_isDisposed ||
-            generation != _playbackGeneration ||
-            _currentVideoPath != videoPath) {
-          return;
-        }
-        if (_status == PlayerStatus.playing) break;
-        await Future<void>.delayed(const Duration(milliseconds: 50));
-      }
-      if (_status != PlayerStatus.playing ||
-          _isDisposed ||
-          generation != _playbackGeneration ||
-          _currentVideoPath != videoPath) {
-        return;
-      }
+    final revision = _remoteDanmakuRevision;
 
+    bool current() =>
+        !_isDisposed &&
+        generation == _playbackGeneration &&
+        _currentVideoPath == videoPath;
+
+    bool cancelled() =>
+        !current() ||
+        revision != _remoteDanmakuRevision ||
+        _status == PlayerStatus.idle ||
+        _status == PlayerStatus.disposed ||
+        _status == PlayerStatus.error;
+
+    Future<void> load() async {
+      if (cancelled()) return;
       _isBackgroundDanmakuLoading = true;
-      _addStatusMessage('已开始播放，正在后台识别视频并加载弹幕');
       try {
-        await task();
-      } catch (e, stackTrace) {
-        debugPrint('后台识别和弹幕加载失败: $e');
+        _addStatusMessage('正在后台加载弹幕');
+        if (!cancelled()) await task();
+      } catch (error, stackTrace) {
+        debugPrint('后台识别和弹幕加载失败: $error');
         debugPrintStack(stackTrace: stackTrace);
       } finally {
-        if (!_isDisposed &&
-            generation == _playbackGeneration &&
-            _currentVideoPath == videoPath) {
+        if (current()) {
           _isBackgroundDanmakuLoading = false;
           _notifyListeners();
         }
       }
-    }());
+    }
+
+    // The first playable frame may intentionally be paused. A slow open
+    // should still load its tracks without a polling timer or fixed cutoff.
+    void whenReady() {
+      if (cancelled()) {
+        removeListener(whenReady);
+        return;
+      }
+      if (_status != PlayerStatus.playing && _status != PlayerStatus.paused) {
+        return;
+      }
+      removeListener(whenReady);
+      // Let the status notification finish before reporting loading progress.
+      unawaited(Future<void>.microtask(load));
+    }
+
+    addListener(whenReady);
+    whenReady();
   }
 
   // 外部字幕自动加载回调处理
@@ -1563,14 +1385,12 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
 
   // 预先计算视频哈希值
   Future<void> _precomputeVideoHash(String path) async {
-    try {
-      //debugPrint('开始计算视频哈希值...');
-      _currentVideoHash = await _calculateFileHash(path);
-      //debugPrint('视频哈希值计算完成: $_currentVideoHash');
-    } catch (e) {
-      //debugPrint('计算视频哈希值失败: $e');
-      // 失败时将哈希值设为null，让后续操作重新计算
-      _currentVideoHash = null;
+    final generation = _playbackGeneration;
+    final hash = await _calculateFileHash(path);
+    if (!_isDisposed &&
+        generation == _playbackGeneration &&
+        path == _currentVideoPath) {
+      _currentVideoHash = hash;
     }
   }
 

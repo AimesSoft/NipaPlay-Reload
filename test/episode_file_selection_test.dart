@@ -107,6 +107,7 @@ void main() {
         mediaKey: 'old-source',
       );
       service = EpisodeFileSelectionService(
+        isAvailable: (_) async => true,
         loadMatches: (animeId, episodeId) async => rows
             .where(
                 (row) => row.animeId == animeId && row.episodeId == episodeId)

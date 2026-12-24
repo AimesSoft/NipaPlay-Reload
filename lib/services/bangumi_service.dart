@@ -15,7 +15,6 @@ class BangumiService {
   static final BangumiService instance = BangumiService._();
   static const String _basePath = '/api/v2';
 
-  static const String _cacheKey = 'dandanplay_shin_cache';
   static const String _detailsCacheKeyPrefix = 'bangumi_detail_';
   static const String backupAnimeDetailKeyPrefix = 'animeDetail:';
   static const String _customBackgroundKeyPrefix = 'bangumi_custom_background_';
@@ -26,7 +25,13 @@ class BangumiService {
       Duration(hours: 6); // 新番缓存时间可以比弹幕长一些
   static const int _maxConcurrentRequests = 3;
 
-  final Map<String, BangumiAnime> _listCache = {};
+  // 同时只有两种筛选模式和两种中文书写形式。旧缓存没有记录筛选条件，
+  // 不能推断它属于哪一种模式。
+  static String _calendarKey(bool filtered, bool traditional) =>
+      'dandanplay_shin_cache_${filtered ? 'filtered' : 'all'}_${traditional ? 'zh_Hant' : 'zh'}';
+
+  final _calendars = <String, _CalendarCache>{};
+  final _calendarRequests = <String, Future<List<BangumiAnime>>>{};
   final LinkedHashMap<int, BangumiAnime> _detailsCache = LinkedHashMap();
   static const int _maxHotDetails = 100;
   final Map<(int, bool), Future<BangumiAnime>> _detailRequests = {};
@@ -41,7 +46,7 @@ class BangumiService {
   void _calendarMoved() => _calendarChanged.add(null);
 
   void _rememberDetail(int id, BangumiAnime anime, DateTime time) {
-    _detailsCache.remove(id);
+    final previous = _detailsCache.remove(id);
     _detailsCache[id] = anime;
     _detailsCacheTime[id] = time;
     while (_detailsCache.length > _maxHotDetails) {
@@ -49,8 +54,8 @@ class BangumiService {
       _detailsCache.remove(oldest);
       _detailsCacheTime.remove(oldest);
     }
-    // Only memory entries are evicted; custom metadata stays persisted on disk.
-    _calendarMoved();
+    // A cache hit only updates recency. Nothing changed in the calendar.
+    if (!identical(previous, anime)) _calendarMoved();
   }
 
   void _refreshMissingTags(int id) {
@@ -75,10 +80,10 @@ class BangumiService {
 
   final Map<int, DateTime> _detailsCacheTime = {};
   bool _isInitialized = false;
-  List<BangumiAnime>? _preloadedAnimes;
   late http.Client _client;
-  final _requestQueue = <_RequestItem>[];
-  bool _isProcessingQueue = false;
+  final _calendarWaiters = Queue<Completer<void>>();
+  final _detailWaiters = Queue<Completer<void>>();
+  int _activeRequests = 0;
 
   @visibleForTesting
   BangumiService.forTesting(http.Client client) : _client = client;
@@ -118,17 +123,37 @@ class BangumiService {
   /// stored: nothing is parsed here (see [CalendarMaterial]).
   Future<CalendarMaterial> calendarMaterial() async {
     final prefs = await SharedPreferences.getInstance();
+    final key = _calendarKey(
+      prefs.getBool('global_filter_adult_content') ?? true,
+      await ChineseConverter.isTraditionalChineseEnvironment(null),
+    );
+    final raw = prefs.getString(key);
+    if (raw == null) return CalendarMaterial();
+
+    final cached = _calendars[key];
+    final memory = <BangumiAnime>[];
     final saved = <int, String>{};
-    for (final key in prefs.getKeys()) {
-      if (!key.startsWith(_detailsCacheKeyPrefix)) continue;
-      final id = int.tryParse(key.substring(_detailsCacheKeyPrefix.length));
-      final text = prefs.getString(key);
-      if (id != null && text != null) saved[id] = text;
+    // A hot calendar already knows which details matter. A cold calendar stays
+    // encoded on this isolate and is decoded by the library worker.
+    final ids = cached != null && cached.raw == raw
+        ? cached.animes.map((anime) => anime.id)
+        : prefs
+            .getKeys()
+            .where((key) => key.startsWith(_detailsCacheKeyPrefix))
+            .map((key) =>
+                int.tryParse(key.substring(_detailsCacheKeyPrefix.length)))
+            .whereType<int>()
+            .followedBy(_detailsCache.keys);
+    for (final id in ids.toSet()) {
+      final detail = _detailsCache[id];
+      if (detail != null) {
+        memory.add(detail);
+      } else {
+        final text = prefs.getString('$_detailsCacheKeyPrefix$id');
+        if (text != null) saved[id] = text;
+      }
     }
-    return CalendarMaterial(
-        cache: prefs.getString(_cacheKey),
-        saved: saved,
-        memory: _detailsCache.values.toList());
+    return CalendarMaterial(cache: raw, saved: saved, memory: memory);
   }
 
   String _customBackgroundKey(int animeId) =>
@@ -149,68 +174,48 @@ class BangumiService {
   }
 
   Future<void> loadData() async {
-    try {
-      //debugPrint('[新番-弹弹play] 开始加载新番数据');
-      final animes = await getCalendar();
-      _preloadedAnimes = animes;
-      //debugPrint('[新番-弹弹play] 加载新番数据完成，数量: ${_preloadedAnimes?.length ?? 0}');
-    } catch (e) {
-      //debugPrint('[新番-弹弹play] 加载数据时出错: ${e.toString()}');
-      rethrow;
-    }
+    await getCalendar();
   }
 
   Future<http.Response> _makeRequest(String url,
-      {int maxRetries = 3, int priority = 0}) async {
-    final completer = Completer<http.Response>();
-    _requestQueue.add(_RequestItem(url, maxRetries, priority, completer));
-    _processQueue();
-    return completer.future;
-  }
-
-  void _processQueue() async {
-    if (_isProcessingQueue || _requestQueue.isEmpty) return;
-    _isProcessingQueue = true;
-
+      {bool calendar = false}) async {
+    if (_activeRequests < _maxConcurrentRequests) {
+      _activeRequests++;
+    } else {
+      final slot = Completer<void>();
+      (calendar ? _calendarWaiters : _detailWaiters).addLast(slot);
+      await slot.future;
+    }
     try {
-      _requestQueue.sort((a, b) => b.priority.compareTo(a.priority));
-
-      while (_requestQueue.isNotEmpty) {
-        final activeRequests = <Future>[];
-        final itemsToRemove = <_RequestItem>[];
-
-        for (var i = 0;
-            i < _maxConcurrentRequests && _requestQueue.isNotEmpty;
-            i++) {
-          final item = _requestQueue.removeAt(0);
-          itemsToRemove.add(item);
-          activeRequests.add(_executeRequest(item));
-        }
-
-        await Future.wait(activeRequests);
-      }
+      return await _executeRequest(Uri.parse(url));
     } finally {
-      _isProcessingQueue = false;
+      // 请求结束后把这一个空位交给下一个等待者，无需等待其他慢请求。
+      final waiting =
+          _calendarWaiters.isNotEmpty ? _calendarWaiters : _detailWaiters;
+      if (waiting.isEmpty) {
+        _activeRequests--;
+      } else {
+        waiting.removeFirst().complete();
+      }
     }
   }
 
-  Future<void> _executeRequest(_RequestItem item) async {
-    int retryCount = 0;
-    while (retryCount < item.maxRetries) {
+  Future<http.Response> _executeRequest(Uri uri) async {
+    const maxAttempts = 3;
+    for (var attempt = 1;; attempt++) {
       try {
         const String appId = DandanplayService.appId;
         final String appSecret = await DandanplayService.getAppSecret();
         final int timestamp =
             (DateTime.now().toUtc().millisecondsSinceEpoch / 1000).round();
 
-        final Uri parsedUri = Uri.parse(item.url);
-        final String apiPath = parsedUri.path;
+        final String apiPath = uri.path;
 
         final String signature = DandanplayService.generateSignature(
             appId, timestamp, apiPath, appSecret);
 
         final response = await _client.get(
-          WebRemoteAccessService.proxyUri(Uri.parse(item.url)),
+          WebRemoteAccessService.proxyUri(uri),
           headers: {
             'Accept': 'application/json',
             'User-Agent': 'NipaPlay/1.0',
@@ -218,189 +223,119 @@ class BangumiService {
             'X-Timestamp': timestamp.toString(),
             'X-Signature': signature,
           },
-        ).timeout(Duration(seconds: 15 + retryCount * 5), onTimeout: () {
+        ).timeout(Duration(seconds: 15 + (attempt - 1) * 5), onTimeout: () {
           throw TimeoutException('请求超时');
         });
 
-        if (response.statusCode == 200) {
-          item.completer.complete(response);
-          return;
-        } else {
-          if (response.bodyBytes.length < 1000) {}
-          throw Exception('HTTP请求失败: ${response.statusCode}');
+        if (response.statusCode == 200 || response.statusCode == 404) {
+          return response;
         }
+        throw Exception('HTTP请求失败: ${response.statusCode}');
+      } on http.DandanplayLoginRequired {
+        rethrow;
       } catch (e) {
-        if (e is http.DandanplayLoginRequired) {
-          item.completer.completeError(e);
-          return;
+        if (attempt >= maxAttempts) {
+          throw Exception('请求失败，已达到最大重试次数: $e');
         }
-        retryCount++;
-        if (retryCount == item.maxRetries) {
-          item.completer.completeError(Exception('请求失败，已达到最大重试次数: $e'));
-          return;
-        }
-        final waitSeconds = retryCount * 2;
-        await Future.delayed(Duration(seconds: waitSeconds));
+        await Future<void>.delayed(Duration(seconds: attempt * 2));
       }
     }
   }
 
-  Future<List<BangumiAnime>> getCalendar(
-      {bool forceRefresh = false, bool filterAdultContent = true}) async {
-    // 优先尝试从缓存加载
-    if (!forceRefresh) {
-      try {
-        final cachedData = await _loadFromCache();
-        if (cachedData != null && cachedData.isNotEmpty) {
-          //debugPrint('[新番-弹弹play] 命中本地缓存，直接返回');
-          _preloadedAnimes = List.from(cachedData);
-          return cachedData;
-        }
-      } catch (e) {
-        //debugPrint('[新番-弹弹play] 读取缓存失败: $e');
-      }
+  Future<List<BangumiAnime>> getCalendar({
+    bool forceRefresh = false,
+    bool filterAdultContent = true,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    final traditional =
+        await ChineseConverter.isTraditionalChineseEnvironment(null);
+    final key = _calendarKey(filterAdultContent, traditional);
+    final cached = _readCalendar(prefs, key);
+    if (!forceRefresh && cached != null && cached.isFresh) {
+      return List.of(cached.animes);
     }
 
-    //debugPrint('[新番-弹弹play] getCalendar - Strategy: Network first, then cache. forceRefresh: $forceRefresh, filterAdultContent: $filterAdultContent');
+    final request = _calendarRequests[key] ??= _fetchCalendar(
+      prefs,
+      key,
+      filterAdultContent: filterAdultContent,
+      traditional: traditional,
+    );
+    try {
+      // 调用方会对列表排序、筛选，分别返回浅拷贝，避免互相改变结果。
+      return List.of(await request);
+    } catch (_) {
+      if (cached == null || cached.animes.isEmpty) rethrow;
+      return List.of(cached.animes);
+    } finally {
+      if (identical(_calendarRequests[key], request)) {
+        _calendarRequests.remove(key);
+      }
+    }
+  }
 
-    // If forceRefresh is true, we definitely skip trying memory cache first before network.
-    // However, the new strategy is always network first unless network fails.
-
+  Future<List<BangumiAnime>> _fetchCalendar(
+    SharedPreferences prefs,
+    String key, {
+    required bool filterAdultContent,
+    required bool traditional,
+  }) async {
     final baseUrl = await DandanplayService.getApiBaseUrl();
-    final apiUrl =
-        '$baseUrl$_basePath/bangumi/shin?filterAdultContent=$filterAdultContent';
-    //debugPrint('[新番-弹弹play] Attempting to fetch from API: $apiUrl');
-
-    try {
-      final response = await _makeRequest(apiUrl,
-          priority: 1); // Higher priority for user-facing calendar
-      //debugPrint('[新番-弹弹play] API response: Status=${response.statusCode}, Length=${response.bodyBytes.length}');
-
-      if (response.statusCode == 200) {
-        final Map<String, dynamic> decodedResponse =
-            json.decode(utf8.decode(response.bodyBytes));
-        if (decodedResponse['success'] == true &&
-            decodedResponse['bangumiList'] != null) {
-          final List<dynamic> data = decodedResponse['bangumiList'];
-          //debugPrint('[新番-弹弹play] Parsed ${data.length} animes from API.');
-
-          if (data.isNotEmpty) {
-            try {
-              final firstAnimeRawJson = json.encode(data[0]);
-              //debugPrint('[新番-弹弹play] Raw JSON of the first anime from API: $firstAnimeRawJson');
-            } catch (e) {
-              //debugPrint('[新番-弹弹play] Error encoding first anime raw JSON from API: $e');
-            }
-          }
-
-          final List<BangumiAnime> animes = [];
-          _listCache
-              .clear(); // Clear old memory list cache before populating with new data
-          for (var animeData in data) {
-            try {
-              var anime = BangumiAnime.fromDandanplayIntro(
-                  animeData as Map<String, dynamic>);
-              // 转换为繁体中文（如果需要）
-              anime = await ChineseConverter.convertAnime(anime);
-              _listCache[anime.id.toString()] = anime; // Update memory cache
-              animes.add(anime);
-            } catch (e) {
-              //debugPrint('[新番-弹弹play] Error parsing single anime (Intro) from API: ${e.toString()}, Data: $animeData');
-              continue;
-            }
-          }
-
-          // Update preloaded animes as well, as this is the latest data now.
-          _preloadedAnimes = List.from(animes);
-          //debugPrint('[新番-弹弹play] Successfully fetched and cached ${animes.length} animes from API.');
-
-          // Asynchronously save to disk cache. No need to await this for returning data to UI.
-          _saveToCache(animes).then((_) {
-            //debugPrint('[新番-弹弹play] Disk cache updated in background after API fetch.');
-          }).catchError((e) {
-            //debugPrint('[新番-弹弹play] Error updating disk cache in background: $e');
-          });
-
-          return animes;
-        } else {
-          //debugPrint('[新番-弹弹play] API request successful but response format invalid or success is false: ${decodedResponse['errorMessage']}');
-          throw Exception(
-              'Failed to load shin bangumi from API: ${decodedResponse['errorMessage'] ?? 'Unknown API error'}');
-        }
-      } else {
-        //debugPrint('[新番-弹弹play] API request failed with HTTP ${response.statusCode}. Will try cache.');
-        // Throw an exception to be caught by the outer try-catch, which will then try cache.
-        throw Exception('API request failed: ${response.statusCode}');
-      }
-    } catch (e) {
-      //debugPrint('[新番-弹弹play] Error fetching from API: ${e.toString()}. Attempting to load from cache...');
-
-      // API fetch failed, try to load from SharedPreferences cache
-      // We don't need to check _preloadedAnimes or _listCache here because if API failed,
-      // we want to provide at least some data if available in disk cache.
-      final cachedData = await _loadFromCache();
-      if (cachedData != null && cachedData.isNotEmpty) {
-        //debugPrint('[新番-弹弹play] Successfully loaded ${cachedData.length} animes from disk cache as fallback.');
-        // Populate memory caches if we are returning disk-cached data
-        _listCache.clear();
-        for (var anime in cachedData) {
-          _listCache[anime.id.toString()] = anime;
-        }
-        _preloadedAnimes = List.from(cachedData);
-        return cachedData;
-      } else {
-        //debugPrint('[新番-弹弹play] Failed to load from API and no valid disk cache found. Rethrowing error.');
-        rethrow; // Rethrow the original error if cache is also unavailable
+    final response = await _makeRequest(
+      '$baseUrl$_basePath/bangumi/shin?filterAdultContent=$filterAdultContent',
+      calendar: true,
+    );
+    if (response.statusCode != 200) {
+      throw Exception('新番日历请求失败: ${response.statusCode}');
+    }
+    final decoded = json.decode(utf8.decode(response.bodyBytes)) as Map;
+    final data = decoded['bangumiList'];
+    if (decoded['success'] != true || data is! List) {
+      throw Exception(
+          'Failed to load shin bangumi from API: ${decoded['errorMessage'] ?? 'Unknown API error'}');
+    }
+    final animes = <BangumiAnime>[];
+    for (final row in data.whereType<Map<String, dynamic>>()) {
+      try {
+        final anime = BangumiAnime.fromDandanplayIntro(row);
+        if (filterAdultContent && anime.isNSFW == true) continue;
+        animes.add(traditional
+            ? await ChineseConverter.convertAnime(anime, isTraditional: true)
+            : anime);
+      } catch (_) {
+        // Ignore an individual malformed row without discarding the calendar.
       }
     }
-  }
 
-  Future<void> _saveToCache(List<BangumiAnime> animes) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
     try {
-      //debugPrint('[新番-弹弹play] 保存数据到本地缓存...');
-      final prefs = await SharedPreferences.getInstance();
-      final data = {
-        'timestamp': DateTime.now().millisecondsSinceEpoch,
-        'animes': animes.map((a) => a.toJson()).toList(),
-      };
-      await prefs.setString(_cacheKey, json.encode(data));
+      final raw = jsonEncode({
+        'timestamp': now,
+        'animes': animes.map((anime) => anime.toJson()).toList(),
+      });
+      _calendars[key] = _CalendarCache(raw, now, animes);
+      await prefs.setString(key, raw);
       _calendarMoved();
-      //debugPrint('[新番-弹弹play] 数据已保存到本地存储 (key: $_cacheKey)');
-    } catch (e) {
-      //debugPrint('[新番-弹弹play] 保存到本地存储时出错: ${e.toString()}');
+    } catch (error) {
+      debugPrint('新番日历缓存写入失败: $error');
     }
+    return animes;
   }
 
-  Future<List<BangumiAnime>?> _loadFromCache() async {
+  _CalendarCache? _readCalendar(SharedPreferences prefs, String key) {
     try {
-      //debugPrint('[新番-弹弹play] 尝试从本地缓存加载数据 (key: $_cacheKey)...');
-      final prefs = await SharedPreferences.getInstance();
-      final String? cachedString = prefs.getString(_cacheKey);
-      if (cachedString != null) {
-        final data = json.decode(cachedString);
-        final timestamp = data['timestamp'] as int;
-        final now = DateTime.now().millisecondsSinceEpoch;
-        //debugPrint('[新番-弹弹play] 本地缓存时间戳: $timestamp, 当前: $now');
-        if (now - timestamp <= _defaultCacheDuration.inMilliseconds) {
-          final List<dynamic> animesData = data['animes'];
-          final animes = animesData
-              .map((d) => BangumiAnime.fromJson(d as Map<String, dynamic>))
-              .toList();
-          for (var anime in animes) {
-            _listCache[anime.id.toString()] = anime;
-          }
-          //debugPrint('[新番-弹弹play] 从本地存储加载了 ${animes.length} 个番剧');
-          return animes;
-        } else {
-          //debugPrint('[新番-弹弹play] 缓存已过期');
-          await prefs.remove(_cacheKey);
-          return null;
-        }
-      }
-      //debugPrint('[新番-弹弹play] 没有找到缓存数据');
-      return null;
-    } catch (e) {
-      //debugPrint('[新番-弹弹play] 加载缓存数据时出错: ${e.toString()}');
+      final raw = prefs.getString(key);
+      if (raw == null) return null;
+      final memory = _calendars[key];
+      if (memory != null && memory.raw == raw) return memory;
+      final data = jsonDecode(raw) as Map;
+      final rows = data['animes'] as List;
+      final animes = rows
+          .map((row) => BangumiAnime.fromJson(row as Map<String, dynamic>))
+          .toList();
+      return _calendars[key] =
+          _CalendarCache(raw, data['timestamp'] as int, animes);
+    } catch (_) {
       return null;
     }
   }
@@ -502,7 +437,8 @@ class BangumiService {
           }
 
           // 转换为繁体中文（如果需要）
-          anime = await ChineseConverter.convertAnime(anime);
+          anime = await ChineseConverter.convertAnime(anime,
+              isTraditional: isTraditional);
           // 用户背景是本地元数据，API 刷新不能覆盖它。
           anime = await _mergeCustomBackground(anime);
 
@@ -513,8 +449,6 @@ class BangumiService {
           }
           // 更新内存缓存
           _rememberDetail(animeId, anime, DateTime.now());
-          final cacheDuration = _getCacheDurationForAnime(animeId);
-          //debugPrint('[番剧服务] 成功从API获取番剧 $animeId 的详情并缓存到内存 (缓存时间: ${cacheDuration.inHours}小时)');
 
           // 异步保存到磁盘缓存
           _saveDetailToCache(animeId, anime).then((_) {
@@ -552,7 +486,6 @@ class BangumiService {
       final detailsKeys =
           keys.where((key) => key.startsWith(_detailsCacheKeyPrefix)).toList();
       final now = DateTime.now().millisecondsSinceEpoch;
-      int removedCount = 0;
 
       for (var key in detailsKeys) {
         try {
@@ -579,7 +512,6 @@ class BangumiService {
               await _persistCustomBackgroundIfPresent(anime);
               if (anime?.backgroundImageUrl?.trim().isNotEmpty != true) {
                 await prefs.remove(key);
-                removedCount++;
               }
             }
           }
@@ -588,8 +520,6 @@ class BangumiService {
           continue;
         }
       }
-
-      //debugPrint('[番剧服务] 清理了 $removedCount 条过期的番剧详情缓存');
 
       // 同时清理内存缓存
       final expiredIds = <int>[];
@@ -629,8 +559,6 @@ class BangumiService {
       final cacheKey = '$_detailsCacheKeyPrefix$animeId';
       await prefs.setString(cacheKey, json.encode(data));
       _calendarMoved();
-      final cacheDuration = _getCacheDurationForAnime(animeId);
-      ////debugPrint('[番剧服务] 番剧 $animeId 详情已保存到磁盘缓存 (缓存时间: ${cacheDuration.inHours}小时)');
     } catch (e) {
       //debugPrint('[番剧服务] 保存番剧详情到磁盘缓存失败: $e');
     }
@@ -694,50 +622,18 @@ class BangumiService {
   // 预加载常用的番剧数据，用于页面预热
   Future<void> preloadCommonData() async {
     try {
-      //debugPrint('[番剧服务] 开始预加载常用番剧数据');
-
-      // 尝试加载番剧日历数据
-      if (_preloadedAnimes == null) {
-        await loadData();
+      final calendar = await getCalendar();
+      for (final anime in calendar.take(5)) {
+        if (_detailsCache.containsKey(anime.id)) continue;
+        // 预加载失败时由详情页按需重试。
+        getAnimeDetails(anime.id).ignore();
+        await Future<void>.delayed(const Duration(milliseconds: 100));
       }
-
-      // 如果前两天查看过番剧详情，预加载它们
-      await _preloadRecentPopularAnimes();
-
-      //debugPrint('[番剧服务] 常用番剧数据预加载完成');
-    } catch (e) {
-      //debugPrint('[番剧服务] 预加载常用番剧数据失败: $e');
+    } catch (_) {
+      // 日历预加载不阻塞页面打开。
     }
   }
 
-  // 预加载最近流行的动画
-  Future<void> _preloadRecentPopularAnimes() async {
-    try {
-      // 这里可以根据实际需求预加载某些特定类别或热门的番剧
-      // 比如每季度新番、高分作品等
-      // 为了演示，我们这里只预加载日历中的前5个番剧详情
-      if (_preloadedAnimes != null && _preloadedAnimes!.isNotEmpty) {
-        final animesToPreload = _preloadedAnimes!.take(5).toList();
-
-        for (final anime in animesToPreload) {
-          if (!_detailsCache.containsKey(anime.id)) {
-            // 异步加载，不等待完成
-            getAnimeDetails(anime.id).catchError((e) {
-              // 忽略预加载错误
-              //debugPrint('[番剧服务] 预加载番剧 ${anime.id} 详情失败: $e');
-            });
-
-            // 短暂延迟以避免并发请求过多
-            await Future.delayed(const Duration(milliseconds: 100));
-          }
-        }
-      }
-    } catch (e) {
-      //debugPrint('[番剧服务] 预加载热门番剧失败: $e');
-    }
-  }
-
-  // 检查是否已经缓存了番剧详情
   Future<bool> hasCachedAnimeDetails(int animeId) async {
     // 检查内存缓存
     if (_detailsCache.containsKey(animeId)) {
@@ -876,11 +772,16 @@ class BangumiService {
   }
 }
 
-class _RequestItem {
-  final String url;
-  final int maxRetries;
-  final int priority;
-  final Completer<http.Response> completer;
+class _CalendarCache {
+  const _CalendarCache(this.raw, this.timestamp, this.animes);
 
-  _RequestItem(this.url, this.maxRetries, this.priority, this.completer);
+  final String raw;
+  final int timestamp;
+  final List<BangumiAnime> animes;
+
+  bool get isFresh {
+    final age = DateTime.now().millisecondsSinceEpoch - timestamp;
+    return age >= 0 &&
+        age <= BangumiService._defaultCacheDuration.inMilliseconds;
+  }
 }

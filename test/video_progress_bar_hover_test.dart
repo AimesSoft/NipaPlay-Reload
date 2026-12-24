@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -18,11 +19,31 @@ class _VideoState extends Fake implements VideoPlayerState {
   bool get isTimelinePreviewAvailable => false;
 }
 
+class _PreviewState extends _VideoState {
+  @override
+  int timelinePreviewRevision = 1;
+  @override
+  bool get isTimelinePreviewAvailable => true;
+  final pending = <Completer<String?>>[];
+  @override
+  int getTimelinePreviewBucket(Duration time) => time.inSeconds ~/ 5 * 5000;
+  @override
+  Future<String?> getTimelinePreview(Duration time) {
+    final result = Completer<String?>();
+    pending.add(result);
+    return result.future;
+  }
+}
+
 String _formatTime(Duration time) =>
     '${(time.inSeconds ~/ 60).toString().padLeft(2, '0')}:'
     '${(time.inSeconds % 60).toString().padLeft(2, '0')}';
 
-Future<Rect> _mountBar(WidgetTester tester, {double textScale = 1}) async {
+Future<Rect> _mountBar(WidgetTester tester,
+    {double textScale = 1,
+    VideoPlayerState? videoState,
+    double width = 400,
+    Alignment alignment = Alignment.center}) async {
   await tester.pumpWidget(MaterialApp(
     builder: (context, child) => MediaQuery(
       data: MediaQuery.of(context)
@@ -30,11 +51,12 @@ Future<Rect> _mountBar(WidgetTester tester, {double textScale = 1}) async {
       child: child!,
     ),
     home: Scaffold(
-      body: Center(
+      body: Align(
+        alignment: alignment,
         child: SizedBox(
-          width: 400,
+          width: width,
           child: VideoProgressBar(
-            videoState: _VideoState(),
+            videoState: videoState ?? _VideoState(),
             hoverTime: null,
             isDragging: false,
             onPositionUpdate: (_) {},
@@ -97,4 +119,71 @@ void main() {
     await mouse.removePointer();
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets(
+      'moving inside one bucket keeps the latest time while a frame is pending',
+      (tester) async {
+    final state = _PreviewState();
+    final rect = await _mountBar(tester, videoState: state);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: rect.topLeft - const Offset(20, 20));
+    await mouse.moveTo(rect.center);
+    await mouse.moveTo(rect.center + const Offset(0.1, 0));
+    await tester.pump(const Duration(milliseconds: 125));
+    expect(state.pending, hasLength(1));
+    await mouse.moveTo(rect.center + const Offset(10.1, 0));
+    await tester.pump();
+    expect(find.text('01:03'), findsOneWidget);
+    state.pending.first.complete(null);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(find.text('01:03'), findsOneWidget);
+    expect(state.pending, hasLength(1));
+    await mouse.removePointer();
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('continuous motion in one bucket does not starve the preview',
+      (tester) async {
+    final state = _PreviewState();
+    final rect = await _mountBar(tester, videoState: state);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: rect.topLeft - const Offset(20, 20));
+    await mouse.moveTo(rect.center);
+    for (var i = 1; i < 9; i++) {
+      await mouse.moveTo(rect.center + Offset(i.toDouble(), 0));
+      await tester.pump(const Duration(milliseconds: 30));
+    }
+    expect(state.pending, hasLength(1));
+    await mouse.moveTo(rect.topLeft - const Offset(20, 20));
+    await tester.pump();
+    state.pending.single.complete(null);
+    await tester.pump();
+    expect(find.byType(PlayerOverlaySurface), findsNothing);
+    await mouse.removePointer();
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final alignment in [Alignment.topCenter, Alignment.bottomCenter]) {
+    testWidgets(
+        'time bubble stays inside the player at both edges of $alignment',
+        (tester) async {
+      final rect = await _mountBar(tester,
+          width: 800, alignment: alignment, textScale: 2);
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: const Offset(400, 250));
+      for (final x in [1.0, 799.0]) {
+        await mouse.moveTo(Offset(x, rect.center.dy));
+        await mouse.moveTo(Offset(x + 0.1, rect.center.dy));
+        await tester.pump();
+        final bounds = tester.getRect(find.byType(PlayerOverlaySurface));
+        expect(bounds.left, greaterThanOrEqualTo(0));
+        expect(bounds.top, greaterThanOrEqualTo(0));
+        expect(bounds.right, lessThanOrEqualTo(800));
+        expect(bounds.bottom, lessThanOrEqualTo(600));
+      }
+      await mouse.removePointer();
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 }

@@ -65,6 +65,13 @@ final class ArtworkCache {
       "WHERE b.entity_id=? AND b.status='accepted' AND b.relation IN ('exact','contains') ORDER BY CASE o.provider WHEN 'tmdb' THEN 0 WHEN 'bangumi' THEN 1 ELSE 2 END,o.id",
       [id]);
 
+  Future<Map<String, JsonMap>> _catalogueArtwork() async => {
+        for (final row in await media.store.database.query('ui_cache',
+            columns: ['id', 'fingerprint', 'payload'],
+            where: "id GLOB 'artwork:*'"))
+          row['id'] as String: row
+      };
+
   Future<void> _snapshot(JsonMap object, JsonMap fields, String url) async {
     final now = DateTime.now().toUtc().toIso8601String();
     await media.store.database.insert('media_snapshots', {
@@ -96,9 +103,7 @@ final class ArtworkCache {
   }
 
   Future<JsonMap> _load(String id, LibraryReads? reads) async {
-    final identities =
-        await (reads?.once(('artwork identities', id), () => _identities(id)) ??
-            _identities(id));
+    final identities = reads?.artworkIdentities(id) ?? await _identities(id);
     final tmdb = identities.where((o) => o['provider'] == 'tmdb').firstOrNull;
     final metadata =
         await (reads?.metadata(id) ?? media.store.mergedMetadata(id));
@@ -111,10 +116,13 @@ final class ArtworkCache {
         fields['artwork.$kind']
     ]);
     final cacheId = 'artwork:$id';
-    final saved = await media.store.database.query('ui_cache',
-        where: 'id=? AND fingerprint=?', whereArgs: [cacheId, fingerprint]);
-    if (saved.isNotEmpty) {
-      final result = decodeMediaJson(saved.single['payload']);
+    final saved = reads == null
+        ? (await media.store.database.query('ui_cache',
+                where: 'id=?', whereArgs: [cacheId]))
+            .firstOrNull
+        : (await reads.once('artwork cache', _catalogueArtwork))[cacheId];
+    if (saved != null && saved['fingerprint'] == fingerprint) {
+      final result = decodeMediaJson(saved['payload']);
       if (await _filesExist(result)) return result;
     }
     var urls = fields['artworkUrls'] is Map

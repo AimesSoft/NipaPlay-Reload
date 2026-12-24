@@ -54,7 +54,7 @@ class _NextFileOpenHostState extends State<NextFileOpenHost> {
   }
 
   void _enqueue(String path) {
-    _requests = _requests.then((_) async {
+    _requests = _requests.then<void>((_) async {
       if (!mounted) return;
       final open = widget.openFile;
       if (open != null) {

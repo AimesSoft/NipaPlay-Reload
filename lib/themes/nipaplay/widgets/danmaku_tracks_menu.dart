@@ -34,6 +34,10 @@ class _DanmakuTracksMenuState extends State<DanmakuTracksMenu> {
     // 为了避免“控件消失就加载失败”，提前拿到 videoState，后续不再依赖 context/provider。
     final videoState = Provider.of<VideoPlayerState>(context, listen: false);
     final initialVideoPath = videoState.currentVideoPath;
+    final generation = videoState.playbackGeneration;
+    bool current() => !videoState.isDisposed &&
+        videoState.currentVideoPath == initialVideoPath &&
+        videoState.playbackGeneration == generation;
 
     if (mounted) {
       setState(() {
@@ -51,37 +55,13 @@ class _DanmakuTracksMenuState extends State<DanmakuTracksMenu> {
       );
 
       // 用户取消选择
-      if (file == null) return;
-
-      if (videoState.isDisposed ||
-          videoState.currentVideoPath != initialVideoPath) {
-        debugPrint('视频已切换或播放器已销毁，取消加载本地弹幕');
-        return;
-      }
-
-      final jsonData = await readLocalDanmakuFile(file);
-      final comments = jsonData['comments'] as List;
-
-      final localTrackCount = videoState.danmakuTracks.values
-          .where((track) => track['source'] == 'local')
-          .length;
-      final trackName = '本地弹幕${localTrackCount + 1}';
-
-      // 添加弹幕轨道
-      if (videoState.isDisposed ||
-          videoState.currentVideoPath != initialVideoPath) {
-        debugPrint('视频已切换或播放器已销毁，取消加载本地弹幕');
-        return;
-      }
-      await videoState.loadDanmakuFromLocal(jsonData, trackName: trackName);
-
-      if (mounted) {
-        BlurSnackBar.show(context, '弹幕轨道添加成功，共${comments.length}条弹幕');
-      }
+      if (file == null || !current()) return;
+      final installed = await videoState.importLocalDanmakuFile(file);
+      if (installed == null || !current() || !mounted) return;
+      final message = '已添加${installed.name}，共${installed.count}条弹幕';
+      BlurSnackBar.show(context, message);
     } catch (e) {
-      if (mounted) {
-        BlurSnackBar.show(context, '加载弹幕文件失败: $e');
-      }
+      if (current() && mounted) BlurSnackBar.show(context, '加载弹幕文件失败：$e');
     } finally {
       if (mounted) {
         setState(() => _isLoadingLocalDanmaku = false);

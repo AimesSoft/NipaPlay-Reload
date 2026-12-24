@@ -13,13 +13,16 @@ import 'package:nipaplay/services/plugin_playback_service.dart';
 import 'package:nipaplay/plugins/url_resolver.dart';
 import 'video_aspect_geometry.dart';
 import 'video_frame_image.dart';
+import 'timeline_preview_session.dart';
+import 'font_library.dart';
+import 'file_hash.dart' show computeFileHeadMd5;
 import 'screenshot_encoding.dart';
 
 import 'package:nipaplay/utils/local_danmaku_file.dart';
 import 'package:nipaplay/utils/local_danmaku_match.dart';
 import 'package:nipaplay/utils/danmaku_track_timing.dart';
-import 'package:nipaplay/utils/danmaku_source_merge.dart';
-import 'package:nipaplay/utils/dandanplay_comments.dart';
+import 'package:nipaplay/utils/danmaku_track_merge.dart';
+import 'package:nipaplay/services/dandanplay_comment_loader.dart';
 import 'package:nipaplay/utils/danmaku_track_registry.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
@@ -30,6 +33,7 @@ import 'package:nipaplay/utils/danmaku/style.dart';
 // import 'package:fvp/mdk.dart';  // Commented out
 import '../player_abstraction/player_abstraction.dart'; // <-- NEW IMPORT
 import '../player_abstraction/hwdec_type.dart';
+import '../player_abstraction/subtitle_track_selection.dart';
 import '../player_abstraction/player_factory.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:nipaplay/security/credential_store.dart';
@@ -41,6 +45,7 @@ import 'package:universal_html/html.dart' as web_html;
 // Added import for subtitle parser
 import 'dart:io';
 import 'dart:async';
+import 'dart:collection';
 import 'dart:ui' as ui;
 import 'package:nipaplay/utils/storage_service.dart';
 import 'package:nipaplay/utils/player_event_log.dart';
@@ -80,7 +85,6 @@ import 'package:nipaplay/services/player_remote_control_bridge.dart';
 import 'package:nipaplay/services/playback_service.dart';
 import 'package:nipaplay/services/episode_file_selection_service.dart';
 import 'media_info_helper.dart';
-import 'package:nipaplay/services/danmaku_cache_manager.dart';
 import 'package:nipaplay/models/watch_history_model.dart';
 import 'package:nipaplay/utils/playback_resume_policy.dart';
 import 'package:nipaplay/models/jellyfin_transcode_settings.dart';
@@ -113,9 +117,9 @@ import 'package:nipaplay/services/photo_library_service.dart';
 import 'package:provider/provider.dart';
 import '../providers/watch_history_provider.dart';
 import '../providers/settings_provider.dart';
-import 'danmaku_parser.dart';
+import 'danmaku_block_rules.dart';
+import 'package:file_selector/file_selector.dart' show XFile;
 import 'danmaku_xml_utils.dart';
-import 'package:nipaplay/cpp_native/bindings/danmaku_parser.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:screen_brightness/screen_brightness.dart'; // Added screen_brightness
 import 'package:nipaplay/themes/nipaplay/widgets/brightness_indicator.dart'; // Added import for BrightnessIndicator widget
@@ -297,29 +301,6 @@ extension ScreenshotSaveTargetDisplay on ScreenshotSaveTarget {
   }
 }
 
-class _VideoDimensionSnapshot {
-  final int? srcWidth;
-  final int? srcHeight;
-  final int? displayWidth;
-  final int? displayHeight;
-
-  const _VideoDimensionSnapshot({
-    required this.srcWidth,
-    required this.srcHeight,
-    required this.displayWidth,
-    required this.displayHeight,
-  });
-
-  bool get hasSource =>
-      srcWidth != null && srcWidth! > 0 && srcHeight != null && srcHeight! > 0;
-
-  bool get hasDisplay =>
-      displayWidth != null &&
-      displayWidth! > 0 &&
-      displayHeight != null &&
-      displayHeight! > 0;
-}
-
 class VideoPlayerState extends ChangeNotifier implements WindowListener {
   Future<bool> Function(String path)? nextLocalDanmakuLoader;
   Future<bool> Function(String path)? get nextSubtitleLoader => _subtitleManager.nextSubtitleLoader;
@@ -330,19 +311,49 @@ class VideoPlayerState extends ChangeNotifier implements WindowListener {
   late Player _player;
   ValueListenable<bool>? _playerBuffering;
   Listenable? _subtitleTrackChanges;
+  Listenable? _audioTrackChanges;
+  StreamSubscription<Duration>? _durationChanges;
 
   Player get player => _player;
   set player(Player value) {
     _playerBuffering?.removeListener(_onPlayerBufferingChanged);
     _subtitleTrackChanges?.removeListener(_onPlayerSubtitleTrackChanged);
+    _audioTrackChanges?.removeListener(_notifyListeners);
+    unawaited(_durationChanges?.cancel());
     if (!identical(value, _erikaPlayerToConfigure)) {
       _erikaPlayerToConfigure = null;
     }
+    _seekStepFrameRateEstimate = null;
     _player = value;
     _playerBuffering = value.buffering;
     _playerBuffering!.addListener(_onPlayerBufferingChanged);
     _subtitleTrackChanges = value.subtitleTrackChanges;
     _subtitleTrackChanges?.addListener(_onPlayerSubtitleTrackChanged);
+    _audioTrackChanges = value.audioTrackChanges;
+    _audioTrackChanges?.addListener(_notifyListeners);
+    _durationChanges = value.durationChanges?.listen((duration) {
+      if (_isDisposed || !identical(value, player)) return;
+      // During playback the ticker reads duration and position together.
+      if ((_status == PlayerStatus.ready || _status == PlayerStatus.paused) &&
+          _updatePlaybackDuration(duration.inMilliseconds)) {
+        _notifyListeners();
+      }
+    });
+  }
+
+  bool _updatePlaybackDuration(int milliseconds) {
+    if (milliseconds <= 0 || milliseconds == _duration.inMilliseconds) {
+      return false;
+    }
+    final previousDelay = subtitleDelaySeconds;
+    final firstDuration = _duration <= Duration.zero;
+    _duration = Duration(milliseconds: milliseconds);
+    if (firstDuration) _refreshProvisionalSegments();
+    _progress = _position.inMilliseconds / milliseconds;
+    if ((previousDelay - subtitleDelaySeconds).abs() >= 0.0001) {
+      unawaited(applySubtitleStylePreference());
+    }
+    return true;
   }
 
   void _onPlayerSubtitleTrackChanged() {
@@ -353,7 +364,20 @@ class VideoPlayerState extends ChangeNotifier implements WindowListener {
 
   bool get isBuffering => player.isBuffering;
   bool get isTimelinePreviewAvailable =>
-      _timelinePreviewEnabled && _timelinePreviewSupported;
+      _timelinePreviewEnabled && _timelinePreviewSession != null;
+  int get timelinePreviewRevision => _timelinePreviewSessionId;
+
+  int? getTimelinePreviewBucket(Duration time) {
+    if (!isTimelinePreviewAvailable) return null;
+    return TimelinePreviewSession.bucketFor(time, _duration);
+  }
+
+  Future<String?> getTimelinePreview(Duration time) async {
+    final bucket = getTimelinePreviewBucket(time);
+    if (bucket == null) return null;
+    return _timelinePreviewSession?.at(bucket);
+  }
+
   int _dfmClockRevision = 0;
   int get dfmClockRevision => _dfmClockRevision;
 
@@ -390,6 +414,8 @@ class VideoPlayerState extends ChangeNotifier implements WindowListener {
   PlayableItem? _lastPlaybackRequest;
   PlayableItem? get lastPlaybackRequest => _lastPlaybackRequest;
   int _playbackIntentGeneration = 0;
+  _PlaybackCommand? _pendingPlaybackCommand;
+  int? _openingDanmakuDialogGeneration;
   int _dfmStartupGateToken = 0;
   Completer<void>? _dfmStartupGateCompleter;
   bool _isDfmStartupGatePending = false;
@@ -467,8 +493,6 @@ class VideoPlayerState extends ChangeNotifier implements WindowListener {
   Duration _duration = Duration.zero;
   Duration _position = Duration.zero;
   int _bufferedPositionMs = 0;
-  // MKV 章节当前索引（-1=无章节/首章前；由 VideoPlayerStateChapters 维护）
-  int _currentChapterIndex = -1;
   // 跳过片头 / 片尾：按区间类型分槽存放的生效区间（由 VideoPlayerStateSkipSegments 维护）。
   //
   // 必须是「分槽」而不是单个字段：AniSkip 一次会同时给出 OP 和 ED 两段，
@@ -544,6 +568,7 @@ int _exactEndStreak = 0;
   bool _controlsVisibilityLocked = false;
   bool _isSeeking = false;
   int _seekRevision = 0;
+  _FrameSteps? _frameSteps;
   int _mdkNearEndLastPositionMs = -1;
   int _mdkNearEndStalledSinceMs = 0;
   final FocusNode _focusNode = FocusNode();
@@ -622,6 +647,10 @@ int _exactEndStreak = 0;
       AutoNextEpisodeService.defaultCountdownSeconds;
   List<Map<String, dynamic>> _danmakuList = [];
   int _danmakuListVersion = 0;
+  int _remoteDanmakuRevision = 0;
+  int _danmakuReadyGeneration = -1;
+  int _manualDanmakuDialog = 0;
+  final _matchHistoryWrites = <String, Future<void>>{};
   int _locallySentDanmakuRevision = 0;
   int _locallySentDanmakuListVersion = -1;
   Map<String, dynamic>? _locallySentDanmaku;
@@ -662,17 +691,8 @@ int _exactEndStreak = 0;
   }
 
   bool _timelinePreviewEnabled = false; // 默认关闭时间轴缩略图
-  bool _timelinePreviewSupported = false;
-  int _timelinePreviewIntervalMs = 15000;
-  final Map<int, String> _timelinePreviewCache = {};
-  final Set<int> _timelinePreviewPending = {};
   int _timelinePreviewSessionId = 0;
-  String? _timelinePreviewDirectory;
-  String? _timelinePreviewVideoKey;
-  AbstractPlayer? _timelinePreviewPlayer;
-  PlayerKernelType? _timelinePreviewPlayerKernel;
-  String? _timelinePreviewPlayerSource;
-  Future<void> _timelinePreviewSerialTask = Future.value();
+  TimelinePreviewSession? _timelinePreviewSession;
   double _danmakuOpacity = 1.0; // 默认透明度
   bool _danmakuVisible = true; // 默认显示弹幕
   bool _hasExplicitDanmakuVisibility = false;
@@ -719,6 +739,7 @@ int _exactEndStreak = 0;
   // 弹幕屏蔽词
   List<String> _danmakuBlockWords = []; // 弹幕屏蔽词列表
   List<String> _pluginDanmakuBlockWords = [];
+  DanmakuBlockRules _danmakuRules = DanmakuBlockRules(const []);
   VoidCallback? _pluginServiceListener;
   PluginService? _pluginService;
   int _totalDanmakuCount = 0; // 添加一个字段来存储总弹幕数
@@ -810,6 +831,7 @@ int _exactEndStreak = 0;
     double _subtitleScale = defaultSubtitleScale;
   // 已注册进 Flutter 引擎的字幕字体文件路径（FontLoader 重复加载同一族会抛错）
   static final Set<String> _registeredSubtitleRuntimeFontPaths = <String>{};
+  static final Map<String, Future<String?>> _loadingSubtitleFonts = {};
   static bool _subtitleFontRegistrationWarned = false;
   double _srtSubtitleScale = defaultSubtitleScale;
   double _subtitleDelaySeconds = defaultSubtitleDelaySeconds;
@@ -881,6 +903,7 @@ int _exactEndStreak = 0;
   final String _seekStepSecondsKey = 'seek_step_seconds';
   double _seekStepSeconds = 10.0; // 默认10秒
   double? _seekStepFrameRateEstimate;
+  ({Player player, int generation, Future<void> read})? _seekStepFrameRateRead;
 
   // 跳过时间设置
   final String _skipSecondsKey = 'skip_seconds';
@@ -905,15 +928,8 @@ int _exactEndStreak = 0;
   // 从 historyItem 传入的弹幕 ID（用于保持弹幕关联）
   int? _episodeId; // 存储从 historyItem 传入的 episodeId
   int? _animeId; // 存储从 historyItem 传入的 animeId
-  // Bangumi 条目 ID：由弹弹play 剧集详情推导，用于解析 AniSkip 需要的 MAL ID
-  int? _bangumiId;
-  // 当前集数（1 起）：AniSkip 以集数为键，优先取服务端字段，其次从标题/文件名解析
-  int? _episodeNumber;
-  // 本番的 MAL ID（AniSkip 主键，经 AniList 从标题换得）
-  int? _animeMalId;
-  // 是否已尝试过解析 MAL ID：解析链路有多跳网络请求，失败是常态，
-  // 此标志保证一集只尝试一次，不因弹幕重复加载而反复打网。
-  bool _malIdResolved = false;
+  _SkipLookup? _skipLookup;
+  int _introAnalysisRevision = 0;
   WatchHistoryItem? _initialHistoryItem; // 记录首次传入的历史记录，便于初始化时复用元数据
   PlaybackDetailContext? _playbackDetailContext;
   String? _currentMediaKey;
@@ -1084,7 +1100,15 @@ int _exactEndStreak = 0;
   }
 
   @visibleForTesting
-  VideoPlayerState.forSettings(Player suppliedPlayer) {
+  VideoPlayerState.forSettings(
+    Player suppliedPlayer, {
+    PlayerStatus initialStatus = PlayerStatus.idle,
+    Duration initialDuration = Duration.zero,
+    String? initialVideoPath,
+  }) {
+    _currentVideoPath = initialVideoPath;
+    _status = initialStatus;
+    _duration = initialDuration;
     player = suppliedPlayer;
     _subtitleManager = SubtitleManager(player: player);
     _audioTrackManager = AudioTrackManager(player: player);
@@ -1602,35 +1626,85 @@ int _exactEndStreak = 0;
     return _trimTrailingZerosForDisplay(safeValue.toStringAsFixed(decimals));
   }
 
-  double get seekStepFrameRate {
-    if (_seekStepFrameRateEstimate != null &&
-        _seekStepFrameRateEstimate!.isFinite &&
-        _seekStepFrameRateEstimate! > 0) {
-      return _seekStepFrameRateEstimate!;
+  double? _trackFrameRate(Player target) {
+    final kernel = target.getPlayerKernelName();
+    if (kernel != 'MDK' &&
+        kernel != 'Media Kit' &&
+        kernel != 'Erika' &&
+        kernel != 'Video Player') {
+      return null;
     }
-    final detected = _extractSeekStepFrameRate(player.getDetailedMediaInfo());
-    if (detected == null) {
-      return defaultSeekStepFrameRate;
-    }
-    return detected;
+    final fps = target.mediaInfo.video?.firstOrNull?.codec.frameRate;
+    return fps != null && fps.isFinite && fps > 0 ? fps : null;
   }
 
-  Future<void> refreshSeekStepFrameRateEstimate() async {
-    if (!hasVideo) return;
+  double get seekStepFrameRate {
+    final estimate = _seekStepFrameRateEstimate;
+    if (estimate != null) return estimate;
+    final trackFps = _trackFrameRate(player);
+    if (trackFps != null) return trackFps;
+    if (player.getPlayerKernelName() == 'Media Kit') {
+      return defaultSeekStepFrameRate;
+    }
+    return _extractSeekStepFrameRate(player.getDetailedMediaInfo()) ??
+        defaultSeekStepFrameRate;
+  }
+
+  Future<void> refreshSeekStepFrameRateEstimate() {
+    if (_isDisposed || !hasVideo) return Future.value();
+    final target = player;
+    final generation = _playbackGeneration;
+    final pending = _seekStepFrameRateRead;
+    if (pending != null &&
+        identical(target, pending.player) &&
+        generation == pending.generation) {
+      return pending.read;
+    }
+    final read = _readSeekStepFrameRate(target, generation).whenComplete(() {
+      final pending = _seekStepFrameRateRead;
+      if (pending != null &&
+          identical(target, pending.player) &&
+          generation == pending.generation) {
+        _seekStepFrameRateRead = null;
+      }
+    });
+    _seekStepFrameRateRead =
+        (player: target, generation: generation, read: read);
+    return read;
+  }
+
+  Future<void> _readSeekStepFrameRate(Player target, int generation) async {
     try {
-      final info = await player.getDetailedMediaInfoAsync();
-      final detected = _extractSeekStepFrameRate(info);
-      if (detected == null || !detected.isFinite || detected <= 0) {
+      var detected = _trackFrameRate(target);
+      if (detected == null) {
+        if (target.getPlayerKernelName() == 'Media Kit') {
+          final values = await target.readNativeProperties(const [
+            'container-fps',
+            'estimated-vf-fps',
+          ]);
+          detected = _extractSeekStepFrameRate({'mpvProperties': values});
+        } else {
+          detected = _extractSeekStepFrameRate(
+              await target.getDetailedMediaInfoAsync());
+        }
+      }
+      if (!_ownsPlaybackCommand(target, generation) ||
+          !hasVideo ||
+          detected == null ||
+          !detected.isFinite ||
+          detected <= 0) {
         return;
       }
-      if (_seekStepFrameRateEstimate != null &&
-          (_seekStepFrameRateEstimate! - detected).abs() <
-              seekStepComparisonEpsilon) {
+      final previous = _seekStepFrameRateEstimate;
+      if (previous != null &&
+          (previous - detected).abs() < seekStepComparisonEpsilon) {
         return;
       }
       _seekStepFrameRateEstimate = detected;
-      notifyListeners();
-    } catch (_) {}
+      _notifyListeners();
+    } catch (_) {
+      // Missing frame-rate data leaves the default step available.
+    }
   }
 
   double get seekStepMinSeconds {
@@ -2006,10 +2080,17 @@ int _exactEndStreak = 0;
   @override
   void dispose() {
     _isDisposed = true;
+    _resetTimelinePreviewState();
+    _audioTrackManager.setCurrentVideoPath(null);
+    _subtitleManager.dispose();
     _playerBuffering?.removeListener(_onPlayerBufferingChanged);
     _playerBuffering = null;
     _subtitleTrackChanges?.removeListener(_onPlayerSubtitleTrackChanged);
+    _audioTrackChanges?.removeListener(_notifyListeners);
     _subtitleTrackChanges = null;
+    _audioTrackChanges = null;
+    unawaited(_durationChanges?.cancel());
+    _durationChanges = null;
     _cancelDfmStartupGate();
 
     if (_currentVideoPath != null) {

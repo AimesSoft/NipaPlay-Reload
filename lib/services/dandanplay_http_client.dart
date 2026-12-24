@@ -150,7 +150,7 @@ class DandanplayHttpClient extends transport.BaseClient {
         // 网关自身故障（nginx 502/504、网关 5xx）也计入失败，
         // 以便连续失败后由备用服务器接管。
         if (response.statusCode >= 500) {
-          NipaplayServerRouter.instance.reportFailure(target);
+          unawaited(NipaplayServerRouter.instance.reportFailure(target));
         } else {
           NipaplayServerRouter.instance.reportSuccess(target);
         }
@@ -159,7 +159,7 @@ class DandanplayHttpClient extends transport.BaseClient {
     } catch (error) {
       NetworkObservations.record(observationSource, uri: target, error: NetworkObservations.code(error));
       if (isGatewayTarget) {
-        NipaplayServerRouter.instance.reportFailure(target);
+        unawaited(NipaplayServerRouter.instance.reportFailure(target));
       }
       rethrow;
     }

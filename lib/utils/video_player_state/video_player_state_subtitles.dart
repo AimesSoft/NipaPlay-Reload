@@ -1,8 +1,16 @@
 part of video_player_state;
 
 extension VideoPlayerStateSubtitles on VideoPlayerState {
-  void selectEmbeddedAudioTrack(int index) {
-    player.activeAudioTracks = [index];
+  Future<bool> selectEmbeddedAudioTrack(int index) async {
+    final target = player;
+    final generation = _playbackGeneration;
+    final selected = await target.selectAudioTrack(index);
+    if (!selected || _isDisposed || generation != _playbackGeneration ||
+        !identical(player, target)) {
+      return false;
+    }
+    _notifyListeners();
+    return true;
   }
 
   void _attachPluginDanmakuFilter() {
@@ -43,6 +51,7 @@ extension VideoPlayerStateSubtitles on VideoPlayerState {
     _pluginServiceListener = null;
     _pluginService = null;
     _pluginDanmakuBlockWords = [];
+    _rebuildDanmakuRules();
 
     // 清除播放器状态引用
     PluginService.clearPlayerState();
@@ -56,7 +65,8 @@ extension VideoPlayerStateSubtitles on VideoPlayerState {
     if (listEquals(words, _pluginDanmakuBlockWords)) {
       return;
     }
-    _pluginDanmakuBlockWords = words;
+    _pluginDanmakuBlockWords = List.of(words);
+    _rebuildDanmakuRules();
     _updateMergedDanmakuList();
   }
 
@@ -203,6 +213,49 @@ extension VideoPlayerStateSubtitles on VideoPlayerState {
     }
   }
 
+  /// Pickers can close their parent menu on tablets. Keep the write tied to
+  /// this playback while letting the menu itself be disposed.
+  Future<bool> mountPickedSubtitle(
+    String video,
+    Map<String, dynamic> entry, {
+    bool stack = false,
+  }) async {
+    if (_isDisposed || currentVideoPath != video) return false;
+    final generation = _playbackGeneration;
+    final path = entry['path'] as String;
+    final name = entry['name'] as String?;
+    final saved = await SubtitleService().mergeExternalSubtitles(
+      video,
+      [entry],
+      registerOnly: true,
+    );
+    if (_isDisposed ||
+        _playbackGeneration != generation ||
+        currentVideoPath != video) {
+      return false;
+    }
+    if (!saved) throw StateError('无法保存字幕记录');
+    if (stack) {
+      await addExternalSubtitleToStack(path, displayName: name);
+    } else {
+      if (name != null) _subtitleManager.registerPathDisplayName(path, name);
+      forceSetExternalSubtitle(path);
+    }
+    return !_isDisposed &&
+        _playbackGeneration == generation &&
+        currentVideoPath == video &&
+        activeExternalSubtitlePaths.contains(path);
+  }
+
+  Future<void> removeSubtitleMenuEntry(String path) async {
+    final video = currentVideoPath;
+    if (video == null || _isDisposed) return;
+    if (activeExternalSubtitlePaths.contains(path)) {
+      await removeExternalSubtitle(path);
+    }
+    await SubtitleService().removeExternalSubtitleByPath(video, path);
+  }
+
   // 桥接方法：预加载字幕文件
   Future<void> preloadSubtitleFile(String path) async {
     await _subtitleManager.preloadSubtitleFile(path);
@@ -211,8 +264,14 @@ extension VideoPlayerStateSubtitles on VideoPlayerState {
   // 桥接方法：叠加挂载外部字幕到堆栈（多挂，可带显示名）
   Future<void> addExternalSubtitleToStack(String path,
       {String? displayName}) async {
+    final generation = _playbackGeneration;
     await _subtitleManager.addExternalSubtitleToStack(path,
         displayName: displayName);
+    if (_isDisposed ||
+        generation != _playbackGeneration ||
+        !activeExternalSubtitlePaths.contains(path)) {
+      return;
+    }
     _notifyListeners();
     if (nextSubtitleSelection != null && currentVideoPath != null) {
       await nextSubtitleSelection!(currentVideoPath!, null, path);
@@ -229,7 +288,9 @@ extension VideoPlayerStateSubtitles on VideoPlayerState {
 
   // 桥接方法：取消挂载外部字幕（从叠层/内核移除）
   Future<void> removeExternalSubtitle(String path) async {
+    final generation = _playbackGeneration;
     await _subtitleManager.removeExternalSubtitleFromStack(path);
+    if (_isDisposed || generation != _playbackGeneration) return;
     _notifyListeners();
     if (nextSubtitleSelection != null && currentVideoPath != null) {
       await nextSubtitleSelection!(currentVideoPath!,
@@ -570,6 +631,7 @@ extension VideoPlayerStateSubtitles on VideoPlayerState {
     } else {
       _danmakuBlockWords = [];
     }
+    _rebuildDanmakuRules();
     _notifyListeners();
   }
 
@@ -807,85 +869,37 @@ extension VideoPlayerStateSubtitles on VideoPlayerState {
 
   // 保存弹幕屏蔽词列表
   Future<void> _saveDanmakuBlockWords() async {
+    _rebuildDanmakuRules();
     final prefs = await SharedPreferences.getInstance();
     final blockWordsJson = json.encode(_danmakuBlockWords);
     await SettingsAccess.persist(SettingsKeys.danmakuBlockWords, () => prefs.setString(SettingsKeys.danmakuBlockWords, blockWordsJson));
   }
 
-  // 检查是否是正则表达式规则格式: 规则名称/表达式/
-  bool _isRegexRule(String word) {
-    if (!word.contains('/')) return false;
-    final parts = word.split('/');
-    return parts.length >= 3 && parts.first.isNotEmpty && parts.last.isEmpty;
+  void _rebuildDanmakuRules() {
+    _danmakuRules = DanmakuBlockRules([
+      ..._danmakuBlockWords,
+      ..._pluginDanmakuBlockWords,
+    ]);
   }
 
-  // 解析正则表达式规则，返回 (规则名称, 正则表达式)
-  (String, String)? _parseRegexRule(String word) {
-    if (!_isRegexRule(word)) return null;
-    final firstSlash = word.indexOf('/');
-    final name = word.substring(0, firstSlash);
-    final pattern = word.substring(firstSlash + 1, word.length - 1);
-    return (name, pattern);
-  }
-
-  // 检查弹幕是否应该被屏蔽
   bool shouldBlockDanmaku(Map<String, dynamic> danmaku) {
-    final String type = danmaku['type']?.toString() ?? '';
-    final String content = danmaku['content']?.toString() ?? '';
-
-    if (_blockTopDanmaku && type == 'top') return true;
-    if (_blockBottomDanmaku && type == 'bottom') return true;
-    if (_blockScrollDanmaku && type == 'scroll') return true;
-
-    if (_spoilerPreventionEnabled && _spoilerDanmakuTexts.isNotEmpty) {
-      final normalizedContent = _normalizeSpoilerMatchText(content);
-      if (normalizedContent.isNotEmpty &&
-          _spoilerDanmakuTexts.contains(normalizedContent)) {
-        return true;
-      }
+    if (_blockTopDanmaku || _blockBottomDanmaku || _blockScrollDanmaku) {
+      final raw = danmaku['type'] ?? danmaku['y'];
+      final code = raw is num ? raw.toInt() : int.tryParse(raw.toString());
+      final type = code != null
+          ? DanmakuMode.fromCode(code).typeName
+          : DanmakuMode.fromTypeName(raw?.toString()).typeName;
+      if (_blockTopDanmaku && type == 'top') return true;
+      if (_blockBottomDanmaku && type == 'bottom') return true;
+      if (_blockScrollDanmaku && type == 'scroll') return true;
     }
 
-    for (final word in _danmakuBlockWords) {
-      if (_isRegexRule(word)) {
-        final parsed = _parseRegexRule(word);
-        if (parsed != null) {
-          final (_, pattern) = parsed;
-          try {
-            final regex = RegExp(pattern);
-            if (regex.hasMatch(content)) {
-              return true;
-            }
-          } catch (e) {
-            debugPrint('正则表达式规则无效: $pattern, 错误: $e');
-          }
-        }
-      } else {
-        if (content.contains(word)) {
-          return true;
-        }
-      }
+    final hasSpoilers = _spoilerPreventionEnabled && _spoilerDanmakuTexts.isNotEmpty;
+    if (!hasSpoilers && _danmakuRules.isEmpty) return false;
+    final content = (danmaku['content'] ?? danmaku['c'])?.toString() ?? '';
+    if (hasSpoilers && _spoilerDanmakuTexts.contains(_normalizeSpoilerMatchText(content))) {
+      return true;
     }
-
-    for (final word in _pluginDanmakuBlockWords) {
-      if (_isRegexRule(word)) {
-        final parsed = _parseRegexRule(word);
-        if (parsed != null) {
-          final (_, pattern) = parsed;
-          try {
-            final regex = RegExp(pattern);
-            if (regex.hasMatch(content)) {
-              return true;
-            }
-          } catch (e) {
-            debugPrint('插件正则表达式规则无效: $pattern, 错误: $e');
-          }
-        }
-      } else {
-        if (content.contains(word)) {
-          return true;
-        }
-      }
-    }
-    return false;
+    return _danmakuRules.matches(content);
   }
 }

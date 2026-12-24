@@ -361,14 +361,7 @@ final class TaskEngine {
       });
 
   Future<void> _commit(Job job, Job? previous, String kind) async {
-    await store.commit(
-        job,
-        JobEvent(
-            jobId: job.jobId,
-            revision: job.revision,
-            kind: kind,
-            at: job.updatedAt,
-            snapshot: job.toJson()),
+    await store.commit(job, JobEvent._fromJob(job, kind),
         expectedRevision: previous?.revision);
     final context = _active[job.jobId];
     if (context != null) {

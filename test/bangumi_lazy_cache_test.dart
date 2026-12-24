@@ -27,6 +27,65 @@ String stored(BangumiAnime anime, {int? timestamp}) => jsonEncode({
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('a slow detail does not block available slots or priority calendar work',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    await NetworkSettings.setDandanplayServerMode(
+        DandanplayServerMode.hongKong);
+    final started = <String>[];
+    final gates = {
+      for (final id in ['1', '2', '3', '4', '5', 'shin']) id: Completer<void>(),
+    };
+    var active = 0;
+    var peak = 0;
+    final service = BangumiService.forTesting(MockClient((request) async {
+      final id = request.url.pathSegments.last;
+      started.add(id);
+      active++;
+      if (peak < active) peak = active;
+      await gates[id]!.future;
+      active--;
+      if (id == '2') throw DandanplayLoginRequired();
+      return http.Response(
+          jsonEncode({
+            'success': true,
+            if (id == 'shin')
+              'bangumiList': []
+            else
+              'bangumi': {'animeId': int.parse(id), 'animeTitle': 'Anime $id'},
+          }),
+          200);
+    }));
+    final details = [
+      for (var id = 1; id <= 5; id++)
+        if (id == 2)
+          expectLater(service.getAnimeDetails(id),
+              throwsA(isA<DandanplayLoginRequired>()))
+        else
+          service.getAnimeDetails(id),
+    ];
+    await Future<void>.delayed(Duration.zero);
+    final calendar = service.getCalendar();
+    await Future<void>.delayed(Duration.zero);
+    try {
+      expect(started, ['1', '2', '3']);
+      gates['2']!.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(started, ['1', '2', '3', 'shin']);
+      gates['3']!.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(started.last, '4');
+      expect(peak, 3);
+    } finally {
+      for (final gate in gates.values) {
+        if (!gate.isCompleted) gate.complete();
+      }
+      await Future.wait([...details, calendar]);
+    }
+    expect(started.last, '5');
+    expect(active, 0);
+  });
+
   test(
       'startup decodes no details; hot cache is bounded and custom metadata survives eviction',
       () async {

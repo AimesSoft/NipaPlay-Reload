@@ -1,5 +1,26 @@
 part of video_player_state;
 
+class _PlaybackCommand {
+  _PlaybackCommand(this.player, this.generation, this.playing);
+
+  final Player player;
+  final int generation;
+  final bool playing;
+  final settled = Completer<void>();
+}
+
+// A new seek or transport choice retires the entire queue, even if the
+// original native operation is still waiting for a video frame.
+class _FrameSteps {
+  _FrameSteps(this.player, this.generation, this.intent, this.seek);
+
+  final Player player;
+  final int generation;
+  final int intent;
+  final int seek;
+  final forward = Queue<bool>();
+}
+
 extension VideoPlayerStatePlaybackControls on VideoPlayerState {
   Future<void> _restoreSystemUiOverlayStyleIfNeeded() async {
     if (kIsWeb || !(Platform.isIOS || Platform.isAndroid)) return;
@@ -71,6 +92,7 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
 
   Future<void> _resetPlayer({required bool switchingKernel}) async {
     final exitGeneration = ++_playbackGeneration;
+    _audioTrackManager.setCurrentVideoPath(null);
     _sourceResolutionGeneration++;
     try {
       debugPrint('[PlayerReset] begin kernel=${player.getPlayerKernelName()}');
@@ -256,7 +278,6 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
       _spoilerDanmakuPendingTexts = null;
       _spoilerDanmakuPendingTargetVideoPath = null;
       _subtitleManager.clearSubtitleTrackInfo();
-      _resetTimelinePreviewState();
       _isAppBarHidden = false; // 重置平板设备菜单栏隐藏状态
 
       // 重置系统UI显示状态
@@ -328,18 +349,9 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
         player.state = PlaybackState.stopped;
       }
 
-      // 设置空媒体源，释放当前媒体相关资源
+      // Reset must finish clearing the old media before a new open or kernel
+      // swap takes over. A delayed second clear can erase the next video.
       player.media = '';
-
-      if (!kIsWeb) {
-        // 通知垃圾回收
-        if (Platform.isIOS || Platform.isMacOS) {
-          Future.delayed(const Duration(milliseconds: 50), () {
-            // 在iOS/macOS上可能需要额外步骤来释放资源
-            player.media = '';
-          });
-        }
-      }
     } catch (e) {
       //debugPrint('释放纹理资源时出错: $e');
     }
@@ -397,6 +409,14 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
     }
 
     _status = newStatus;
+    if (newStatus == PlayerStatus.paused) {
+      _isInFinalLoadingPhase = false;
+    }
+    if (_durationChanges != null &&
+        (newStatus == PlayerStatus.ready || newStatus == PlayerStatus.paused)) {
+      // Catch any duration event between the first metadata read and ready.
+      _updatePlaybackDuration(player.mediaInfo.duration);
+    }
     if (newStatus == PlayerStatus.ready ||
         newStatus == PlayerStatus.error ||
         newStatus == PlayerStatus.idle ||
@@ -424,7 +444,9 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
       }
 
       // 在播放开始后一小段时间重置最终加载阶段标志
+      final generation = _playbackGeneration;
       Future.delayed(const Duration(milliseconds: 200), () {
+        if (_isDisposed || generation != _playbackGeneration) return;
         _isInFinalLoadingPhase = false;
         _notifyListeners();
       });
@@ -436,12 +458,6 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
       } catch (e) {
         ////debugPrint("Error disabling wakelock: $e");
       }
-    }
-
-    if (newStatus == PlayerStatus.ready || newStatus == PlayerStatus.playing) {
-      Future.delayed(const Duration(milliseconds: 300), () {
-        _logCurrentVideoDimensions(context: 'status ${newStatus.name}');
-      });
     }
 
     _notifyListeners();
@@ -490,7 +506,7 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
   }
 
   void togglePlayPause() {
-    if (_status == PlayerStatus.playing) {
+    if (playbackRequested) {
       pause();
     } else {
       play();
@@ -588,9 +604,84 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
       identical(player, target) &&
       _playbackGeneration == generation;
 
+  _PlaybackCommand? get _currentPlaybackCommand {
+    final pending = _pendingPlaybackCommand;
+    if (pending == null ||
+        !_ownsPlaybackCommand(pending.player, pending.generation)) {
+      return null;
+    }
+    return pending;
+  }
+
+  /// The user's latest choice can precede the corresponding native event.
+  bool get playbackRequested =>
+      _currentPlaybackCommand?.playing ?? _status == PlayerStatus.playing;
+
+  void _requestPlayback({required bool playing}) {
+    final previous = _currentPlaybackCommand;
+    final command = _PlaybackCommand(player, _playbackGeneration, playing);
+    _pendingPlaybackCommand = command;
+    unawaited(_runPlaybackCommand(command, previous));
+  }
+
+  Future<void> _runPlaybackCommand(
+    _PlaybackCommand command,
+    _PlaybackCommand? previous,
+  ) async {
+    final target = command.player;
+    bool current() => hasVideo && identical(_currentPlaybackCommand, command);
+    try {
+      // In particular, Erika ignores pause before play has completed. Wait
+      // for the previous native call, and skip any superseded queued ones.
+      if (previous != null) await previous.settled.future;
+      if (!current()) return;
+      try {
+        if (command.playing) {
+          await target.playDirectly();
+        } else {
+          await target.pauseDirectly();
+        }
+      } catch (error) {
+        if (!current()) return;
+        debugPrint('[VideoPlayerState] 播放控制失败: $error');
+        // An idle Erika player can require reopening the media after resume.
+        if (command.playing &&
+            target.getPlayerKernelName().toLowerCase().contains('erika') &&
+            (_currentVideoPath?.isNotEmpty ?? false)) {
+          try {
+            await target.retryCurrentMediaLoad();
+            if (!current()) return;
+            await Future<void>.delayed(const Duration(milliseconds: 300));
+            if (!current()) return;
+            await target.playDirectly();
+          } catch (reopenError) {
+            debugPrint('[VideoPlayerState] 重载 media 失败: $reopenError');
+          }
+        }
+        if (!current()) return;
+        target.state =
+            command.playing ? PlaybackState.playing : PlaybackState.paused;
+      }
+      if (!current()) return;
+      if (command.playing) {
+        _setStatus(PlayerStatus.playing, message: '开始播放');
+        if (current()) _submitWatchHistoryToDandanplay();
+      } else {
+        _setStatus(PlayerStatus.paused, message: '已暂停');
+      }
+    } finally {
+      if (identical(_pendingPlaybackCommand, command)) {
+        _pendingPlaybackCommand = null;
+      }
+      command.settled.complete();
+    }
+  }
+
   void pause() {
+    if (_isDisposed) return;
     _playbackIntentGeneration++;
-    if (_status == PlayerStatus.playing) {
+    if (playbackRequested ||
+        (_status == PlayerStatus.ready && _currentPlaybackCommand == null)) {
       final bool isWindowsMediaKit = !kIsWeb &&
           Platform.isWindows &&
           player.getPlayerKernelName() == 'Media Kit';
@@ -602,20 +693,9 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
         _setStatus(PlayerStatus.paused, message: '已暂停');
       }
 
-      // 使用直接暂停方法，确保VideoPlayer插件能够暂停视频
       final target = player;
       final generation = _playbackGeneration;
-      target.pauseDirectly().then((_) {
-        if (!_ownsPlaybackCommand(target, generation)) return;
-        //debugPrint('[VideoPlayerState] pauseDirectly() 调用成功');
-        _setStatus(PlayerStatus.paused, message: '已暂停');
-      }).catchError((e) {
-        if (!_ownsPlaybackCommand(target, generation)) return;
-        debugPrint('[VideoPlayerState] pauseDirectly() 调用失败: $e');
-        // 尝试使用传统方法
-        player.state = PlaybackState.paused;
-        _setStatus(PlayerStatus.paused, message: '已暂停');
-      });
+      _requestPlayback(playing: false);
 
       // Jellyfin同步：如果是Jellyfin流媒体，报告暂停状态
       if (_currentVideoPath != null &&
@@ -646,7 +726,9 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
         // 在暂停时触发截图（Windows+MediaKit 延迟，避免与 mpv 暂停竞争）
         if (_currentThumbnailPath == null || _currentThumbnailPath!.isEmpty) {
           Future.delayed(const Duration(seconds: 3), () {
-            if (_status == PlayerStatus.paused &&
+            if (_ownsPlaybackCommand(target, generation) &&
+                _status == PlayerStatus.paused &&
+                !playbackRequested &&
                 !_isCapturingFrame &&
                 (_currentThumbnailPath == null ||
                     _currentThumbnailPath!.isEmpty)) {
@@ -670,7 +752,9 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
   }
 
   void play() {
+    if (_isDisposed) return;
     _playbackIntentGeneration++;
+    if (!hasVideo || playbackRequested) return;
     // <<< ADDED DEBUG LOG >>>
     debugPrint(
       '[VideoPlayerState] play() called. hasVideo: $hasVideo, _status: $_status, '
@@ -693,49 +777,14 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
       }
       _mutedForExit = false;
     }
-    if (hasVideo &&
-        (_status == PlayerStatus.paused || _status == PlayerStatus.ready)) {
+    if (hasVideo) {
       _lastPlaybackStartMs = DateTime.now().millisecondsSinceEpoch;
       if (isWindowsMediaKit) {
         _setStatus(PlayerStatus.playing, message: '开始播放');
       }
-      // 使用直接播放方法，确保VideoPlayer插件能够播放视频
       final target = player;
       final generation = _playbackGeneration;
-      target.playDirectly().then((_) {
-        if (!_ownsPlaybackCommand(target, generation)) return;
-        //debugPrint('[VideoPlayerState] playDirectly() 调用成功');
-        // 设置状态
-        _setStatus(PlayerStatus.playing, message: '开始播放');
-
-        // 播放开始时提交观看记录到弹弹play
-        _submitWatchHistoryToDandanplay();
-      }).catchError((e) async {
-        if (!_ownsPlaybackCommand(target, generation)) return;
-        debugPrint('[VideoPlayerState] playDirectly() 调用失败: $e');
-        // 内核在后台可能进入 idle（erika ErikaStatus 3）：play 无效，需重载 media 再播
-        try {
-          final kernel = player.getPlayerKernelName();
-          if (kernel.toLowerCase().contains('erika') &&
-              _currentVideoPath != null && _currentVideoPath!.isNotEmpty) {
-            debugPrint('[VideoPlayerState] erika idle 检测到，重载 media 恢复播放');
-            await target.retryCurrentMediaLoad();
-            await Future<void>.delayed(const Duration(milliseconds: 300));
-            if (!_ownsPlaybackCommand(target, generation)) return;
-            await target.playDirectly();
-          }
-        } catch (reopenErr) {
-          debugPrint('[VideoPlayerState] 重载 media 失败: $reopenErr');
-        }
-        if (!_ownsPlaybackCommand(target, generation)) return;
-        target.state = PlaybackState.playing;
-        _setStatus(PlayerStatus.playing, message: '开始播放');
-        _submitWatchHistoryToDandanplay();
-      });
-      // <<< ADDED DEBUG LOG >>>
-      debugPrint(
-        '[VideoPlayerState] play() -> _status set to PlayerStatus.playing. Notifying listeners.',
-      );
+      _requestPlayback(playing: true);
 
       // 在首次播放时进行截图
       if (!_hasInitialScreenshot) {
@@ -743,12 +792,14 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
         if (!_usesWindowsPlatformVideoSurface) {
           // 延迟一秒再截图，确保视频已经开始显示
           Future.delayed(const Duration(seconds: 1), () {
+            if (!_ownsPlaybackCommand(target, generation)) return;
             _captureConditionalScreenshot("首次播放时");
           });
         }
       }
       // 视频开始播放后更新解码器信息
       Future.delayed(const Duration(seconds: 1), () {
+        if (!_ownsPlaybackCommand(target, generation)) return;
         _updateCurrentActiveDecoder();
       });
       // _resetHideControlsTimer(); // Temporarily commented out as the method name is uncertain.
@@ -813,6 +864,12 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
 
   Future<void> stop() async {
     if (_status != PlayerStatus.idle && _status != PlayerStatus.disposed) {
+      final target = player;
+      final previews = _timelinePreviewSession;
+      _playbackGeneration++;
+      _sourceResolutionGeneration++;
+      _audioTrackManager.setCurrentVideoPath(null);
+      _pendingPlaybackCommand = null;
       _setStatus(PlayerStatus.idle, message: '播放已停止');
 
       // 停止UI更新定时器和Ticker
@@ -821,12 +878,22 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
         _uiUpdateTicker!.stop();
       }
 
-      player.state = PlaybackState.stopped; // Changed from player.stop()
-      _resetVideoState();
+      final clearing = previews?.clear();
+      try {
+        if (target.supportsAsyncStop) {
+          await target.releaseForMediaChange();
+        } else {
+          target.state = PlaybackState.stopped;
+        }
+      } finally {
+        await clearing;
+      }
     }
   }
 
   void _clearPreviousVideoState() {
+    _seekStepFrameRateEstimate = null;
+    _resetTimelinePreviewState();
     final exit = _pendingPlayerExit;
     if (exit != null) {
       // A new source was accepted while the old exit was saving its screenshot
@@ -839,6 +906,11 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
     _cancelDfmStartupGate();
     _isStartupMessageFlowActive = false;
     _playbackGeneration++;
+    _audioTrackManager.setCurrentVideoPath(null);
+    _pendingPlaybackCommand = null;
+    _hasInitialScreenshot = false;
+    _isSeeking = false;
+    _seekRevision++;
     _isBackgroundDanmakuLoading = false;
     // ════════════════════════════════════════════════════════════════════
     //  切集时清理平滑时钟锚点 + _pausedPlaybackTimeMs（2026-06-21）
@@ -880,15 +952,6 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
     _episodeTitle = null;
     _episodeId = null; // 清除弹幕ID
     _animeId = null; // 清除弹幕ID
-    // 跳过片头：连带清掉 ID 解析状态。
-    // 同一部番的 bangumiId / MAL ID 在切集时是稳定的，但缓存它们会让
-    // 「换一部番播放」时拿到上一部的 ID——而这里没有任何信息能可靠区分
-    // 「同番切集」和「换番重播」，所以一律清空重解析（Bangumi / AniList
-    // 各自有内存缓存兜底，重复解析几乎零成本）。
-    _bangumiId = null;
-    _episodeNumber = null;
-    _animeMalId = null;
-    _malIdResolved = false;
     _initialHistoryItem = null;
     _playbackDetailContext = null;
     _playbackPlaylistCache.invalidate();
@@ -938,6 +1001,10 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
   }
 
   void _resetVideoState() {
+    _audioTrackManager.setCurrentVideoPath(null);
+    _resetTimelinePreviewState();
+    _isSeeking = false;
+    _seekRevision++;
     if (!kReleaseMode) {
       debugPrint('[LOOP-RESTART-DIAG] _resetVideoState() CALLED: '
           '_status=$_status _seekTargetMs=$_seekTargetMs '
@@ -975,15 +1042,6 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
     _episodeTitle = null;
     _episodeId = null; // 清除弹幕ID
     _animeId = null; // 清除弹幕ID
-    // 跳过片头：连带清掉 ID 解析状态。
-    // 同一部番的 bangumiId / MAL ID 在切集时是稳定的，但缓存它们会让
-    // 「换一部番播放」时拿到上一部的 ID——而这里没有任何信息能可靠区分
-    // 「同番切集」和「换番重播」，所以一律清空重解析（Bangumi / AniList
-    // 各自有内存缓存兜底，重复解析几乎零成本）。
-    _bangumiId = null;
-    _episodeNumber = null;
-    _animeMalId = null;
-    _malIdResolved = false;
     _initialHistoryItem = null;
     _playbackDetailContext = null;
     _playbackPlaylistCache.invalidate();
@@ -1036,48 +1094,23 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
 
     try {
       _isSeeking = true;
-      bool wasPlayingBeforeSeek = _status == PlayerStatus.playing; // 记录当前播放状态
-
       // 确保位置在有效范围内（0 到视频总时长）
-      Duration clampedPosition = Duration(
+      final clampedPosition = Duration(
         milliseconds: position.inMilliseconds.clamp(
           0,
           _duration.inMilliseconds,
         ),
       );
 
-      // 如果是暂停状态，先恢复播放
-      if (_status == PlayerStatus.paused) {
-        player.state = PlaybackState.playing;
-        _setStatus(PlayerStatus.playing);
-      }
-
-      // 立即更新UI状态
-      _position = clampedPosition;
-      // 同步高频时间轴，确保弹幕立即跳转
-      _playbackTimeMs.value = _position.inMilliseconds.toDouble();
-      // 锚定到 seek 目标位置，避免 player.position 延迟导致弹幕闪回
-      _smoothAnchorMs = _position.inMilliseconds.toDouble();
-      _smoothAnchorElapsedUs = _lastElapsedUs;
-      _seekTargetMs = _position.inMilliseconds.toDouble();
-      _anchorSetBySeek = true; // 标记锚点由 seek 设置
-      _seekRevision++;
-      if (_duration.inMilliseconds > 0) {
-        _progress = clampedPosition.inMilliseconds / _duration.inMilliseconds;
-      }
-      _notifyListeners();
+      final revision = ++_seekRevision;
+      _anchorSeek(clampedPosition);
 
       // 更新播放器位置
       player.seek(position: clampedPosition.inMilliseconds);
 
-      // 延迟结束seeking状态，并在需要时恢复暂停
-      Future.delayed(const Duration(milliseconds: 100), () {
-        _isSeeking = false;
-        // 如果之前是暂停状态，恢复暂停
-        if (!wasPlayingBeforeSeek && _status == PlayerStatus.playing) {
-          player.state = PlaybackState.paused;
-          _setStatus(PlayerStatus.paused);
-        }
+      // 只让最后一次跳转结束位置保护。延迟回调不应改变播放状态。
+      Future<void>.delayed(const Duration(milliseconds: 100), () {
+        if (!_isDisposed && revision == _seekRevision) _isSeeking = false;
       });
     } catch (e) {
       //debugPrint('跳转时出错 (已静默处理): $e');
@@ -1086,6 +1119,23 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
       _setStatus(PlayerStatus.idle);
       _isSeeking = false;
     }
+  }
+
+  // Seek targets and completed frame steps drive the same subtitle, danmaku
+  // and progress clocks. A completed step must not issue another native seek.
+  void _anchorSeek(Duration at) {
+    _position = at;
+    final ms = at.inMilliseconds.toDouble();
+    _playbackTimeMs.value = ms;
+    if (isPaused) _pausedPlaybackTimeMs = ms;
+    _smoothAnchorMs = ms;
+    _smoothAnchorElapsedUs = _lastElapsedUs;
+    _seekTargetMs = ms;
+    _anchorSetBySeek = true;
+    if (_duration.inMilliseconds > 0) {
+      _progress = ms / _duration.inMilliseconds;
+    }
+    _notifyListeners();
   }
 
   void resetAutoHideTimer() {
@@ -1739,24 +1789,53 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
 
   // ── 逐帧跳转 ──
 
-  /// 逐帧前进：暂停后前进一帧
-  void stepForward() {
-    if (!hasVideo) return;
-    // 先暂停
-    if (_status == PlayerStatus.playing) {
-      togglePlayPause();
+  void stepForward() => _enqueueFrameStep(forward: true);
+
+  void stepBackward() => _enqueueFrameStep(forward: false);
+
+  bool _ownsFrameSteps(_FrameSteps steps) =>
+      _ownsPlaybackCommand(steps.player, steps.generation) &&
+      steps.intent == _playbackIntentGeneration &&
+      steps.seek == _seekRevision &&
+      hasVideo &&
+      !playbackRequested;
+
+  void _enqueueFrameStep({required bool forward}) {
+    if (_isDisposed || !hasVideo) return;
+    final pending = _frameSteps;
+    if (pending != null && _ownsFrameSteps(pending)) {
+      pending.forward.add(forward);
+      return;
     }
-    player.stepForward();
+    if (playbackRequested || _status == PlayerStatus.ready) pause();
+    final steps = _FrameSteps(
+        player, _playbackGeneration, _playbackIntentGeneration, _seekRevision);
+    steps.forward.add(forward);
+    _frameSteps = steps;
+    unawaited(_runFrameSteps(steps));
   }
 
-  /// 逐帧后退：暂停后后退一帧
-  void stepBackward() {
-    if (!hasVideo) return;
-    // 先暂停
-    if (_status == PlayerStatus.playing) {
-      togglePlayPause();
+  Future<void> _runFrameSteps(_FrameSteps steps) async {
+    try {
+      final pause = _currentPlaybackCommand;
+      if (pause != null) await pause.settled.future;
+      while (_ownsFrameSteps(steps) && isPaused && steps.forward.isNotEmpty) {
+        final forward = steps.forward.removeFirst();
+        try {
+          final at = forward
+              ? await steps.player.stepForward()
+              : await steps.player.stepBackward();
+          if (!_ownsFrameSteps(steps) || !isPaused) return;
+          if (at == null || at < 0) continue;
+          final end = _duration.inMilliseconds;
+          _anchorSeek(Duration(milliseconds: end > 0 && at > end ? end : at));
+        } catch (error) {
+          debugPrint('[VideoPlayerState] 逐帧跳转失败: ${error.runtimeType}');
+        }
+      }
+    } finally {
+      if (identical(_frameSteps, steps)) _frameSteps = null;
     }
-    player.stepBackward();
   }
 
   // ── 窗口适配视频分辨率 ──

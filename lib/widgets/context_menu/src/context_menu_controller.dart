@@ -1,5 +1,6 @@
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:nipaplay/widgets/desktop_transient_overlay.dart';
 
 import 'context_menu_widgets.dart';
@@ -7,6 +8,7 @@ import 'context_menu_widgets.dart';
 class OverlayContextMenuController {
   OverlayEntry? _entry;
   DesktopTransientOverlay? _popup;
+  FocusNode? _menuFocus;
 
   bool get isShowing => _entry != null || _popup != null;
 
@@ -74,12 +76,16 @@ class OverlayContextMenuController {
     left = left.clamp(screenPadding, maxLeft);
     top = top.clamp(screenPadding, maxTop);
 
+    // This overlay shares a scope with the page that already has focus, so
+    // autofocus alone cannot direct Escape to the menu.
+    final focus = _menuFocus = FocusNode(debugLabel: 'Context menu')
+      ..requestFocus();
     _entry = OverlayEntry(
       builder: (context) => Stack(
         children: [
           Positioned.fill(
             child: GestureDetector(
-              behavior: HitTestBehavior.translucent,
+              behavior: HitTestBehavior.opaque,
               onTap: hide,
               onSecondaryTap: hide,
             ),
@@ -87,10 +93,21 @@ class OverlayContextMenuController {
           Positioned(
             left: left,
             top: top,
-            child: ContextMenu(
-              style: style,
-              actions: actions,
-              onDismiss: hide,
+            child: Focus(
+              focusNode: focus,
+              onKeyEvent: (_, event) {
+                if (event is KeyDownEvent &&
+                    event.logicalKey == LogicalKeyboardKey.escape) {
+                  hide();
+                  return KeyEventResult.handled;
+                }
+                return KeyEventResult.ignored;
+              },
+              child: ContextMenu(
+                style: style,
+                actions: actions,
+                onDismiss: hide,
+              ),
             ),
           ),
         ],
@@ -104,7 +121,11 @@ class OverlayContextMenuController {
     _popup?.close();
     _popup = null;
     _entry?.remove();
+    _entry?.dispose();
     _entry = null;
+    _menuFocus?.unfocus(disposition: UnfocusDisposition.previouslyFocusedChild);
+    _menuFocus?.dispose();
+    _menuFocus = null;
   }
 
   void dispose() {

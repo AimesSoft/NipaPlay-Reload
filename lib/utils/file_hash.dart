@@ -4,6 +4,7 @@
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show max, min;
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
@@ -11,9 +12,10 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:nipaplay/src/rust/api/media_probe.dart' as rust_media;
 import 'package:nipaplay/src/rust/rust_init.dart';
+import 'dart_file_head.dart' as fallback;
+import 'dart_file_head.dart' show defaultFileHeadHashBytes;
 
-
-const int defaultFileHeadHashBytes = 16 * 1024 * 1024;
+export 'dart_file_head.dart' show defaultFileHeadHashBytes;
 
 Uint8List decodeHex(String value, {int? expectedBytes}) {
   final normalized = value.trim();
@@ -43,42 +45,51 @@ String encodeHex(Uint8List bytes, { bool uppercase = false }) {
   }).join();
 }
 
-/// 计算文件前 [maxBytes] 字节的 MD5 (默认前 16MiB)
-Future<String> computeFileHeadMd5(String filePath, { int maxBytes = defaultFileHeadHashBytes }) async {
+// Playback, matching and indexing can all request the same video at once.
+// Coalesce only concurrent reads of the same file version, never cache results.
+final _reading = <(String, int, int, DateTime), Future<String>>{};
 
-  final trimmedPath = filePath.trim();
-  if (trimmedPath.isEmpty) {
+/// 计算文件前 [maxBytes] 字节的 MD5 (默认前 16 MiB)。
+Future<String> computeFileHeadMd5(
+  String filePath, {
+  int maxBytes = defaultFileHeadHashBytes,
+  FileStat? stat,
+}) async {
+  if (filePath.trim().isEmpty) {
     throw ArgumentError.value(filePath, 'filePath', '文件路径不能为空');
   }
   if (maxBytes <= 0) {
     throw ArgumentError.value(maxBytes, 'maxBytes', 'maxBytes 必须大于 0');
   }
-  if (kIsWeb) {
-    throw UnsupportedError('Web 平台不支持本地文件路径哈希');
-  }
+  if (kIsWeb) throw UnsupportedError('Web 平台不支持本地文件路径哈希');
 
-  final file = File(trimmedPath);
-  if (!file.existsSync()) {
-    throw FileSystemException('文件不存在', trimmedPath);
+  final info = stat ?? await File(filePath).stat();
+  if (info.type != FileSystemEntityType.file) {
+    throw FileSystemException('文件不存在', filePath);
   }
-
+  final length = min(info.size, maxBytes);
+  final key = (filePath, length, info.size, info.modified);
+  final pending = _reading[key];
+  if (pending != null) return pending;
+  final read = _readHead(filePath, length, info);
+  _reading[key] = read;
   try {
-    await ensureRustInitialized();
-    return await rust_media.hashFileHead(
-      filePath: file.path,
-      maxBytes: maxBytes,
-    );
-  } catch (error) {
-    final message = error.toString();
-    if (message.contains('Failed to load dynamic library') && message.contains('librust_lib_nipaplay.so')) {
-      debugPrint('computeFileHeadMd5: Rust 库加载失败, 回退 Dart');
-    } else {
-      debugPrint('computeFileHeadMd5: Rust 计算失败, 回退 Dart: $error');
+    return await read;
+  } finally {
+    _reading.remove(key);
+  }
+}
+
+Future<String> _readHead(String path, int length, FileStat stat) async {
+  if (length > 64 * 1024 && length <= 0x7fffffff) {
+    try {
+      await ensureRustInitialized();
+      return await rust_media.hashFileHead(filePath: path, maxBytes: length);
+    } catch (error) {
+      debugPrint('原生文件哈希不可用，使用 Dart 后台读取 (${error.runtimeType})');
     }
   }
-
-  final bytes = await file.openRead(0, maxBytes).expand((chunk) => chunk).toList();
-  return md5.convert(bytes).toString();
+  return fallback.computeFileHeadMd5(path, maxBytes: max(1, length), stat: stat);
 }
 
 /// 通过 HTTP Range 请求读取远程文件前 [maxBytes] 字节并计算 MD5 (默认前 16MiB)
