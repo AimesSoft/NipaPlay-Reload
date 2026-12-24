@@ -5906,6 +5906,7 @@ class _LibraryManagementTabState extends State<LibraryManagementTab> {
       try {
         final videoInfo = await DanmakuMatchingService.instance.getVideoInfo(
           candidate.probePath,
+          includeComments: false,
         );
         final matches = videoInfo['matches'];
         if (videoInfo['isMatched'] != true ||
