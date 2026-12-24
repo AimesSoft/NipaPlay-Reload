@@ -34,28 +34,45 @@ class _CupertinoSubtitleTracksPaneState
   bool _isLoading = false;
   bool _isPickingRemote = false;
 
+  int _menuRead = 0;
+
   @override
   void initState() {
     super.initState();
-    if (!kIsWeb) {
-      _loadExternalSubtitles();
-    }
+    widget.videoState.subtitleManager.externalTracksChanged
+        .addListener(_loadExternalSubtitles);
+    _loadExternalSubtitles();
+  }
+
+  @override
+  void didUpdateWidget(CupertinoSubtitleTracksPane oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.videoState == widget.videoState) return;
+    oldWidget.videoState.subtitleManager.externalTracksChanged
+        .removeListener(_loadExternalSubtitles);
+    widget.videoState.subtitleManager.externalTracksChanged
+        .addListener(_loadExternalSubtitles);
+    _loadExternalSubtitles();
+  }
+
+  @override
+  void dispose() {
+    widget.videoState.subtitleManager.externalTracksChanged
+        .removeListener(_loadExternalSubtitles);
+    super.dispose();
   }
 
   Future<void> _loadExternalSubtitles() async {
+    if (kIsWeb) return;
+    final revision = ++_menuRead;
     final path = widget.videoState.currentVideoPath;
-    if (path == null || kIsWeb) return;
-
-    // 面板可能在异步间隙被卸载：数据仍然要落到 _externalSubtitles 供
-    // 后续挂载流程使用，UI 通知按 mounted 保护。
-    if (mounted) setState(() => _isLoading = true);
-    try {
-      final subtitles = await _subtitleService.loadExternalSubtitles(path);
-      _externalSubtitles = subtitles;
-      if (mounted) setState(() {});
-    } finally {
-      if (mounted) setState(() => _isLoading = false);
+    final subtitles = path == null
+        ? <Map<String, dynamic>>[]
+        : await _subtitleService.loadExternalSubtitles(path);
+    if (revision != _menuRead || !mounted || widget.videoState.currentVideoPath != path) {
+      return;
     }
+    setState(() => _externalSubtitles = subtitles);
   }
 
   Future<void> _loadExternalSubtitleFile() async {
@@ -71,51 +88,13 @@ class _CupertinoSubtitleTracksPaneState
       return;
     }
 
-    if (mounted) {
-      setState(() => _isLoading = true);
-    }
+    final generation = videoState.playbackGeneration;
+    setState(() => _isLoading = true);
     try {
-      final fileInfo = await _subtitleService.pickAndLoadSubtitleFile();
-      if (fileInfo == null) {
-        if (mounted) {
-          setState(() => _isLoading = false);
-        }
-        return;
-      }
-
-      final existingIndex =
-          _externalSubtitles.indexWhere((s) => s['path'] == fileInfo['path']);
-      if (existingIndex >= 0) {
-        await _applyExternalSubtitleCore(
-          videoState: videoState,
-          videoPath: path,
-          filePath: fileInfo['path'] as String,
-          index: existingIndex,
-        );
-        if (mounted) {
-          setState(() => _isLoading = false);
-          _showMessage('已切换到字幕：${fileInfo['name']}');
-        }
-        return;
-      }
-
-      await _subtitleService.addExternalSubtitle(path, fileInfo);
-      final subtitles = await _subtitleService.loadExternalSubtitles(path);
-      final newIndex =
-          subtitles.indexWhere((s) => s['path'] == fileInfo['path']);
-      if (newIndex >= 0) {
-        await _applyExternalSubtitleCore(
-          videoState: videoState,
-          videoPath: path,
-          filePath: fileInfo['path'] as String,
-          index: newIndex,
-        );
-      } else {
-        videoState.forceSetExternalSubtitle(fileInfo['path'] as String);
-      }
-      if (mounted) {
-        await _loadExternalSubtitles();
-        _showMessage('已加载字幕文件：${fileInfo['name']}');
+      final entry = await _subtitleService.pickAndLoadSubtitleFile();
+      if (entry == null || generation != videoState.playbackGeneration) return;
+      if (await videoState.mountPickedSubtitle(path, entry)) {
+        _showMessage('已加载字幕文件：${entry['name']}');
       }
     } catch (error) {
       if (mounted) {
@@ -133,7 +112,12 @@ class _CupertinoSubtitleTracksPaneState
       return;
     }
 
-    final videoPath = widget.videoState.currentVideoPath;
+    final videoState = widget.videoState;
+    final videoPath = videoState.currentVideoPath;
+    final generation = videoState.playbackGeneration;
+    bool isCurrent() => !videoState.isDisposed &&
+        generation == videoState.playbackGeneration &&
+        videoState.currentVideoPath == videoPath;
     if (videoPath == null) {
       _showMessage('请先开始播放视频再加载字幕');
       return;
@@ -146,6 +130,7 @@ class _CupertinoSubtitleTracksPaneState
           .listCandidatesForVideo(videoPath);
       if (mounted) setState(() => _isLoading = false);
 
+      if (!isCurrent()) return;
       if (candidates.isEmpty) {
         _showMessage('当前远程目录未找到字幕文件');
         return;
@@ -185,47 +170,16 @@ class _CupertinoSubtitleTracksPaneState
       // 注意：选择弹窗关闭时面板可能已被卸载（大屏模式路由层级），
       // 挂载流程必须继续执行到底，UI 操作按 mounted 逐点保护。
       if (mounted) setState(() => _isLoading = true);
+      if (!isCurrent()) return;
       final cachedPath = await RemoteSubtitleService.instance
           .ensureSubtitleCached(selected, allCandidates: candidates);
 
-      if (widget.videoState.currentVideoPath != videoPath) return;
-      final subtitleInfo = <String, dynamic>{
-        'path': cachedPath,
-        'name': selected.name,
-        'type': selected.extension.substring(1),
-        'addTime': DateTime.now().millisecondsSinceEpoch,
-        'isActive': false,
-        'remoteSource': selected.sourceLabel,
-        if (selected is WebDavRemoteSubtitleCandidate) ...{
-          'remoteType': 'webdav',
-          'remoteConn': selected.connection.name,
-          'remotePath': selected.remotePath,
-        },
-        if (selected is SmbRemoteSubtitleCandidate) ...{
-          'remoteType': 'smb',
-          'remoteConn': selected.connection.name,
-          'remotePath': selected.smbPath,
-        },
-      };
-
-      final existingIndex =
-          _externalSubtitles.indexWhere((s) => s['path'] == cachedPath);
-      if (existingIndex >= 0) {
-        await _applyExternalSubtitle(cachedPath, existingIndex);
-        if (mounted) _showMessage('已切换到字幕：${selected.name}');
-        return;
-      }
-
-      await _subtitleService.addExternalSubtitle(videoPath, subtitleInfo);
-      await _loadExternalSubtitles();
-
-      final newIndex =
-          _externalSubtitles.indexWhere((s) => s['path'] == cachedPath);
-      if (newIndex >= 0) {
-        await _applyExternalSubtitle(cachedPath, newIndex);
-      } else {
-        widget.videoState.forceSetExternalSubtitle(cachedPath);
-      }
+      if (!isCurrent()) return;
+      final loaded = await videoState.mountPickedSubtitle(
+        videoPath,
+        selected.menuEntry(cachedPath),
+      );
+      if (!loaded) return;
 
       logPlayerEvent(
         'Subtitle',
@@ -239,29 +193,6 @@ class _CupertinoSubtitleTracksPaneState
       _isPickingRemote = false;
       if (mounted) setState(() => _isLoading = false);
     }
-  }
-
-  Future<void> _applyExternalSubtitle(String filePath, int index) async {
-    final path = widget.videoState.currentVideoPath;
-    if (path == null) return;
-
-    await _applyExternalSubtitleCore(
-      videoState: widget.videoState,
-      videoPath: path,
-      filePath: filePath,
-      index: index,
-    );
-    if (mounted) setState(() {});
-  }
-
-  Future<void> _applyExternalSubtitleCore({
-    required VideoPlayerState videoState,
-    required String videoPath,
-    required String filePath,
-    required int index,
-  }) async {
-    await _subtitleService.setExternalSubtitleActive(videoPath, index, true);
-    videoState.forceSetExternalSubtitle(filePath);
   }
 
   Future<bool> _switchToEmbeddedSubtitle(
@@ -315,13 +246,8 @@ class _CupertinoSubtitleTracksPaneState
     if (index < 0 || index >= _externalSubtitles.length) return;
 
     final subtitle = _externalSubtitles[index];
-    final subtitlePath = subtitle['path'] as String;
-    if (widget.videoState.activeExternalSubtitlePaths.contains(subtitlePath)) {
-      await widget.videoState.removeExternalSubtitle(subtitlePath);
-    }
-
-    await _subtitleService.removeExternalSubtitle(path, index);
-    await _loadExternalSubtitles();
+    await widget.videoState.removeSubtitleMenuEntry(subtitle['path'] as String);
+    if (mounted) await _loadExternalSubtitles();
     _showMessage('已移除字幕：${subtitle['name']}');
   }
 
@@ -451,8 +377,6 @@ class _CupertinoSubtitleTracksPaneState
               onTap: () async {
                 if (isActive) {
                   // 已激活点击 = 移出叠加（保留在列表，可再点激活）
-                  await _subtitleService.setExternalSubtitleActive(
-                      widget.videoState.currentVideoPath ?? '', index, false);
                   await widget.videoState
                       .removeExternalSubtitle(data['path'] as String);
                   if (mounted) setState(() {});
@@ -460,8 +384,6 @@ class _CupertinoSubtitleTracksPaneState
                   return;
                 }
                 // 多选开关：加入叠加，不影响已激活的其他字幕
-                await _subtitleService.setExternalSubtitleActive(
-                    widget.videoState.currentVideoPath ?? '', index, true);
                 await widget.videoState.addExternalSubtitleToStack(
                     data['path'] as String,
                     displayName: data['name'] as String?);

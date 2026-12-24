@@ -1,9 +1,8 @@
-import 'package:file_selector/file_selector.dart';
-import 'dart:io' as io;
 import 'package:flutter/material.dart' show ActionChip;
 import 'package:nipaplay/themes/cupertino/cupertino_imports.dart';
 import 'package:provider/provider.dart';
 
+import 'package:nipaplay/player_menu/font_picker.dart';
 import 'package:nipaplay/player_menu/player_menu_pane_controllers.dart';
 import 'package:nipaplay/themes/cupertino/cupertino_adaptive_platform_ui.dart'
     show
@@ -40,8 +39,12 @@ class _CupertinoSubtitleSettingsPaneState
   String? _fontImportMessage;
   Future<List<String>>? _fontLibraryFuture;
 
-  void _refreshFontLibrary() {
+  Future<void> _clearFontLibrary(VideoPlayerState videoState) async {
+    final message = await clearPlayerFontLibrary(
+        context, videoState.clearSubtitleFontCache);
+    if (!mounted || message == null) return;
     setState(() {
+      _fontImportMessage = message;
       _fontLibraryFuture = null;
     });
   }
@@ -79,98 +82,21 @@ class _CupertinoSubtitleSettingsPaneState
     }
   }
 
-  Future<void> _pickFontFile(VideoPlayerState videoState) async {
-    // 多选导入：导入后不自动套用字体名，由用户从字体库列表自由选择
-    final files = await openFiles(
-      acceptedTypeGroups: [
-        XTypeGroup(
-          label: 'Font',
-          extensions: const ['ttf', 'otf', 'ttc'],
-          uniformTypeIdentifiers: const [
-            'public.truetype-font',
-            'public.opentype-font',
-            'public.font',
-            'public.data',
-            'public.item',
-          ],
-        ),
-      ],
+  Future<void> _pickFonts(VideoPlayerState videoState,
+      {bool folder = false}) async {
+    final message = await pickPlayerFonts(
+      folder: folder,
+      importFiles: videoState.importSubtitleFonts,
     );
-    if (files.isEmpty) return;
-    var count = 0;
-    for (final f in files) {
-      await videoState.importSubtitleFontFile(f.path, applyName: false);
-      count++;
-    }
-    if (!mounted) return;
+    if (!mounted || message == null) return;
     setState(() {
-      _fontImportMessage = '已导入 $count 个字体文件';
+      _fontImportMessage = message;
+      _fontLibraryFuture = null;
     });
-    _refreshFontLibrary();
-  }
-
-  Future<void> _pickFontDirectory(VideoPlayerState videoState) async {
-    // iOS 上 file_selector 的 getDirectoryPath 不受支持，改为多选字体文件
-    if (io.Platform.isIOS) {
-      final files = await openFiles(
-        acceptedTypeGroups: [
-          XTypeGroup(
-            label: 'Font',
-            extensions: const ['ttf', 'otf', 'ttc'],
-            uniformTypeIdentifiers: const [
-              'public.truetype-font',
-              'public.opentype-font',
-              'public.font',
-              'public.data',
-              'public.item'
-            ],
-          ),
-        ],
-      );
-      if (files.isEmpty) return;
-      var count = 0;
-      for (final f in files) {
-        // 多选导入：不自动套用当前字体名，让用户从字体库列表自由选择
-        await videoState.importSubtitleFontFile(f.path, applyName: false);
-        count++;
-      }
-      if (!mounted) return;
-      setState(() {
-        _fontImportMessage = '已导入 $count 个字体文件';
-      });
-      _refreshFontLibrary();
-      return;
-    }
-    final directory = await getDirectoryPath();
-    if (directory == null) return;
-    final count = await videoState.importSubtitleFontDirectory(directory);
-    if (!mounted) return;
-    if (count > 0) {
-      setState(() {
-        _fontImportMessage = '已从该文件夹导入 $count 个字体文件';
-      });
-    } else if (count == 0) {
-      setState(() {
-        _fontImportMessage = '未在目录中找到字体文件';
-      });
-    }
-    _refreshFontLibrary();
   }
 
   double _currentSubtitleDelayDisplayValue(VideoPlayerState videoState) {
     return _subtitleDelayPreviewValue ?? videoState.subtitleDelaySeconds;
-  }
-
-  String _getFontDirDisplayText(VideoPlayerState videoState) {
-    final fontDir = videoState.subtitleFontDir;
-    if (fontDir.isEmpty) return '未配置过字体库，使用默认设置';
-
-    // 根据路径特征动态推断来源
-    if (fontDir.contains('subtitle_fonts')) {
-      return '$fontDir [字体库]';
-    } else {
-      return '$fontDir [本地fonts]';
-    }
   }
 
   void _syncSubtitleDelayController(VideoPlayerState videoState) {
@@ -525,20 +451,22 @@ class _CupertinoSubtitleSettingsPaneState
           ),
           AdaptivePlayerMenuTile(
             title: const Text('导入字体文件'),
+            onTap: () => _pickFonts(videoState),
             trailing: AdaptiveButton(
               label: '选择',
               style: AdaptiveButtonStyle.glass,
               size: AdaptiveButtonSize.small,
-              onPressed: () => _pickFontFile(videoState),
+              onPressed: () => _pickFonts(videoState),
             ),
           ),
           AdaptivePlayerMenuTile(
             title: const Text('导入字体文件夹'),
+            onTap: () => _pickFonts(videoState, folder: true),
             trailing: AdaptiveButton(
               label: '选择',
               style: AdaptiveButtonStyle.glass,
               size: AdaptiveButtonSize.small,
-              onPressed: () => _pickFontDirectory(videoState),
+              onPressed: () => _pickFonts(videoState, folder: true),
             ),
           ),
           if (_fontImportMessage != null)
@@ -554,7 +482,7 @@ class _CupertinoSubtitleSettingsPaneState
           if (videoState.subtitleFontDir.isNotEmpty)
             AdaptivePlayerMenuTile(
               title: const Text('当前字体目录'),
-              subtitle: Text(_getFontDirDisplayText(videoState)),
+              subtitle: Text(playerFontDirectoryLabel(videoState.subtitleFontDir)),
             ),
           FutureBuilder<List<String>>(
             future: _fontLibraryFuture ??= videoState.listSubtitleFonts(),
@@ -625,19 +553,12 @@ class _CupertinoSubtitleSettingsPaneState
             ),
           ),
           AdaptivePlayerMenuTile(
-            title: const Text('清理字体缓存'),
+            title: const Text('清空字体库'),
             trailing: AdaptiveButton(
-              label: '清理',
+              label: '清空',
               style: AdaptiveButtonStyle.glass,
               size: AdaptiveButtonSize.small,
-              onPressed: () async {
-                await videoState.clearSubtitleFontCache();
-                if (!mounted) return;
-                setState(() {
-                  _fontImportMessage = '已清空字体库（subtitle_fonts 目录）';
-                });
-                _refreshFontLibrary();
-              },
+              onPressed: () => _clearFontLibrary(videoState),
             ),
           ),
         ],

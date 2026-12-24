@@ -1,3 +1,4 @@
+import 'package:nipaplay/utils/audio_track_labels.dart';
 import 'package:nipaplay/themes/cupertino/cupertino_imports.dart';
 import 'package:provider/provider.dart';
 
@@ -22,6 +23,13 @@ class CupertinoAudioTracksPane extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: videoState,
+      builder: (context, _) => _buildTracks(context),
+    );
+  }
+
+  Widget _buildTracks(BuildContext context) {
     final path = videoState.currentVideoPath ?? '';
     final isJellyfin = path.startsWith('jellyfin://');
     final isEmby = path.startsWith('emby://');
@@ -35,8 +43,7 @@ class CupertinoAudioTracksPane extends StatelessWidget {
     final List<PlayerAudioStreamInfo>? audioTracks =
         videoState.player.mediaInfo.audio;
 
-    if ((useServerTracks && serverTracks.isEmpty) &&
-        (audioTracks == null || audioTracks.isEmpty)) {
+    if (serverTracks.isEmpty && (audioTracks == null || audioTracks.isEmpty)) {
       return _buildEmptyPlaceholder(context);
     }
 
@@ -134,8 +141,8 @@ class CupertinoAudioTracksPane extends StatelessWidget {
     final bool isActive = videoState.player.activeAudioTracks.contains(index);
     final Color activeColor =
         CupertinoTheme.of(context).primaryColor.withValues(alpha: 0.9);
-    final String title = _resolveTrackTitle(index, track);
-    final String language = _resolveLanguage(track.language);
+    final String title = audioTrackLabel(index, track);
+    final language = audioLanguageLabel(track.language, title: track.title);
 
     return AdaptivePlayerMenuTile(
       padding: const EdgeInsets.symmetric(vertical: 8),
@@ -164,15 +171,18 @@ class CupertinoAudioTracksPane extends StatelessWidget {
         final isEmby = path.startsWith('emby://');
         final source = isEmby ? videoState.embyMediaSourceDescriptor() : null;
         final preference = isEmby ? preferenceForEmbyNativeAudio(track) : null;
+        var selected = false;
         try {
           await runMediaServerMenuSelection(
             MediaServerMenuSurface.cupertinoAudio,
             isEmby,
             () async {
-              videoState.selectEmbeddedAudioTrack(index);
+              selected = await videoState.selectEmbeddedAudioTrack(index);
             },
             () async {
-              if (source == null || preference == null) return false;
+              if (!selected || source == null || preference == null) {
+                return false;
+              }
               return videoState.persistCurrentEmbyManualPatch(
                 EmbyManualSelectionPatch(audio: preference),
                 currentSource: source,
@@ -201,7 +211,7 @@ class CupertinoAudioTracksPane extends StatelessWidget {
     if (track.codec != null && track.codec!.isNotEmpty) {
       title = '$title (${track.codec})';
     }
-    final String language = _resolveLanguage(track.language);
+    final language = audioLanguageLabel(track.language, title: track.title);
 
     return AdaptivePlayerMenuTile(
       padding: const EdgeInsets.symmetric(vertical: 8),
@@ -366,83 +376,6 @@ class CupertinoAudioTracksPane extends StatelessWidget {
         ),
       ],
     );
-  }
-
-  String _resolveTrackTitle(int index, PlayerAudioStreamInfo track) {
-    String baseTitle = track.title ?? '轨道 ${index + 1}';
-    final String? metadataTitle = track.metadata['title'];
-    if ((baseTitle.startsWith('轨道') || baseTitle.isEmpty) &&
-        metadataTitle != null &&
-        metadataTitle.isNotEmpty) {
-      baseTitle = metadataTitle;
-    }
-
-    if (track.isExternal) {
-      baseTitle = '[外挂] $baseTitle';
-      // 从元数据中提取编解码器和声道信息以增强辨识度
-      final codecInfo = track.metadata['codec'] ?? '';
-      final channelsInfo = track.metadata['channels'] ?? '';
-      final samplerateInfo = track.metadata['samplerate'] ?? '';
-      final detailParts = <String>[];
-      if (codecInfo.isNotEmpty) detailParts.add(codecInfo);
-      if (channelsInfo.isNotEmpty && channelsInfo != '0') {
-        detailParts.add(channelsInfo);
-      }
-      if (samplerateInfo.isNotEmpty && samplerateInfo != '0') {
-        detailParts.add('${samplerateInfo}Hz');
-      }
-      if (detailParts.isNotEmpty && !baseTitle.contains(codecInfo)) {
-        baseTitle += ' (${detailParts.join(', ')})';
-      }
-    } else {
-      final String codecName = track.codec.name ?? '';
-      if (codecName.isNotEmpty && codecName != 'Unknown Audio Codec') {
-        baseTitle = '$baseTitle ($codecName)';
-      }
-    }
-    return baseTitle;
-  }
-
-  String _resolveLanguage(String? language) {
-    if (language == null || language.isEmpty) return '未知';
-
-    const Map<String, String> languageCodes = {
-      'chi': '中文',
-      'eng': '英文',
-      'jpn': '日语',
-      'kor': '韩语',
-      'fra': '法语',
-      'deu': '德语',
-      'spa': '西班牙语',
-      'ita': '意大利语',
-      'rus': '俄语',
-    };
-
-    for (final entry in languageCodes.entries) {
-      if (language.toLowerCase().contains(entry.key)) {
-        return entry.value;
-      }
-    }
-
-    final List<MapEntry<RegExp, String>> languagePatterns = [
-      MapEntry(RegExp(r'chi|chs|zh|中文|简体|繁体', caseSensitive: false), '中文'),
-      MapEntry(RegExp(r'eng|english|英文', caseSensitive: false), '英文'),
-      MapEntry(RegExp(r'jpn|ja|日文|japanese', caseSensitive: false), '日语'),
-      MapEntry(RegExp(r'kor|ko|韩', caseSensitive: false), '韩语'),
-      MapEntry(RegExp(r'fra|fr|法', caseSensitive: false), '法语'),
-      MapEntry(RegExp(r'ger|de|德', caseSensitive: false), '德语'),
-      MapEntry(RegExp(r'spa|es|西班牙', caseSensitive: false), '西班牙语'),
-      MapEntry(RegExp(r'ita|it|意大利', caseSensitive: false), '意大利语'),
-      MapEntry(RegExp(r'rus|ru|俄', caseSensitive: false), '俄语'),
-    ];
-
-    for (final matcher in languagePatterns) {
-      if (matcher.key.hasMatch(language)) {
-        return matcher.value;
-      }
-    }
-
-    return language;
   }
 }
 

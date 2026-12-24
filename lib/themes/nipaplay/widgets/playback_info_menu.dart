@@ -1,11 +1,13 @@
-import 'package:nipaplay/player_abstraction/player_data_models.dart';
+import 'package:nipaplay/utils/playback_source_info.dart';
+import 'dart:async';
+import 'package:nipaplay/player_abstraction/player_abstraction.dart';
+import 'package:nipaplay/next/harness_redaction.dart';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:nipaplay/utils/video_player_state.dart';
-import 'package:nipaplay/utils/player_kernel_manager.dart';
 import 'base_settings_menu.dart';
 import 'player_menu_theme.dart';
 import 'settings_hint_text.dart';
@@ -27,81 +29,99 @@ class PlaybackInfoMenu extends StatefulWidget {
   State<PlaybackInfoMenu> createState() => _PlaybackInfoMenuState();
 }
 
+typedef _PlaybackSource = ({
+  Player player,
+  int generation,
+  String? path,
+  String? url,
+});
+
 class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
-  Map<String, dynamic>? _asyncDetailedInfo; // 缓存一次性异步获取的详细信息
-  Map<String, dynamic>? _serverMeta; // 缓存服务器媒体元数据（流媒体时）
-  String _playerKernelName = 'Unknown'; // 缓存播放器内核名称
+  Map<String, dynamic>? _asyncDetailedInfo;
+  Map<String, dynamic>? _serverMeta;
+  _PlaybackSource? _source;
+  int? _audioIndex;
+  int _request = 0;
 
-  @override
-  void initState() {
-    super.initState();
-    _loadPlayerKernelName(); // 预加载内核名称
-    // 首帧后异步拉取详细信息（尤其是 mpv 的属性需要 await）
+  _PlaybackSource _sourceFor(VideoPlayerState state) => (
+        player: state.player,
+        generation: state.playbackGeneration,
+        path: state.currentVideoPath,
+        url: state.currentActualPlayUrl,
+      );
+
+  bool get _isErikaKernel => _source?.player.getPlayerKernelName() == 'Erika';
+
+  void _observeSource(VideoPlayerState state, int? audioIndex) {
+    final source = _sourceFor(state);
+    final changed = source != _source;
+    if (!changed && audioIndex == _audioIndex) return;
+    _source = source;
+    _audioIndex = audioIndex;
+    _asyncDetailedInfo = null;
+    if (changed) _serverMeta = null;
+    final request = ++_request;
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      final videoState = context.read<VideoPlayerState>();
+      if (!mounted || _source != source || _sourceFor(state) != source) return;
+      if (changed) unawaited(_readServerMetadata(state, source));
+      if (request != _request || state.playerCoreName == 'MDK') return;
       try {
-        final info = await videoState.player.getDetailedMediaInfoAsync();
-        if (mounted) setState(() => _asyncDetailedInfo = info);
+        final details = await source.player.getDetailedMediaInfoAsync();
+        if (!mounted || request != _request || _sourceFor(state) != source) {
+          return;
+        }
+        setState(() => _asyncDetailedInfo = details);
       } catch (_) {
-        // 忽略失败，保持同步回退
-      }
-
-      // 若为流媒体，尝试从服务器获取媒体技术元数据
-      final path = videoState.currentVideoPath;
-      if (path != null) {
-        try {
-          Map<String, dynamic>? meta;
-          if (path.startsWith('jellyfin://')) {
-            final itemId = path.replaceFirst('jellyfin://', '');
-            meta = await JellyfinService.instance
-                .getServerMediaTechnicalInfo(itemId);
-          } else if (path.startsWith('emby://')) {
-            final itemId = path.replaceFirst('emby://', '');
-            meta =
-                await EmbyService.instance.getServerMediaTechnicalInfo(itemId);
-          }
-          if (meta != null && meta.isNotEmpty && mounted) {
-            setState(() => _serverMeta = meta);
-          }
-        } catch (_) {}
+        // Basic track data still works when a property isn't available.
       }
     });
   }
 
-  Future<void> _loadPlayerKernelName() async {
+  Future<void> _readServerMetadata(
+    VideoPlayerState state,
+    _PlaybackSource source,
+  ) async {
+    final path = source.path ?? '';
+    final emby = path.startsWith('emby://');
+    if (!emby && !path.startsWith('jellyfin://')) return;
+    final id = state.currentPlaybackSession?.itemId ??
+        path.split('://').last.split('?').first.split('/').last;
+    if (id.isEmpty) return;
     try {
-      final kernelName = await PlayerKernelManager.getCurrentPlayerKernel();
-      if (mounted) {
-        setState(() {
-          _playerKernelName = kernelName;
-        });
+      final meta = await (emby
+          ? EmbyService.instance.getServerMediaTechnicalInfo(id)
+          : JellyfinService.instance.getServerMediaTechnicalInfo(id));
+      if (!mounted ||
+          _source != source ||
+          _sourceFor(state) != source ||
+          meta.isEmpty) {
+        return;
       }
-    } catch (e) {
-      // 如果获取失败，保持默认值
-      _playerKernelName = 'Unknown';
+      setState(() => _serverMeta = meta);
+    } catch (_) {
+      // The playback session may no longer have a connected server.
     }
   }
 
-  Map<String, dynamic> _detailedInfoFor(VideoPlayerState videoState) {
-    final live = videoState.player.getDetailedMediaInfo();
+  Map<String, dynamic> _detailedInfoFor(VideoPlayerState state) {
+    if (state.playerCoreName == 'MDK') return const {};
     final snapshot = _asyncDetailedInfo;
-    if (snapshot == null) {
-      return live;
-    }
-    if (!_isErikaKernel) {
-      return snapshot;
-    }
-    // The async snapshot refreshes presenter/output data. Runtime decoder,
-    // audio recovery, and error events continue updating the live adapter.
-    return <String, dynamic>{...snapshot, ...live};
+    if (snapshot == null) return state.player.getDetailedMediaInfo();
+    if (!_isErikaKernel) return snapshot;
+    // Erika continues updating decoder and presenter data during playback.
+    return {...snapshot, ...state.player.getDetailedMediaInfo()};
   }
 
   @override
   Widget build(BuildContext context) {
     return Consumer<VideoPlayerState>(
       builder: (context, videoState, child) {
-        final erikaUpscalerInfo = _getErikaUpscalerInfo(videoState);
-        final erikaRuntimeInfo = _getErikaRuntimeInfo(videoState);
+        final media = videoState.player.mediaInfo;
+        final audioIndex = videoState.player.activeAudioTracks.firstOrNull;
+        _observeSource(videoState, audioIndex);
+        final details = _detailedInfoFor(videoState);
+        final erikaUpscalerInfo = _getErikaUpscalerInfo(details);
+        final erikaRuntimeInfo = _getErikaRuntimeInfo(details);
         return BaseSettingsMenu(
           title: '播放信息',
           onClose: widget.onClose,
@@ -125,7 +145,8 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
                 const SizedBox(height: 16),
                 _buildInfoCard('播放状态', _getPlaybackStatusInfo(videoState)),
                 const SizedBox(height: 12),
-                _buildInfoCard('视频信息', _getVideoInfo(videoState)),
+                _buildInfoCard(
+                    '视频信息', _getVideoInfo(videoState, media, details)),
                 if (erikaUpscalerInfo.isNotEmpty) ...[
                   const SizedBox(height: 12),
                   _buildInfoCard('Erika 超分', erikaUpscalerInfo),
@@ -135,7 +156,8 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
                   _buildInfoCard('Erika 运行', erikaRuntimeInfo),
                 ],
                 const SizedBox(height: 12),
-                _buildInfoCard('音频信息', _getAudioInfo(videoState)),
+                _buildInfoCard(
+                    '音频信息', _getAudioInfo(media, details, audioIndex)),
                 const SizedBox(height: 12),
                 _buildInfoCard('弹幕信息', _getDanmakuInfo(videoState)),
                 const SizedBox(height: 12),
@@ -144,7 +166,7 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
                   const SizedBox(height: 12),
                   _buildInfoCard('来源元数据', _getServerMetaInfo()),
                 ],
-                if (_isTranscoding(videoState)) ...[
+                if (_isMediaServer(videoState)) ...[
                   const SizedBox(height: 12),
                   _buildInfoCard('转码信息', _getTranscodeInfo(videoState)),
                 ],
@@ -157,15 +179,23 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
   }
 
   Future<void> _copyPlaybackDiagnostics(VideoPlayerState videoState) async {
+    final source = _sourceFor(videoState);
+    final request = _request;
     try {
-      final detailedInfo = await videoState.player.getDetailedMediaInfoAsync();
-      final mediaInfo = videoState.player.mediaInfo;
+      final detailedInfo = await source.player.getDetailedMediaInfoAsync();
+      if (!mounted || request != _request || source != _sourceFor(videoState)) {
+        return;
+      }
+      final mediaInfo = source.player.mediaInfo;
       final payload = <String, dynamic>{
         'exportedAt': DateTime.now().toIso8601String(),
-        'kernel': _playerKernelName,
+        'kernel': videoState.playerCoreName,
+        'activeAudioTracks': source.player.activeAudioTracks,
         'status': videoState.status.name,
-        'path': videoState.currentVideoPath,
-        'actualUrl': videoState.currentActualPlayUrl,
+        'path': playbackSourceLabel(source.path, fileNameOnly: true),
+        'actualUrl': playbackSourceLabel(source.url, fileNameOnly: true),
+        if (videoState.currentPlaybackSession != null)
+          'transcoding': videoState.currentPlaybackSession!.isTranscoding,
         'positionMs': videoState.position.inMilliseconds,
         'durationMs': videoState.duration.inMilliseconds,
         'playbackRate': videoState.playbackRate,
@@ -177,6 +207,8 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
                 'codec': video.codecName,
                 'width': video.codec.width,
                 'height': video.codec.height,
+                'frameRate': video.codec.frameRate,
+                'bitRate': video.codec.bitRate,
                 'raw': video.codec.name,
               },
           ],
@@ -184,6 +216,7 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
             for (final audio in mediaInfo.audio ?? const [])
               <String, dynamic>{
                 'title': audio.title,
+                'isExternal': audio.isExternal,
                 'language': audio.language,
                 'codec': audio.codec.name,
                 'sampleRate': audio.codec.sampleRate,
@@ -205,7 +238,8 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
         if (_serverMeta != null) 'serverMeta': _serverMeta,
       };
       const encoder = JsonEncoder.withIndent('  ');
-      await Clipboard.setData(ClipboardData(text: encoder.convert(payload)));
+      await Clipboard.setData(
+          ClipboardData(text: encoder.convert(redactHarnessJson(payload))));
       if (mounted) {
         BlurSnackBar.show(context, '播放诊断已复制');
       }
@@ -374,10 +408,12 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
     ];
   }
 
-  List<InfoItem> _getVideoInfo(VideoPlayerState videoState) {
-    final mediaInfo = videoState.player.mediaInfo;
+  List<InfoItem> _getVideoInfo(
+    VideoPlayerState videoState,
+    PlayerMediaInfo mediaInfo,
+    Map<String, dynamic> detailedInfo,
+  ) {
     final videoStreams = mediaInfo.video;
-    final playerKernelName = _playerKernelName; // 使用缓存的内核名称
 
     if (videoStreams == null || videoStreams.isEmpty) {
       return [
@@ -408,7 +444,6 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
         ],
         sep: ' · ',
       );
-      final detailedInfo = _detailedInfoFor(videoState);
       final container = detailedInfo['container'] is Map
           ? Map<String, dynamic>.from(detailedInfo['container'] as Map)
           : const <String, dynamic>{};
@@ -426,39 +461,37 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
           InfoItem('整体码率',
               '${(containerBitRate / 1000000).toStringAsFixed(1)} Mbps'),
         if (dynamicRange != null) InfoItem('动态范围', dynamicRange),
-        InfoItem('解码', videoState.player.getProperty('decoder.video') ?? 'Erika'),
+        InfoItem(
+            '解码', videoState.player.getProperty('decoder.video') ?? 'Erika'),
         if (details.isNotEmpty) InfoItem('参数', details),
       ];
-    } else if (playerKernelName.toLowerCase().contains('mdk')) {
-      // MDK播放器：解析完整的参数字符串
-      final codecParamsString = codec.name ?? '';
-      final codecInfo = _parseVideoCodecParams(codecParamsString);
-
-      // 优先用参数串中的 codec 字段；回退使用流的 codecName
-      final codecName = _normalizeText(RegExp(r'codec:\s*([\w\-\.]+)')
-              .firstMatch(codecParamsString)
-              ?.group(1)) ??
-          (videoStream.codecName ?? 'unknown');
-      final resolution = codec.width > 0 && codec.height > 0
-          ? '${codec.width}x${codec.height}'
-          : '未知';
-      final frameRate = codecInfo['fps'] ?? codecInfo['frameRate'] ?? '未知';
-      final bitRate = codecInfo['bitRate'] ?? '未知';
-
+    } else if (videoState.playerCoreName == 'MDK') {
+      final fps = codec.frameRate;
+      final bitRate = codec.bitRate;
       return [
-        InfoItem('编解码器', codecName),
-        InfoItem('分辨率', resolution),
-        InfoItem('帧率', frameRate),
-        InfoItem('码率', bitRate),
+        InfoItem('编解码器', videoStream.codecName ?? codec.name ?? '未知'),
+        InfoItem(
+            '分辨率',
+            codec.width > 0 && codec.height > 0
+                ? '${codec.width}x${codec.height}'
+                : '未知'),
+        InfoItem(
+            '帧率',
+            fps != null && fps.isFinite && fps > 0
+                ? '${fps.toStringAsFixed(2)} fps'
+                : '未知'),
+        InfoItem('码率', _formatBitRate(bitRate)),
       ];
     } else {
       // Media Kit播放器：通过抽象层接口获取更详细信息
-      String frameRate = '未知';
-      String bitRate = '未知';
+      final fps = codec.frameRate;
+      String frameRate = fps != null && fps.isFinite && fps > 0
+          ? '${fps.toStringAsFixed(2)} fps'
+          : '未知';
+      String bitRate = _formatBitRate(codec.bitRate);
       String colorSpace = '未知';
       String decodeMethod = '未知';
 
-      final detailedInfo = _detailedInfoFor(videoState);
       // 使用详细信息（若异步已填充，则优先）
       if (detailedInfo.isNotEmpty) {
         final mpvProps = detailedInfo['mpvProperties'] as Map?;
@@ -471,18 +504,10 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
             frameRate = '${estimatedFps.toStringAsFixed(2)} fps';
           }
 
-          // 码率优先从视频比特率读取；若为流媒体且无值，尝试多来源回退
+          // The audio and container rates are not video stream rates.
           final videoBitrate = _toNum(mpvProps['video-bitrate']);
           if (videoBitrate != null && videoBitrate > 0) {
             bitRate = '${(videoBitrate / 1000).toStringAsFixed(0)} kbps';
-          } else if (_isStreamingSource(videoState)) {
-            final fallback = _toNum(mpvProps['bitrate']) ??
-                _toNum(mpvProps['demuxer-bitrate']) ??
-                _toNum(mpvProps['container-bitrate']) ??
-                _toNum(mpvProps['audio-bitrate']);
-            if (fallback != null && fallback > 0) {
-              bitRate = '${(fallback / 1000).toStringAsFixed(0)} kbps';
-            }
           }
 
           // 色彩空间：清理空值，避免尾部斜杠
@@ -491,24 +516,11 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
           final parts = _joinNonEmpty([cm, cp], sep: ' / ');
           if (parts.isNotEmpty) colorSpace = parts;
 
-          // 解码方式：优先 hwdec-current（实际使用），否则根据 hwdec 判断
-          final hwdecCurrent = mpvProps['hwdec-current'];
-          final hwdec = mpvProps['hwdec'];
-          if (hwdecCurrent is String &&
-              hwdecCurrent.isNotEmpty &&
-              hwdecCurrent.toLowerCase() != 'no') {
-            decodeMethod = '硬件 ($hwdecCurrent)';
-          } else if (hwdec is String &&
-              hwdec.isNotEmpty &&
-              hwdec.toLowerCase() != 'no') {
-            decodeMethod = '硬件 ($hwdec)';
-          } else {
-            decodeMethod = '软件';
+          final hwdec = _normalizeText(mpvProps['hwdec-current']);
+          if (hwdec != null) {
+            decodeMethod = hwdec.toLowerCase() == 'no' ? '软件' : '硬件 ($hwdec)';
           }
         }
-
-        // 回退：从 videoParams 读取（若有）
-        // （保留占位：若后续提供 fps 字段可加回）
       }
 
       final codecName = videoStream.codecName ?? 'unknown';
@@ -527,8 +539,7 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
     }
   }
 
-  List<InfoItem> _getErikaUpscalerInfo(VideoPlayerState videoState) {
-    final detailedInfo = _detailedInfoFor(videoState);
+  List<InfoItem> _getErikaUpscalerInfo(Map<String, dynamic> detailedInfo) {
     final rawUpscaler = detailedInfo['upscaler'];
     if (rawUpscaler is! Map) {
       return const <InfoItem>[];
@@ -559,11 +570,10 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
     ];
   }
 
-  List<InfoItem> _getErikaRuntimeInfo(VideoPlayerState videoState) {
+  List<InfoItem> _getErikaRuntimeInfo(Map<String, dynamic> detailedInfo) {
     if (!_isErikaKernel) {
       return const <InfoItem>[];
     }
-    final detailedInfo = _detailedInfoFor(videoState);
     final rawStats = detailedInfo['presenterStats'];
     final stats = rawStats is Map ? rawStats : const <dynamic, dynamic>{};
     final rawOutput = detailedInfo['outputStatus'];
@@ -649,12 +659,19 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
     ];
   }
 
-  String _formatErikaUpscalerMode(String mode) => PlayerUpscalerMode.values
-      .where((value) => value.name == mode || value.nativeName == mode)
-      .firstOrNull?.label ?? mode;
+  String _formatErikaUpscalerMode(String mode) =>
+      PlayerUpscalerMode.values
+          .where((value) => value.name == mode || value.nativeName == mode)
+          .firstOrNull
+          ?.label ??
+      mode;
 
-  String _formatErikaUpscalerBackend(String backend) => PlayerUpscalerBackendStatus.values
-      .where((value) => value.name == backend).firstOrNull?.label ?? backend;
+  String _formatErikaUpscalerBackend(String backend) =>
+      PlayerUpscalerBackendStatus.values
+          .where((value) => value.name == backend)
+          .firstOrNull
+          ?.label ??
+      backend;
 
   String _formatMicrosAsMs(int micros) {
     if (micros <= 0) {
@@ -662,8 +679,6 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
     }
     return '${(micros / 1000.0).toStringAsFixed(2)} ms';
   }
-
-  bool get _isErikaKernel => _playerKernelName.toLowerCase().contains('erika');
 
   // A Dolby Vision profile the container signals; else Erika's transfer
   // function: 1 sRGB, 2 BT.1886, 3 PQ, 4 HLG.
@@ -679,144 +694,48 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
     };
   }
 
-  List<InfoItem> _getAudioInfo(VideoPlayerState videoState) {
-    final mediaInfo = videoState.player.mediaInfo;
-    final audioStreams = mediaInfo.audio;
-    final playerKernelName = _playerKernelName; // 使用缓存的内核名称
+  String _formatBitRate(num? bits) => bits != null && bits.isFinite && bits > 0
+      ? '${(bits / 1000).toStringAsFixed(0)} kbps'
+      : '未知';
 
-    if (audioStreams == null || audioStreams.isEmpty) {
-      return [
-        InfoItem('编解码器', '未知'),
-        InfoItem('采样率', '未知'),
-        InfoItem('声道', '未知'),
-        InfoItem('码率', '未知'),
-      ];
+  List<InfoItem> _getAudioInfo(
+    PlayerMediaInfo mediaInfo,
+    Map<String, dynamic> detailedInfo,
+    int? index,
+  ) {
+    final streams = mediaInfo.audio ?? const [];
+    final active = index != null && index >= 0 && index < streams.length
+        ? streams[index]
+        : streams.firstOrNull;
+    final codec = active?.codec;
+    final mpv = detailedInfo['mpvProperties'] as Map? ?? const {};
+    final params = detailedInfo['audioParams'] as Map? ?? const {};
+    final audioCodec = _normalizeText(mpv['audio-codec']) ??
+        _normalizeText(mpv['audio-codec-name']) ??
+        _normalizeText(codec?.name);
+    int? positive(Object? value) {
+      final number = _toNum(value);
+      return number != null && number.isFinite && number > 0
+          ? number.toInt()
+          : null;
     }
 
-    final audioStream = audioStreams.first;
-    final codec = audioStream.codec;
-
-    // 根据播放器内核类型处理信息
-    if (_isErikaKernel) {
-      final codecName = codec.name ?? 'unknown';
-      final sampleRate = codec.sampleRate != null && codec.sampleRate! > 0
-          ? '${codec.sampleRate} Hz'
-          : '未知';
-      final channels = codec.channels != null && codec.channels! > 0
-          ? _formatChannels(codec.channels!)
-          : '未知';
-      final sampleFormat = audioStream.metadata['sampleFormat'];
-      final bitRate = codec.bitRate != null && codec.bitRate! > 0
-          ? '${(codec.bitRate! / 1000).toStringAsFixed(0)} kbps'
-          : '未知';
-      return [
-        InfoItem('编解码器', codecName),
-        InfoItem('采样率', sampleRate),
-        InfoItem('声道', channels),
-        if (sampleFormat != null) InfoItem('采样格式', sampleFormat),
-        InfoItem('码率', bitRate),
-      ];
-    } else if (playerKernelName.toLowerCase().contains('mdk')) {
-      // MDK播放器：解析完整的参数字符串
-      final codecParamsString = codec.name ?? '';
-      final codecInfo = _parseAudioCodecParams(codecParamsString);
-
-      final codecName = codecInfo['codec'] ?? 'aac';
-      final profile = codecInfo['profile'] ?? '';
-      final profileText = profile.isNotEmpty ? ' $profile' : '';
-
-      final sampleRate = codecInfo['sampleRate'] ?? '未知';
-      String channels = codec.channels != null && codec.channels! > 0
-          ? _formatChannels(codec.channels!)
-          : '未知';
-      final bitRate = codecInfo['bitRate'] ?? '未知';
-      // 声道回退：从解析结果中读取 channels 数字
-      if (channels == '未知' && codecInfo['channels'] != null) {
-        final ch = int.tryParse(codecInfo['channels']!);
-        if (ch != null && ch > 0) channels = _formatChannels(ch);
-      }
-
-      return [
-        InfoItem('编解码器', '$codecName$profileText'),
-        InfoItem('采样率', sampleRate),
-        InfoItem('声道', channels),
-        InfoItem('码率', bitRate),
-      ];
-    } else {
-      // Media Kit播放器：通过抽象层接口获取更详细信息
-      String codecName = '未知';
-      String sampleRate = '未知';
-      String channels = '未知';
-      String bitRate = '未知';
-
-      final detailedInfo = _detailedInfoFor(videoState);
-      // 使用详细信息（若异步已填充，则优先）
-      if (detailedInfo.isNotEmpty) {
-        final mpvProps = detailedInfo['mpvProperties'] as Map?;
-        if (mpvProps != null) {
-          final audioCodec =
-              mpvProps['audio-codec'] ?? mpvProps['audio-codec-name'];
-          if (audioCodec != null) {
-            codecName = _sanitizeCodecName(audioCodec.toString());
-          }
-          final audioSampleRate = _toNum(mpvProps['audio-samplerate']);
-          if (audioSampleRate != null && audioSampleRate > 0) {
-            sampleRate = '${audioSampleRate.toInt()} Hz';
-          }
-          // 多来源尝试获取声道数
-          final chPicked = _pickChannels(mpvProps);
-          if (chPicked != null && chPicked > 0) {
-            channels = _formatChannels(chPicked);
-          }
-          final audioBitrateValue = _toNum(mpvProps['audio-bitrate']);
-          if (audioBitrateValue != null && audioBitrateValue > 0) {
-            bitRate = '${(audioBitrateValue / 1000).toStringAsFixed(0)} kbps';
-          }
-        }
-
-        // 备用：从audioParams获取
-        if (sampleRate == '未知' || channels == '未知') {
-          final audioParams = detailedInfo['audioParams'] as Map?;
-          if (audioParams != null) {
-            final sr = audioParams['sampleRate'];
-            if (sampleRate == '未知' && sr is num && sr > 0) {
-              sampleRate = '${sr} Hz';
-            }
-            final ch = audioParams['channels'];
-            if (channels == '未知' && ch is num && ch > 0) {
-              channels = _formatChannels(ch.toInt());
-            }
-          }
-        }
-
-        // 备用：从轨道信息获取编解码器名
-        if (codecName == '未知') {
-          final tracks = detailedInfo['tracks'] as Map?;
-          final audios = tracks != null ? tracks['audio'] : null;
-          if (audios is List && audios.isNotEmpty) {
-            final a0 = audios.first;
-            if (a0 is Map && a0['codec'] != null) {
-              codecName = a0['codec'].toString();
-            }
-          }
-        }
-      }
-
-      // 如果还是未知，尝试从基础信息获取
-      if (codecName == '未知') {
-        codecName = audioStream.codec.name ?? 'unknown';
-      }
-      if (channels == '未知' && codec.channels != null && codec.channels! > 0) {
-        channels = _formatChannels(codec.channels!);
-      }
-
-      return [
-        InfoItem('编解码器', codecName),
-        InfoItem('采样率', sampleRate),
-        InfoItem('声道', channels),
-        InfoItem('码率', bitRate),
-      ];
-    }
+    final sampleRate = positive(mpv['audio-samplerate']) ??
+        positive(params['sampleRate']) ??
+        positive(codec?.sampleRate);
+    final channels = positive(_pickChannels(mpv)) ??
+        positive(params['channels']) ??
+        positive(codec?.channels);
+    final bitRate = positive(mpv['audio-bitrate']) ?? codec?.bitRate;
+    final sampleFormat = active?.metadata['sampleFormat'];
+    return [
+      InfoItem(
+          '编解码器', audioCodec == null ? '未知' : _sanitizeCodecName(audioCodec)),
+      InfoItem('采样率', sampleRate == null ? '未知' : '$sampleRate Hz'),
+      InfoItem('声道', channels == null ? '未知' : _formatChannels(channels)),
+      if (sampleFormat != null) InfoItem('采样格式', sampleFormat),
+      InfoItem('码率', _formatBitRate(bitRate)),
+    ];
   }
 
   List<InfoItem> _getDanmakuInfo(VideoPlayerState videoState) {
@@ -877,83 +796,45 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
   }
 
   List<InfoItem> _getNetworkInfo(VideoPlayerState videoState) {
-    final currentPath = videoState.currentVideoPath;
-    final isStreaming = currentPath?.startsWith('http') == true ||
-        currentPath?.startsWith('jellyfin://') == true ||
-        currentPath?.startsWith('emby://') == true;
-
-    if (!isStreaming) {
+    final path = videoState.currentVideoPath;
+    final info = playbackSourceInfo(path);
+    if (info.protocol == null) {
       return [
-        InfoItem('类型', '本地文件'),
-        InfoItem('路径', currentPath?.split('/').last ?? '未知'),
+        InfoItem('类型', info.type),
+        InfoItem('文件名', playbackSourceLabel(path, fileNameOnly: true) ?? '未知'),
       ];
     }
 
     return [
-      InfoItem('类型', _getStreamType(currentPath)),
-      InfoItem('协议', _getProtocol(currentPath)),
-      InfoItem('缓冲状态', '良好'),
-      InfoItem('网络延迟', '< 50ms'),
+      InfoItem('类型', info.type),
+      InfoItem('协议', info.protocol!),
+      if (videoState.player.supportsBufferingTelemetry)
+        InfoItem('缓冲状态', videoState.isBuffering ? '缓冲中' : '未在缓冲'),
+      if (videoState.bufferedPosition > videoState.position.inMilliseconds)
+        InfoItem(
+            '已缓冲至',
+            _formatDuration(
+                Duration(milliseconds: videoState.bufferedPosition))),
     ];
   }
 
   List<InfoItem> _getTranscodeInfo(VideoPlayerState videoState) {
-    final currentPath = videoState.currentVideoPath;
-    final isJellyfin = currentPath?.startsWith('jellyfin://') == true;
-    final isEmby = currentPath?.startsWith('emby://') == true;
-
-    if (!isJellyfin && !isEmby) {
-      return [InfoItem('状态', '不适用 (本地播放)')];
-    }
-
-    // 获取实际播放URL来判断是否在转码
-    // 对于流媒体，我们需要检查实际的播放URL格式
-    final actualUrl = videoState.currentActualPlayUrl;
-    bool isTranscoding = false;
-    String transcodeType = '未知';
-
-    if (actualUrl != null) {
-      if (actualUrl.contains('master.m3u8')) {
-        isTranscoding = true;
-        transcodeType = 'HLS 转码';
-      } else if (actualUrl.contains('stream.') ||
-          actualUrl.contains('/stream/')) {
-        isTranscoding = true;
-        transcodeType = '流转码';
-      } else if (actualUrl.contains('/original/') ||
-          actualUrl.contains('original')) {
-        isTranscoding = false;
-        transcodeType = '直接播放';
-      }
-    }
-
-    if (isTranscoding) {
-      return [
-        InfoItem('状态', transcodeType, true),
-        InfoItem('协议', isJellyfin ? 'Jellyfin HLS' : 'Emby HLS'),
-        InfoItem('说明', '服务器正在转码视频流'),
-      ];
-    } else {
-      return [
-        InfoItem('状态', '直接播放', false),
-        InfoItem('协议', isJellyfin ? 'Jellyfin API' : 'Emby API'),
-        InfoItem('传输方式', 'HTTP直连'),
-      ];
-    }
+    final session = videoState.currentPlaybackSession;
+    final container = session?.transcodingContainer;
+    return [
+      InfoItem('状态', playbackTranscodeLabel(session),
+          session?.isTranscoding == true),
+      if (session?.isTranscoding == true &&
+          container != null &&
+          container.isNotEmpty)
+        InfoItem('转码容器', container),
+    ];
   }
 
-  bool _isTranscoding(VideoPlayerState videoState) {
-    final currentPath = videoState.currentVideoPath;
-    return currentPath?.startsWith('jellyfin://') == true ||
-        currentPath?.startsWith('emby://') == true;
-  }
-
-  bool _isStreamingSource(VideoPlayerState videoState) {
-    final currentPath = videoState.currentVideoPath;
-    return currentPath?.startsWith('http') == true ||
-        currentPath?.startsWith('https') == true ||
-        currentPath?.startsWith('jellyfin://') == true ||
-        currentPath?.startsWith('emby://') == true;
+  bool _isMediaServer(VideoPlayerState videoState) {
+    final path = videoState.currentVideoPath;
+    return path?.startsWith('jellyfin://') == true ||
+        path?.startsWith('emby://') == true;
   }
 
   String _getStatusText(PlayerStatus status) {
@@ -979,21 +860,6 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
 
   bool _isStatusActive(PlayerStatus status) {
     return status == PlayerStatus.playing;
-  }
-
-  String _getStreamType(String? path) {
-    if (path?.startsWith('jellyfin://') == true) return 'Jellyfin流媒体';
-    if (path?.startsWith('emby://') == true) return 'Emby流媒体';
-    if (path?.startsWith('http') == true) return 'HTTP流媒体';
-    return '未知';
-  }
-
-  String _getProtocol(String? path) {
-    if (path?.startsWith('https://') == true) return 'HTTPS';
-    if (path?.startsWith('http://') == true) return 'HTTP';
-    if (path?.startsWith('jellyfin://') == true) return 'Jellyfin API';
-    if (path?.startsWith('emby://') == true) return 'Emby API';
-    return '未知';
   }
 
   String _formatDuration(Duration duration) {
@@ -1058,54 +924,6 @@ class _PlaybackInfoMenuState extends State<PlaybackInfoMenu> {
       final bitRate = int.tryParse(result['bitRate']!) ?? 0;
       if (bitRate > 0) {
         result['bitRate'] = '${(bitRate / 1000000).toStringAsFixed(1)} Mbps';
-      }
-    }
-
-    return result;
-  }
-
-  // 解析音频编解码器参数字符串
-  Map<String, String> _parseAudioCodecParams(String codecString) {
-    final Map<String, String> result = {};
-
-    // 解析 AudioCodecParameters(codec: aac, tag: 1630826605, profile: 1, level: -99, bitRate: 128000, isFloat: true, isUnsigned: false, isPlanar: true, channels: 2 @44100Hz, blockAlign: 0, frameSize: 1024)
-    final RegExp regExp = RegExp(r'(\w+):\s*([^,)]+)');
-    final matches = regExp.allMatches(codecString);
-
-    for (final match in matches) {
-      final key = match.group(1);
-      final value = match.group(2);
-      if (key != null && value != null) {
-        result[key] = value.trim();
-      }
-    }
-
-    // 特殊处理采样率和声道
-    final channelMatch =
-        RegExp(r'channels:\s*(\d+)\s*@\s*(\d+)Hz').firstMatch(codecString);
-    if (channelMatch != null) {
-      final sampleRate = int.tryParse(channelMatch.group(2) ?? '') ?? 0;
-      result['sampleRate'] = '${(sampleRate / 1000).toStringAsFixed(1)} kHz';
-      result['channels'] = channelMatch.group(1) ?? '';
-    }
-
-    // 特殊处理码率
-    if (result['bitRate'] != null) {
-      final bitRate = int.tryParse(result['bitRate']!) ?? 0;
-      if (bitRate > 0) {
-        result['bitRate'] = '${(bitRate / 1000).toStringAsFixed(0)} kbps';
-      }
-    }
-
-    // 格式化 profile
-    if (result['profile'] != null) {
-      final profile = result['profile'];
-      if (profile == '1') {
-        result['profile'] = 'AAC-LC';
-      } else if (profile == '2') {
-        result['profile'] = 'AAC-HE';
-      } else {
-        result['profile'] = 'Profile $profile';
       }
     }
 
