@@ -18,6 +18,7 @@ import '../harness_hooks.dart' show HarnessHooks;
 import '../harness_redaction.dart';
 import '../state/views.dart' show publicTaskFacts;
 import '../state/query.dart';
+import '../tasks/sqlite_job_store.dart';
 
 part 'download_returns.dart';
 part 'library_arrivals.dart';
@@ -808,8 +809,11 @@ final class Followups {
     }.contains(event)) {
       return null;
     }
-    final downloads =
-        fresh ? await tasks.allDownloads() : await tasks.changedDownloads();
+    final downloads = !fresh
+        ? await tasks.changedDownloads()
+        : event == 'download.file_completed' && condition['objectId'] is String
+            ? await tasks.withCompletedFile(condition['objectId'] as String)
+            : await tasks.allDownloads();
     final slice = _Slice();
     // Download completion can be reconstructed from the persisted task.
     if (event == 'download.file_completed') {
@@ -817,6 +821,7 @@ final class Followups {
         if (slice.due) await slice.breathe();
         for (final file in (job.checkpoint['completedFiles'] as List? ?? [])
             .cast<JsonMap>()) {
+          if (slice.due) await slice.breathe();
           final objectId = file['objectId'] as String;
           if (file['verification'] != 'verified' ||
               condition['objectId'] != null &&
@@ -900,6 +905,15 @@ final class Followups {
       for (final row in rows)
         if (row['state'] == 'waiting') row['id']
     });
+    for (final row in rows) {
+      if (row['state'] != 'waiting' || _checked.contains(row['id'])) continue;
+      if (row['condition'] case {
+        'event': 'download.file_completed',
+        'objectId': final String id,
+      }) {
+        tasks.watchedFiles.add(id);
+      }
+    }
     // Resolve one-shot subscriptions before deciding which facts they own.
     for (final row in [
       ...rows.where((row) => row['automatic'] != 'download'),
@@ -1329,6 +1343,19 @@ final class _Tasks {
   final bool all;
   final _stored = <String, Job?>{};
   List<Job>? _allDownloads, _changedDownloads;
+  final watchedFiles = <String>{};
+  List<Job>? _fileJobs;
+
+  /// On recovery, several subscriptions may need to reconstruct completions
+  /// from the same history. Read only their targets, once per sweep, and
+  /// preserve the task order used to select the first matching occurrence.
+  Future<List<Job>> withCompletedFile(String id) async {
+    final store = engine.store;
+    if (store is SqliteJobStore && watchedFiles.contains(id)) {
+      return _fileJobs ??= await store.downloadsWithFiles(watchedFiles);
+    }
+    return allDownloads();
+  }
 
   /// [id] as stored now; null when there is no such task.
   Future<Job?> stored(String id) async {
@@ -1365,8 +1392,7 @@ final class _Tasks {
   Future<List<Job>> changedDownloads() async =>
       _changedDownloads ??= await changedWhere((job) => job.type == 'download');
 
-  /// Tasks of [types], in the order the engine lists them: every one when
-  /// reconciling, else the changed ones.
+  /// Candidates for automatic returns, in the order the engine lists them.
   Future<List<Job>> ofTypes(
       List<String> types, bool Function(Job) wanted) async {
     if (!all) {
@@ -1377,11 +1403,14 @@ final class _Tasks {
         for (final type in types) ...jobs.where((job) => job.type == type)
       ];
     }
+    final store = engine.store;
     return [
       for (final type in types)
-        for (final job in type == 'download'
-            ? await allDownloads()
-            : await engine.list(type: type))
+        for (final job in store is SqliteJobStore
+            ? await store.returnCandidates(type)
+            : type == 'download'
+                ? await allDownloads()
+                : await engine.list(type: type))
           if (wanted(job)) job
     ];
   }
@@ -1390,7 +1419,7 @@ final class _Tasks {
 /// Gives the event loop a turn once [budget] of work ran without one, so a
 /// long pass never holds the isolate for longer than about that.
 final class _Slice {
-  static const budget = Duration(milliseconds: 2);
+  static const budget = Duration(microseconds: 400);
   final _clock = Stopwatch()..start();
   bool get due => _clock.elapsed >= budget;
   Future<void> breathe() async {

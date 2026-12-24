@@ -14,6 +14,24 @@ void main() {
   });
   tearDown(() => engine.close());
 
+  test('commits share the immutable public snapshot without exposing inputs',
+      () async {
+    await engine.start();
+    final job = await engine.submit(
+        type: 'test', title: 'Scan', input: {'root': 'fixture'});
+    final context = await executor.entered.future;
+    final ids = List.generate(1500, (i) => 'file-$i');
+    final done = await context.succeed(verified(details: {'fileIds': ids}));
+    ids.clear();
+    final event = (await store.events(job.jobId)).last;
+    expect(event.snapshot, same(done.toJson()));
+    expect(event.snapshot, isNot(contains('input')));
+    final details = (event.snapshot['receipt'] as Map)['details'] as Map;
+    expect(details['fileIds'], hasLength(1500));
+    expect(() => (details['fileIds'] as List).clear(), throwsUnsupportedError);
+    expect(() => event.snapshot['title'] = 'changed', throwsUnsupportedError);
+  });
+
   test('only the receipt of a finished job can be amended', () async {
     await engine.start();
     final submitted = await engine.submit(type: 'test', title: 'Amend');
