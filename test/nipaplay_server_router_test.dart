@@ -1,4 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:nipaplay/services/nipaplay_server_router.dart';
 import 'package:nipaplay/services/random_recommendation_service.dart';
 import 'package:nipaplay/utils/network_settings.dart';
@@ -11,6 +15,39 @@ void seedAutoRegion(String region, {Duration age = Duration.zero}) {
     NetworkSettings.autoRegionKey: region,
     NetworkSettings.autoRegionAtKey: at,
   });
+}
+
+class _Probes {
+  _Probes({this.region = 'CN', this.gate});
+
+  final String region;
+  final Completer<void>? gate;
+  final firstRequest = Completer<void>();
+  final requests = <Uri>[];
+
+  Future<T> run<T>(Future<T> Function() body) => http.runWithClient(
+        body,
+        () => MockClient((request) async {
+          requests.add(request.url);
+          if (!firstRequest.isCompleted) firstRequest.complete();
+          await gate?.future;
+          if (request.url == NipaplayServerRouter.regionProbeUri) {
+            return http.Response('{"region":"$region","ip":"192.0.2.1"}', 200);
+          }
+          return http.Response('ok', 200);
+        }),
+      );
+
+  void expectOneRound() {
+    expect(requests, hasLength(3));
+    expect(
+        requests,
+        unorderedEquals([
+          NipaplayServerRouter.regionProbeUri,
+          for (final server in NetworkSettings.officialServers)
+            Uri.parse('$server/healthz'),
+        ]));
+  }
 }
 
 void main() {
@@ -150,14 +187,68 @@ void main() {
         NetworkSettings.autoRegionChina,
         age: NipaplayServerRouter.regionTtl + const Duration(minutes: 1),
       );
-      final prefs = await SharedPreferences.getInstance();
-      expect(
-        NetworkSettings.cachedAutoRegion(
-          prefs,
-          NipaplayServerRouter.regionTtl,
-        ),
-        isNull,
-      );
+      final probes = _Probes(region: 'OVERSEAS');
+      final server =
+          await probes.run(NipaplayServerRouter.instance.effectiveServer);
+      expect(server, NetworkSettings.hongKongServer);
+      probes.expectOneRound();
+    });
+
+    test('concurrent startup shares region and health probes and notifies once',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final router = NipaplayServerRouter.instance;
+      final probes = _Probes();
+      var changes = 0;
+      void changed() => changes++;
+      router.snapshotNotifier.addListener(changed);
+      addTearDown(() => router.snapshotNotifier.removeListener(changed));
+      await probes.run(() async {
+        final results = await Future.wait([
+          for (var i = 0; i < 24; i++)
+            if (i.isEven) router.effectiveServer() else router.officialServer(),
+        ]);
+        expect(results, everyElement(NetworkSettings.chinaServer));
+        expect(await router.effectiveServer(), NetworkSettings.chinaServer);
+      });
+      probes.expectOneRound();
+      expect(changes, 1);
+      expect(router.snapshot?.detectedIp, '192.0.2.1');
+    });
+
+    test(
+        'simultaneous manual refresh uses one new round even with a warm cache',
+        () async {
+      seedAutoRegion(NetworkSettings.autoRegionOverseas);
+      final router = NipaplayServerRouter.instance;
+      final probes = _Probes();
+      final servers = await probes.run(() => Future.wait([
+            router.refresh(),
+            router.refresh(),
+            router.officialServer(forceRefresh: true),
+            router.effectiveServer(forceRefresh: true),
+          ]));
+      expect(servers, everyElement(NetworkSettings.chinaServer));
+      probes.expectOneRound();
+    });
+
+    test('a manual server choice wins while automatic detection is pending',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final router = NipaplayServerRouter.instance;
+      final gate = Completer<void>();
+      final probes = _Probes(gate: gate);
+      const custom = 'https://new.example/dandanplay';
+      await probes.run(() async {
+        final pending = router.effectiveServer();
+        await probes.firstRequest.future;
+        await NetworkSettings.setDandanplayServer(custom);
+        gate.complete();
+        expect(await pending, custom);
+      });
+      expect(router.snapshot?.mode, DandanplayServerMode.custom);
+      expect(router.snapshot?.effectiveServer, custom);
+      expect(router.snapshot?.detectedRegion, isNull);
     });
 
     test('fixed modes ignore the cached region', () async {
@@ -294,38 +385,62 @@ void main() {
       seedAutoRegion(NetworkSettings.autoRegionChina);
 
       for (var i = 0; i < NipaplayServerRouter.failureThreshold; i++) {
-        router.reportFailure(chinaUri);
+        await router.reportFailure(chinaUri);
       }
-      // 故障转移是异步落盘的，等待微任务队列清空。
-      await Future<void>.delayed(const Duration(milliseconds: 50));
 
-      final prefs = await SharedPreferences.getInstance();
-      expect(
-        NetworkSettings.activeFailover(prefs),
-        NetworkSettings.hongKongServer,
-      );
+      expect(router.snapshot?.failoverActive, isTrue);
+      expect(router.snapshot?.failoverServer, NetworkSettings.hongKongServer);
       expect(
         await router.effectiveServer(),
         NetworkSettings.hongKongServer,
       );
     });
 
-    test('a success clears the failure counter before the threshold',
+    test('the backup remains selected for the full cooldown', () async {
+      seedAutoRegion(NetworkSettings.autoRegionChina);
+      for (final server in [chinaUri, hongKongUri]) {
+        for (var i = 0; i < NipaplayServerRouter.failureThreshold; i++) {
+          await router.reportFailure(server);
+        }
+        expect(await router.effectiveServer(), NetworkSettings.hongKongServer);
+        expect(router.snapshot?.failoverServer, NetworkSettings.hongKongServer);
+      }
+      final probes = _Probes();
+      expect(await probes.run(router.refresh), NetworkSettings.chinaServer);
+      probes.expectOneRound();
+      expect(router.snapshot?.failoverActive, isFalse);
+    });
+
+    test('fixed mode stays on the selected server even on repeated failures',
         () async {
+      await NetworkSettings.setDandanplayServerMode(DandanplayServerMode.china);
+      for (var i = 0; i < NipaplayServerRouter.failureThreshold; i++) {
+        await router.reportFailure(chinaUri);
+      }
+      final probes = _Probes();
+      expect(await probes.run(router.effectiveServer),
+          NetworkSettings.chinaServer);
+      expect(probes.requests, isEmpty);
+      expect(router.snapshot?.failoverActive, isFalse);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.containsKey(NetworkSettings.failoverServerKey), isFalse);
+    });
+
+    test('a success clears the failure counter before the threshold', () async {
       seedAutoRegion(NetworkSettings.autoRegionChina);
 
       for (var i = 0; i < NipaplayServerRouter.failureThreshold - 1; i++) {
-        router.reportFailure(chinaUri);
+        await router.reportFailure(chinaUri);
       }
       router.reportSuccess(chinaUri);
-      router.reportFailure(chinaUri);
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await router.reportFailure(chinaUri);
 
-      final prefs = await SharedPreferences.getInstance();
-      expect(NetworkSettings.activeFailover(prefs), isNull);
+      expect(await router.effectiveServer(), NetworkSettings.chinaServer);
+      expect(router.snapshot?.failoverServer, isNull);
     });
 
     test('an expired failover entry is ignored', () async {
+      seedAutoRegion(NetworkSettings.autoRegionChina);
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(
         NetworkSettings.failoverServerKey,
@@ -337,17 +452,17 @@ void main() {
             .subtract(const Duration(minutes: 1))
             .millisecondsSinceEpoch,
       );
-      expect(NetworkSettings.activeFailover(prefs), isNull);
+      expect(await router.effectiveServer(), NetworkSettings.chinaServer);
+      expect(router.snapshot?.failoverActive, isFalse);
     });
 
     test('custom mode never fails over to an official gateway', () async {
       await NetworkSettings.setDandanplayServer('https://third.example/api');
       for (var i = 0; i < NipaplayServerRouter.failureThreshold; i++) {
-        router.reportFailure(chinaUri);
+        await router.reportFailure(chinaUri);
       }
-      await Future<void>.delayed(const Duration(milliseconds: 50));
-      final prefs = await SharedPreferences.getInstance();
-      expect(NetworkSettings.activeFailover(prefs), isNull);
+      expect(await router.effectiveServer(), 'https://third.example/api');
+      expect(router.snapshot?.failoverServer, isNull);
     });
   });
 }

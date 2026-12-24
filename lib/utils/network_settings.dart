@@ -93,12 +93,8 @@ class NetworkSettings {
   static String hostOf(Uri uri) => uri.host.toLowerCase();
 
   /// 当前弹弹play网关选择模式。
-  static Future<DandanplayServerMode> getDandanplayServerMode() async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_dandanplayModeKey);
-    if (raw != null) return _modeFromToken(raw);
-    return _migrateMode(prefs);
-  }
+  static Future<DandanplayServerMode> getDandanplayServerMode() async =>
+      serverModeOf(await SharedPreferences.getInstance());
 
   /// 设置弹弹play网关选择模式。
   static Future<void> setDandanplayServerMode(
@@ -114,10 +110,10 @@ class NetworkSettings {
     print('[网络设置] 弹弹play服务器模式已切换到: ${_modeToken(mode)}');
   }
 
-  /// 旧版本只保存了服务器 URL，这里把它迁移成新模式。
-  static Future<DandanplayServerMode> _migrateMode(
-    SharedPreferences prefs,
-  ) async {
+  /// 从同一份偏好中读取当前模式，兼容仅存储服务器 URL 的旧版本。
+  static DandanplayServerMode serverModeOf(SharedPreferences prefs) {
+    final raw = prefs.getString(_dandanplayModeKey);
+    if (raw != null) return _modeFromToken(raw);
     final stored = prefs.getString(_dandanplayServerKey);
     if (stored == null || stored.trim().isEmpty) {
       return DandanplayServerMode.auto;
@@ -139,30 +135,29 @@ class NetworkSettings {
   /// 自动模式在此读取 [NipaplayServerRouter] 写入的缓存判定，
   /// 不发起任何网络请求；需要刷新判定请使用
   /// `NipaplayServerRouter.instance.effectiveServer()`。
-  static Future<String> getDandanplayServer() async {
-    final prefs = await SharedPreferences.getInstance();
-    final mode = await getDandanplayServerMode();
-    switch (mode) {
+  static Future<String> getDandanplayServer() async =>
+      serverOf(await SharedPreferences.getInstance());
+
+  /// 路由探测结束时同步读取最新选择，避免在等待网络的过程中覆盖手动切换。
+  static String serverOf(SharedPreferences prefs, {bool officialOnly = false}) {
+    switch (serverModeOf(prefs)) {
       case DandanplayServerMode.hongKong:
         return hongKongServer;
       case DandanplayServerMode.china:
         return chinaServer;
       case DandanplayServerMode.custom:
-        final custom = customServerOf(prefs);
-        // 数据异常（模式为自定义但地址缺失）时回落到自动判定的结果。
-        if (custom.isNotEmpty) return custom;
-        final failover = activeFailover(prefs);
-        if (failover != null) return failover;
-        return prefs.getString(autoRegionKey) == autoRegionChina
-            ? chinaServer
-            : hongKongServer;
+        if (!officialOnly) {
+          final custom = customServerOf(prefs);
+          if (custom.isNotEmpty) return custom;
+        }
+        break;
       case DandanplayServerMode.auto:
-        final failover = activeFailover(prefs);
-        if (failover != null) return failover;
-        return prefs.getString(autoRegionKey) == autoRegionChina
-            ? chinaServer
-            : hongKongServer;
+        break;
     }
+    return activeFailover(prefs) ??
+        (prefs.getString(autoRegionKey) == autoRegionChina
+            ? chinaServer
+            : hongKongServer);
   }
 
   /// 读取用户自定义服务器地址（未设置时返回空串）。
