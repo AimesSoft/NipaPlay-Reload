@@ -107,7 +107,7 @@ final class DanmakuService {
   Future<JsonMap> availability(
       DanmakuVideo video, String attemptedCacheKey, String? bindingId) async {
     final classic = video.sourceId == 'dandanplay'
-        ? await DanmakuCacheManager.getDanmakuFromCache(video.videoId)
+        ? await DanmakuCacheManager.cachedCount(video.videoId)
         : null;
     final binding = bindingId == null
         ? null
@@ -125,7 +125,7 @@ final class DanmakuService {
       'observedAt': DateTime.now().toUtc().toIso8601String(),
       'classicCache': {
         'present': classic != null,
-        'count': classic?.length ?? 0
+        'count': classic ?? 0
       },
       'assignedCache': {'cacheKey': assignedKey, 'count': assignedCount},
       'attemptedCache': {

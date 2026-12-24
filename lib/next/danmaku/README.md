@@ -246,9 +246,13 @@ git diff --check
 
 ## 视频旁的弹幕与播放取得的池
 
-本地文件入索引（含扫描、下载登记和已有路径的重新索引）会通知单读者后台队列。队列和 Classic 共用 `localDanmakuCandidates` 的排名、八候选上限及解析入口；保存第一份可播放的 XML/JSON。应用启动和每 30 秒复核已索引本地位置：大小、修改时间与文件内容修订未变就不重读；改变就刷新原绑定；消失或解析失败保留上次读到的事实并标为不可用。文件恢复仍使用原绑定 ID，用户的开关和偏移保留。
+扫描、下载或重新登记本地视频时，后台队列会检查视频旁的 XML 和 JSON。Classic 与 Next 采用同一套文件名匹配规则，最多依次尝试 8 个候选文件，采用第一份可播放的弹幕。文件名必须能对应视频，例如 `EP1.mkv` 可以匹配 `EP1.弹幕.xml`，不会匹配 `EP10.xml`。只有目录中能确认唯一视频时，才会自动采用 `danmaku.xml`、`comments.json` 等通用名称。
 
-`danmaku_bindings.local_file` 是本地路径引用，含声明的平台/视频号、条数、大小、修改与读取时间及无正文的时间计数。`cache_key=sidecar:<bindingId>` 表示路径池；不写 `danmaku_cache_chunks`。热度使用持久时间计数；主视觉与播放器按引用读取正文，最多四个池留在进程内。公开 `danmaku.bindings.localFile`、`danmaku.tracks`、`danmaku.tracks(entityId)` 和 `media.metadata.ui_facts.episodes.items[].danmaku` 提供同一绑定的覆盖事实，时间计数不进入公开查询。不可用轨道不会进入热度、主视觉候选或播放挂载；上次读取时间、条数和错误仍可查询。
+应用启动和执行 `indexers.reconcile` 时会复查已登记的本地视频。每轮扫描对同一目录只列举一次文件。文件大小、修改时间、系统记录的变更时间和视频修订号都未变化时可以复用旧记录。原文件损坏后会继续尝试下一候选，全部不可用时保留上次读到的条数、时间和错误信息。恢复后沿用原绑定 ID、开关和时间偏移。
+
+`danmaku_bindings.local_file` 保存本地路径、声明的平台和视频号、文件状态、弹幕条数及按时间统计的条数。绑定使用 `cache_key=sidecar:<bindingId>`，正文保留在原文件。热度使用已保存的时间统计。主视觉和播放器需要正文时按路径在后台读取，同一版本的并发请求共用一次解析。进程内按最近使用顺序保留最多 4 个池，合计最多 10 万条弹幕，所对应的源文件总大小不超过 16 MiB。超过缓存上限的文件仍可按原有的来源限制读取。
+
+`danmaku.bindings.localFile`、`danmaku.tracks`、`danmaku.tracks(entityId)` 和 `media.metadata.ui_facts.episodes.items[].danmaku` 提供相同的绑定信息，时间统计不进入公开查询。不可用的轨道会从热度、主视觉候选和播放挂载中排除。
 
 Next 连接播放器后，同名自动加载进入这些绑定，不再调用 Classic 的第二次目录查找。`playback.tracks` 额外列出已有绑定的弹幕轨道，含 `bindingId`、来源与条数。Next 未连接时，Classic 沿用原先自动加载的策略与排名。Next 播放期间成功加载的弹弹play Classic 原始缓存也保存为 `automatic` 绑定，保留聚合池里显式的平台来源、复用当前播放器轨道；后续播放及界面能读取同一池。此路径不发出新的网络请求，也不代替 Classic 的自动匹配设置。
 

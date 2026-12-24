@@ -9,6 +9,8 @@ import 'package:nipaplay/services/danmaku_density_analyzer.dart';
 import 'package:nipaplay/services/intro_skip/danmaku_intro_detector.dart';
 import 'package:nipaplay/services/intro_skip/skip_segment.dart';
 import 'package:nipaplay/services/timeline_danmaku_service.dart';
+import 'package:nipaplay/utils/danmaku_source_merge.dart';
+import 'package:nipaplay/utils/danmaku_track_merge.dart' show sortDanmakuTimeline;
 
 /// All functions in this file run on the timeline worker, including rules,
 /// folding, density, segment detection and inspection pagination.
@@ -114,19 +116,20 @@ DanmakuTimeline buildTimeline(Map<String, Map<String, dynamic>> tracks,
       });
     }
   }
-  merged.sort((a, b) => (a['time'] as num).compareTo(b['time'] as num));
+  sortDanmakuTimeline(merged);
   final total = merged.length;
   // Detection uses the unfurled input, so hiding/folding comments cannot
   // remove the underlying evidence.
   final intro = DanmakuIntroDetector.detect([
-    for (final e in merged) DanmakuTextEntry.fromMap(e),
+    for (final e in merged)
+      if (DanmakuIntroDetector.candidateFromMap(e) case final report?) report,
   ], durationSeconds: durationMs > 0 ? durationMs / 1000 : null);
   // One slot per kind, filled by rank (Classic's `mergeSkipSegmentSlot`):
   // a signal is taken unless the slot holds a more trusted one. Signals from
   // outside (media server, manual) come first; their rank decides.
   final slots = <SkipSegmentKind, SkipSegment>{};
   void offer(SkipSegment? candidate) {
-    if (candidate == null) return;
+    if (candidate == null || !candidate.hasValidRange) return;
     final merged = mergeSkipSegmentSlot(slots[candidate.kind], candidate);
     if (merged.accepted) slots[candidate.kind] = merged.segment;
   }
@@ -162,7 +165,7 @@ DanmakuTimeline buildTimeline(Map<String, Map<String, dynamic>> tracks,
         endSeconds: math.min(end, durationMs.toDouble()) / 1000));
   }
   final segments = slots.values.toList();
-  merged = _foldSources(merged);
+  merged = foldDanmakuSources(merged, inPlace: true);
   final candidates = <String>[];
   final seen = <String>{};
   for (final e in merged) {
@@ -204,62 +207,6 @@ String normalizeSpoilerText(String text) {
   return trimmed.isEmpty ? '' : trimmed.replaceAll(RegExp(r'\s+'), ' ');
 }
 
-/// Classic's cross-source folding rules, with tuple keys instead of a JSON
-/// encoder and without cloning maps already owned by this worker.
-List<Map<String, dynamic>> _foldSources(List<Map<String, dynamic>> input) {
-  final result = <Map<String, dynamic>>[];
-  final identities = <(Object?, Object?, Object?), Map<String, dynamic>>{};
-  final groups = <(String, Object?, Object?), List<Map<String, dynamic>>>{};
-  for (final item in input) {
-    final track = item['nextTrackId'] ?? item['sourceId'] ?? item['source'];
-    final reliable = item['platformVideoId'] != null &&
-        item['platformDanmakuId'] != null && item['source'] != 'unknown';
-    final key = reliable ? (item['source'], item['platformVideoId'], item['platformDanmakuId']) : null;
-    bool hasTrack(Map<String, dynamic> candidate) =>
-        (candidate['displayMembers'] as List<Map<String, dynamic>>)
-            .any((m) => m['trackId'] == track);
-    Map<String, dynamic>? duplicate;
-    if (key != null) {
-      final candidate = identities[key];
-      if (candidate != null && candidate['nextTrackId'] != item['nextTrackId'] &&
-          candidate['foldEnabled'] == true && item['foldEnabled'] == true &&
-          !hasTrack(candidate) &&
-          ((candidate['time'] as num) - (item['time'] as num)).abs() <= .1) {
-        duplicate = candidate;
-      }
-    }
-    final text = item['content'] as String;
-    final textKey = (text, item['type'], item['color']);
-    final candidates = groups[textKey] ??= [];
-    if (duplicate == null && text.runes.length >= 8 && item['foldEnabled'] == true) {
-      for (final candidate in candidates.reversed) {
-        if ((item['time'] as num) - (candidate['time'] as num) > .1) break;
-        final candidateTrack = candidate['nextTrackId'] ?? candidate['sourceId'] ?? candidate['source'];
-        final unknown = candidate['aggregation'] == true && candidate['source'] == 'unknown' ||
-            item['aggregation'] == true && item['source'] == 'unknown';
-        if (candidateTrack != track && !hasTrack(candidate) &&
-            candidate['foldEnabled'] == true && unknown) {
-          duplicate = candidate;
-          break;
-        }
-      }
-    }
-    if (duplicate != null) {
-      final members = duplicate['displayMembers'] as List<Map<String, dynamic>>;
-      members.add({'trackId': track, 'source': item['source'], 'id': item['platformDanmakuId']});
-      duplicate['displayCount'] = members.length;
-    } else {
-      item['displayMembers'] = <Map<String, dynamic>>[
-        {'trackId': track, 'source': item['source'], 'id': item['platformDanmakuId']}];
-      item['displayCount'] = 1;
-      result.add(item);
-      candidates.add(item);
-      if (key != null) identities[key] = item;
-    }
-  }
-  return result;
-}
-
 Map<String, dynamic> pageTimeline(DanmakuTimeline timeline,
     Map<String, dynamic> input, int version, String? sessionId, double offset) {
   final position = input['positionMs'] as int? ?? 0;
@@ -268,27 +215,40 @@ Map<String, dynamic> pageTimeline(DanmakuTimeline timeline,
   final end = input['endMs'] as int? ?? position + window;
   final cursor = input['cursor'] as int? ?? 0;
   final limit = input['limit'] as int? ?? 100;
+  // Use the same rounding for the search and the returned timestamps.
+  // Inspection includes the last millisecond. Renderer windows are half open.
+  final offsetMs = offset * 1000;
+  int mapped(num seconds) => (seconds * 1000 - offsetMs).round();
+  final first = _bound(timeline, (time) => mapped(time) < start);
+  final after = _bound(timeline, (time) => mapped(time) <= end);
+  final total = math.max(0, after - first);
+  final skip = cursor.clamp(0, total);
+  final next = skip + limit.clamp(0, total - skip);
   final rows = <Map<String, dynamic>>[];
-  var total = 0;
-  for (var i = 0; i < timeline.entries.length; i++) {
-    final e = timeline.entries[i];
-    final at = ((e['time'] as num) * 1000 - offset * 1000).round();
-    if (at < start || at > end) continue;
-    if (total >= cursor && rows.length < limit) {
-      rows.add({'id': '$version:$i', 'mappedTimeMs': at,
-        'text': e['content'], 'trackId': e['nextTrackId'],
-        'provenance': e['originSource'], 'platform': e['source'],
-        'sourceId': e['sourceId'], 'foldMembers': e['displayMembers'],
-        'sourceTimeMs': e['sourceTimeMs']});
-    }
-    total++;
+  for (var i = first + skip; i < first + next; i++) {
+    final entry = timeline.entries[i];
+    rows.add({
+      'id': '$version:$i',
+      'mappedTimeMs': mapped(entry['time'] as num),
+      'text': entry['content'],
+      'trackId': entry['nextTrackId'],
+      'provenance': entry['originSource'],
+      'platform': entry['source'],
+      'sourceId': entry['sourceId'],
+      'foldMembers': entry['displayMembers'],
+      'sourceTimeMs': entry['sourceTimeMs'],
+    });
   }
-  return {'sessionId': sessionId, 'listVersion': version,
-    'view': 'display_timeline', 'positionMs': position, 'items': rows,
-    'nextCursor': cursor + rows.length < total ? cursor + rows.length : null,
-    'total': total};
+  return {
+    'sessionId': sessionId,
+    'listVersion': version,
+    'view': 'display_timeline',
+    'positionMs': position,
+    'items': rows,
+    'nextCursor': next < total ? next : null,
+    'total': total,
+  };
 }
-
 
 /// Classic's `_resolveRandomizedDanmakuColor`: the same palette and the same
 /// stable hash, so a comment keeps its colour across the two layers.
@@ -311,25 +271,28 @@ Map<String, dynamic> _randomColor(Map<String, dynamic> item) {
 }
 
 
-/// The comments shown between [from] and [to] seconds (as the renderers that
-/// lay out for themselves take them).
-List<Map<String, dynamic>> windowOf(
-    DanmakuTimeline timeline, double from, double to) {
-  int bound(double seconds) {
-    var lo = 0, hi = timeline.entries.length;
-    while (lo < hi) {
-      final mid = (lo + hi) >> 1;
-      if ((timeline.entries[mid]['time'] as num) < seconds) {
-        lo = mid + 1;
-      } else {
-        hi = mid;
-      }
+int _bound(DanmakuTimeline timeline, bool Function(num seconds) before) {
+  var lo = 0, hi = timeline.entries.length;
+  while (lo < hi) {
+    final mid = (lo + hi) >> 1;
+    if (before(timeline.entries[mid]['time'] as num)) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
     }
-    return lo;
   }
-  return timeline.entries.sublist(bound(from), bound(to));
+  return lo;
 }
 
+/// The comments shown in [from, to) seconds, with no overlap between windows.
+List<Map<String, dynamic>> windowOf(
+    DanmakuTimeline timeline, double from, double to) {
+  if (from >= to) return <Map<String, dynamic>>[];
+  return timeline.entries.sublist(
+    _bound(timeline, (time) => time < from),
+    _bound(timeline, (time) => time < to),
+  );
+}
 
 /// The `load` message of a plugin's renderer for the comments between [from]
 /// and [to] seconds of list time, as the JSON text it is sent as: built here,

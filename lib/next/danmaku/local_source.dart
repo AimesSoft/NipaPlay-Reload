@@ -1,8 +1,6 @@
 import 'dart:io';
 import 'package:nipa_harness/nipa_harness.dart';
-import 'package:nipaplay/utils/local_danmaku_bytes.dart';
-import 'package:nipaplay/utils/danmaku_parser.dart';
-import 'package:nipaplay/utils/danmaku_xml_parse.dart';
+import 'local_read.dart';
 import 'source.dart';
 
 /// Explicit local imports use Classic's parser; discovery remains with Classic.
@@ -32,6 +30,7 @@ final class LocalDanmakuSource implements DanmakuSource {
       String locator, DanmakuCancellation cancel) async {
     cancel.check();
     final path = await authorize(locator);
+    cancel.check();
     return [
       DanmakuVideo(
           sourceId: 'local',
@@ -63,41 +62,21 @@ final class LocalDanmakuSource implements DanmakuSource {
   @override
   Future<DanmakuChunkResult> fetchChunk(DanmakuVideo video, DanmakuChunk chunk,
       DanmakuCancellation cancel) async {
-    final path = await authorize(video.videoId);
-    final file = File(path);
-    if (await file.length() > 8388608) {
-      throw const SourceFailure(SourceStatus.schemaChanged);
-    }
-    final bytes = await file.readAsBytes();
     cancel.check();
-    final Map<String, dynamic> data;
+    final path = await authorize(video.videoId);
+    cancel.check();
+    // Authorize each request independently, including cache hits. A cancelled
+    // caller can stop waiting without interrupting another reader of the file.
     try {
-      data = parseLocalDanmakuBytes(bytes);
+      final entries = await Future.any<List<DanmakuEntry>>([
+        readSidecarEntries(path, fileSizeLimit: 8 * 1024 * 1024),
+        cancel.stopped
+            .then((_) => throw const SourceFailure(SourceStatus.cancelled)),
+      ]);
+      cancel.check();
+      return DanmakuChunkResult(entries);
     } on FormatException {
       throw const SourceFailure(SourceStatus.schemaChanged);
     }
-    final rows = parseDanmakuListInBackground(data['comments'] as List);
-    if (rows.isEmpty) throw const SourceFailure(SourceStatus.schemaChanged);
-    return DanmakuChunkResult([
-      for (final row in rows)
-        DanmakuEntry(
-            sourceId: 'local',
-            videoId: path,
-            platform: data['platform'] == 'unknown'
-                ? row['source'] as String? ?? 'unknown'
-                : data['platform'] as String,
-            originVideoId: row['platformVideoId'] as String? ??
-                data['platformVideoId'] as String?,
-            platformId: row['platformDanmakuId'] as String?,
-            sourceTimeMs: ((row['time'] as num) * 1000).round(),
-            text: row['content'] as String,
-            mode: row['type'] == 'top' || row['type'] == 5
-                ? 5
-                : row['type'] == 'bottom' || row['type'] == 4
-                    ? 4
-                    : 1,
-            colorRgb: parseDanmakuColorToInt(row['color']),
-            sender: row['senderId'] as String?)
-    ]);
   }
 }
