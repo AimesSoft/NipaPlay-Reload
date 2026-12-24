@@ -516,7 +516,7 @@ class FilePickerService {
       // 定义字幕文件类型组
       XTypeGroup subtitleGroup = XTypeGroup(
         label: '字幕文件',
-        extensions: const ['srt', 'ass', 'ssa', 'sub', 'sup', 'idx'],
+        extensions: const ['srt', 'vtt', 'ass', 'ssa', 'sub', 'sup', 'idx'],
         uniformTypeIdentifiers: io.Platform.isIOS
             ? [
                 'public.text',
@@ -756,13 +756,13 @@ class FilePickerService {
     if (io.Platform.isMacOS) {
       final resolvedPath =
           await SecurityBookmarkService.resolveBookmark(originalPath);
-      if (resolvedPath != null && io.File(resolvedPath).existsSync()) {
+      if (resolvedPath != null && await io.File(resolvedPath).exists()) {
         return resolvedPath;
       }
     }
 
     // 首先检查原始路径是否可访问
-    if (io.File(originalPath).existsSync()) {
+    if (await io.File(originalPath).exists()) {
       return originalPath;
     }
 
@@ -775,7 +775,7 @@ class FilePickerService {
         alternativePath = '/private$originalPath';
       }
 
-      if (io.File(alternativePath).existsSync()) {
+      if (await io.File(alternativePath).exists()) {
         return alternativePath;
       }
 
@@ -786,7 +786,7 @@ class FilePickerService {
         final fileName = p.basename(originalPath);
         final docPath = '${appDocDir.path}/Videos/$fileName';
 
-        if (io.File(docPath).existsSync()) {
+        if (await io.File(docPath).exists()) {
           return docPath;
         }
       } catch (e) {
@@ -807,7 +807,7 @@ class FilePickerService {
         'acceptedTypeGroups': [
           {
             'label': '字幕文件',
-            'extensions': ['srt', 'ass', 'ssa', 'sub', 'sup', 'idx'],
+            'extensions': ['srt', 'vtt', 'ass', 'ssa', 'sub', 'sup', 'idx'],
           }
         ],
         'confirmButtonText': '选择字幕文件',
@@ -854,6 +854,7 @@ class FilePickerService {
         'extra_mime_types': [
           'text/plain',
           'text/srt',
+          'text/vtt',
           'text/ass',
           'text/ssa',
           'text/sub',

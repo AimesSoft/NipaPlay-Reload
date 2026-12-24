@@ -172,6 +172,7 @@ final class PlaybackFixture {
         return null;
       },
       fileSelection: EpisodeFileSelectionService(
+        isAvailable: (_) async => true,
         loadHistory: (path) async {
           selectionHistoryLoads.add(path);
           return storedForSelection ?? _byPath(path);
