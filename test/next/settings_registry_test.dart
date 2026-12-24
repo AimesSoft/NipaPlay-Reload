@@ -28,10 +28,12 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import '../security/memory_vault.dart';
 
 class SettingsPlayer extends Fake
-    implements MdkPlayerAdapter, BufferingAwarePlayer, AsyncDisposablePlayer {
+    implements MdkPlayerAdapter, BufferingAwarePlayer, AsyncDisposablePlayer, ExternalAudioPlayer {
   final properties = <String, String>{};
   @override
   final buffering = ValueNotifier<bool>(false);
+  @override
+  final ChangeNotifier audioTrackChanges = ChangeNotifier();
   @override
   Future<void> disposeAsync() async {}
   @override

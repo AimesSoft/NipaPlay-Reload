@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:erika_flutter/erika_flutter.dart';
+import 'package:nipaplay/utils/font_library.dart' show findFontPath;
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:nipa_harness/nipa_harness.dart';
@@ -69,16 +70,7 @@ Future<JsonMap> erikaSubtitleStyle(Map<String, String> look) async {
   };
   final font = look['subtitle.font'] ?? '';
   final fontsDir = look['subtitle.fonts.dir'] ?? '';
-  var fontFile = '';
-  if (font.isNotEmpty && fontsDir.isNotEmpty) {
-    for (final ext in const ['ttf', 'otf', 'ttc']) {
-      final file = File('$fontsDir${Platform.pathSeparator}$font.$ext');
-      if (await file.exists()) {
-        fontFile = file.path;
-        break;
-      }
-    }
-  }
+  final fontFile = await findFontPath(fontsDir, font) ?? '';
   final margin = whole(look['subtitle.margin.x']);
   return {
     if (rgba(look['subtitle.color']) case final c?) 'primaryColorRgba': c,
@@ -120,7 +112,7 @@ Future<JsonMap> erikaSubtitleStyle(Map<String, String> look) async {
 /// list the worker built (the rules applied) and the danmaku settings go to
 /// Erika ([danmakuSink]) and NipaPlay draws none over it.
 final class ErikaDriver extends AdapterDriver
-    implements ErikaNative, KernelPictureSnapshot, SessionNativeDanmakuDriver {
+    implements ErikaNative, KernelPictureSnapshot, SessionNativeDanmakuDriver, KernelFrameTiming {
   factory ErikaDriver(KernelLease lease, KernelConfig config) {
     requireLease(lease, 'Erika');
     return ErikaDriver._(
@@ -536,6 +528,12 @@ final class ErikaDriver extends AdapterDriver
 
   @override
   Future<Duration?> readPosition() async => null;
+
+  @override
+  bool get seeksToFirstFrameAtOrAfter => true;
+
+  @override
+  Future<double?> frameRateForStep() async => adapter.videoFrameRate;
 
   @override
   MediaFacts readMedia() => mediaFromInfo(adapter.mediaInfo,

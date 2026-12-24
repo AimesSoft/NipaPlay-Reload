@@ -2,6 +2,7 @@ import 'package:fvp/mdk.dart' as mdk;
 import 'package:flutter/foundation.dart';
 // Required for Uint8List
 import './abstract_player.dart';
+import './mdk_frame_step.dart';
 import './player_enums.dart';
 import './player_data_models.dart';
 import 'dart:async';
@@ -66,21 +67,6 @@ mdk.PlaybackState _fromPlayerPlaybackState(PlayerPlaybackState state) {
   }
 }
 
-PlayerMediaType _toPlayerMediaType(mdk.MediaType type) {
-  switch (type) {
-    case mdk.MediaType.unknown:
-      return PlayerMediaType.unknown;
-    case mdk.MediaType.video:
-      return PlayerMediaType.video;
-    case mdk.MediaType.audio:
-      return PlayerMediaType.audio;
-    case mdk.MediaType.subtitle:
-      return PlayerMediaType.subtitle;
-    default:
-      throw ArgumentError('Unknown MDK MediaType: $type');
-  }
-}
-
 mdk.MediaType _fromPlayerMediaType(PlayerMediaType type) {
   switch (type) {
     case PlayerMediaType.unknown:
@@ -91,121 +77,92 @@ mdk.MediaType _fromPlayerMediaType(PlayerMediaType type) {
       return mdk.MediaType.audio;
     case PlayerMediaType.subtitle:
       return mdk.MediaType.subtitle;
-    default:
-      throw ArgumentError('Unknown PlayerMediaType: $type');
   }
 }
 
-PlayerMediaInfo _toPlayerMediaInfo(mdk.MediaInfo mdkInfo,
-    {int internalAudioTrackCount = 0}) {
+Future<T?> _probeMedia<T>(
+  mdk.Player probe,
+  String path,
+  T? Function(mdk.MediaInfo) read,
+) async {
+  try {
+    probe.mute = true;
+    probe.media = path;
+    final result = await probe.prepare().timeout(const Duration(seconds: 5));
+    return result < 0 ? null : read(probe.mediaInfo);
+  } finally {
+    await Future<void>.sync(probe.dispose);
+  }
+}
+
+Future<double?> probeLocalFrameRate(String path) => _probeMedia(
+      mdk.Player(),
+      path,
+      (info) => info.video?.firstOrNull?.codec.frameRate,
+    );
+
+List<PlayerAudioStreamInfo> _audioStreams(
+  List<mdk.AudioStreamInfo>? streams, {
+  bool external = false,
+}) {
+  return [
+    for (final (index, stream)
+        in (streams ?? const <mdk.AudioStreamInfo>[]).indexed)
+      PlayerAudioStreamInfo(
+        codec: PlayerAudioCodecParams(
+          name: stream.codec.codec,
+          bitRate: stream.codec.bitRate,
+          channels: stream.codec.channels,
+          sampleRate: stream.codec.sampleRate,
+        ),
+        title: stream.metadata['title'] ?? 'Audio track $index',
+        language: stream.metadata['language'] ?? 'unknown',
+        metadata: {
+          ...stream.metadata,
+          'codec': stream.codec.codec,
+          'channels': stream.codec.channels.toString(),
+          'samplerate': stream.codec.sampleRate.toString(),
+          'bitrate': stream.codec.bitRate.toString(),
+        },
+        rawRepresentation: stream.toString(),
+        isExternal: external,
+      ),
+  ];
+}
+
+PlayerMediaInfo _toPlayerMediaInfo(
+  mdk.MediaInfo mdkInfo,
+  List<PlayerAudioStreamInfo> externalAudio,
+) {
   return PlayerMediaInfo(
     duration: mdkInfo.duration,
-    video: mdkInfo.video?.map((v) {
-      String? codecNameValue;
-      try {
-        try {
-          dynamic trackCodecName = (v as dynamic).codecName;
-          if (trackCodecName is String && trackCodecName.isNotEmpty) {
-            codecNameValue = trackCodecName;
-          }
-        } catch (_) {}
-
-        if (codecNameValue == null) {
-          codecNameValue = v.codec.toString();
-          if (codecNameValue.startsWith('Instance of')) {
-            codecNameValue = 'Unknown Codec';
-          }
-        }
-      } catch (e) {
-        codecNameValue = 'Error Retrieving Codec';
-      }
+    video: mdkInfo.video?.map((stream) {
+      final codec = stream.codec;
+      final name = codec.codec.isEmpty ? 'unknown' : codec.codec;
       return PlayerVideoStreamInfo(
         codec: PlayerVideoCodecParams(
-            width: v.codec.width ?? 0,
-            height: v.codec.height ?? 0,
-            name: codecNameValue),
-        codecName: codecNameValue,
-      );
-    }).toList(),
-    subtitle: mdkInfo.subtitle?.map((sMdk) {
-      return PlayerSubtitleStreamInfo(
-        title: sMdk.metadata['title'] ??
-            'Subtitle track ${mdkInfo.subtitle!.indexOf(sMdk)}',
-        language: sMdk.metadata['language'] ?? 'unknown',
-        metadata: sMdk.metadata,
-        rawRepresentation: sMdk.toString(),
-      );
-    }).toList(),
-    audio: mdkInfo.audio?.map<PlayerAudioStreamInfo>((aMdk) {
-      String? codecNameValue;
-      int? bitRate;
-      int? channels;
-      int? sampleRate;
-      String? title;
-      String? language;
-      Map<String, String> metadata = {};
-      String rawRepresentation = 'Unknown Audio Track';
-
-      try {
-        rawRepresentation = aMdk.toString();
-        dynamic mdkAudioCodec = (aMdk as dynamic)?.codec;
-
-        if (mdkAudioCodec != null) {
-          try {
-            dynamic codecNameProp = (mdkAudioCodec as dynamic)?.name;
-            if (codecNameProp is String && codecNameProp.isNotEmpty) {
-              codecNameValue = codecNameProp;
-            } else {
-              codecNameValue = mdkAudioCodec.toString();
-              if (codecNameValue.startsWith('Instance of')) {
-                codecNameValue = 'Unknown Codec';
-              }
-            }
-          } catch (e) {
-            codecNameValue = mdkAudioCodec.toString();
-            if (codecNameValue.startsWith('Instance of')) {
-              codecNameValue = 'Unknown Codec';
-            }
-          }
-
-          try {
-            bitRate = (mdkAudioCodec as dynamic)?.bit_rate as int?;
-          } catch (e) {}
-          try {
-            channels = (mdkAudioCodec as dynamic)?.channels as int?;
-          } catch (e) {}
-          try {
-            sampleRate = (mdkAudioCodec as dynamic)?.sample_rate as int?;
-          } catch (e) {}
-        }
-
-        try {
-          dynamic mdkMetadata = (aMdk as dynamic)?.metadata;
-          if (mdkMetadata is Map) {
-            metadata = mdkMetadata.map(
-                (key, value) => MapEntry(key.toString(), value.toString()));
-            title = metadata['title'];
-            language = metadata['language'];
-          }
-        } catch (e) {}
-      } catch (e) {}
-
-      final trackIndex = mdkInfo.audio!.indexOf(aMdk);
-      return PlayerAudioStreamInfo(
-        codec: PlayerAudioCodecParams(
-          name: codecNameValue,
-          bitRate: bitRate,
-          channels: channels,
-          sampleRate: sampleRate,
+          width: codec.width,
+          height: codec.height,
+          name: name,
+          frameRate: codec.frameRate,
+          bitRate: codec.bitRate,
         ),
-        title: title ?? 'Audio track $trackIndex',
-        language: language ?? 'unknown',
-        metadata: metadata,
-        rawRepresentation: rawRepresentation,
-        isExternal: internalAudioTrackCount > 0 &&
-            trackIndex >= internalAudioTrackCount,
+        codecName: name,
       );
     }).toList(),
+    subtitle: mdkInfo.subtitle?.indexed.map((entry) {
+      final (index, track) = entry;
+      return PlayerSubtitleStreamInfo(
+        title: track.metadata['title'] ?? 'Subtitle track $index',
+        language: track.metadata['language'] ?? 'unknown',
+        metadata: track.metadata,
+        rawRepresentation: track.toString(),
+      );
+    }).toList(),
+    audio: [
+      ..._audioStreams(mdkInfo.audio),
+      ...externalAudio,
+    ],
   );
 }
 
@@ -214,6 +171,7 @@ class MdkPlayerAdapter
         AbstractPlayer,
         AsyncDisposablePlayer,
         AsyncSeekPlayer,
+        ExternalAudioPlayer,
         AsyncStopPlayer,
         BufferingAwarePlayer {
   final ValueNotifier<bool> _buffering = ValueNotifier<bool>(false);
@@ -227,7 +185,17 @@ class MdkPlayerAdapter
   final Map<String, String> _stickyProperties = {};
   String? _activeVideoDecoder;
   String? _activeAudioDecoder;
-  int _internalAudioTrackCount = 0; // 内部音频轨道数，用于区分外挂MKA轨道
+  // MDK indexes tracks relative to the current audio source and only
+  // exposes the main file in mediaInfo. Keep the menu's indices stable.
+  final _audioTrackVersion = ValueNotifier<int>(0);
+  @override
+  Listenable get audioTrackChanges => _audioTrackVersion;
+  int _audioRevision = 0;
+  String? _externalAudioFile;
+  List<PlayerAudioStreamInfo> _externalAudio = const [];
+  int _embeddedAudioCount = 0;
+  String? _playingAudioFile;
+  ({String? file, List<int> tracks})? _pendingAudioSelection;
   final String _httpProxy;
   // 幂等守卫：热切换主路径（步骤 3.1）与 finally 兜底会先后调用
   // disposeAsync，必须合并为同一次 teardown，杜绝 double mdkPlayerAPI_delete。
@@ -238,6 +206,9 @@ class MdkPlayerAdapter
   // Bumped by every seek, so a resume seek stops asking again once anything
   // has asked for another position.
   int _seekGeneration = 0;
+  Completer<void>? _seekDone;
+  int _transportRevision = 0;
+  int? _steppedVideoMs;
   Completer<void>? _seekSettled;
   StreamSubscription<({mdk.MediaStatus oldValue, mdk.MediaStatus newValue})>?
       _mediaStatusSubscription;
@@ -248,8 +219,14 @@ class MdkPlayerAdapter
     _applyInitialSettings();
   }
 
+  mdk.Player Function() _createAudioProbe = mdk.Player.new;
+
   @visibleForTesting
-  MdkPlayerAdapter.withPlayer(mdk.Player player) : _httpProxy = '' {
+  MdkPlayerAdapter.withPlayer(
+    mdk.Player player, {
+    mdk.Player Function()? createAudioProbe,
+  }) : _httpProxy = '' {
+    if (createAudioProbe != null) _createAudioProbe = createAudioProbe;
     _mdkPlayer = player;
     _attachMdkBufferingListener();
   }
@@ -417,7 +394,16 @@ class MdkPlayerAdapter
   @override
   set state(PlayerPlaybackState value) {
     if (_released('state=')) return;
+    if (value != PlayerPlaybackState.paused) {
+      _transportRevision++;
+      _steppedVideoMs = null;
+    }
     _mdkPlayer.state = _fromPlayerPlaybackState(value);
+    final pending = _pendingAudioSelection;
+    if (value == PlayerPlaybackState.playing && pending != null) {
+      _pendingAudioSelection = null;
+      _applyAudioSelection(pending.file, pending.tracks);
+    }
   }
 
   @override
@@ -429,10 +415,11 @@ class MdkPlayerAdapter
   set media(String value) {
     if (_isDisposed) throw StateError('MDK player is disposed');
     if (_mdkPlayer.media != value) {
+      _cancelPendingSeek();
       _buffering.value = false;
       _activeVideoDecoder = null;
       _activeAudioDecoder = null;
-      _internalAudioTrackCount = 0;
+      _resetAudioSources();
     }
     _mdkPlayer.media = value;
   }
@@ -440,8 +427,7 @@ class MdkPlayerAdapter
   @override
   PlayerMediaInfo get mediaInfo => _released('mediaInfo')
       ? PlayerMediaInfo(duration: 0)
-      : _toPlayerMediaInfo(_mdkPlayer.mediaInfo,
-          internalAudioTrackCount: _internalAudioTrackCount);
+      : _toPlayerMediaInfo(_mdkPlayer.mediaInfo, _externalAudio);
 
   @override
   List<int> get activeSubtitleTracks => _mdkPlayer.activeSubtitleTracks;
@@ -452,11 +438,63 @@ class MdkPlayerAdapter
   }
 
   @override
-  List<int> get activeAudioTracks => _mdkPlayer.activeAudioTracks;
+  List<int> get activeAudioTracks {
+    final pending = _pendingAudioSelection;
+    final active = pending?.tracks ?? _mdkPlayer.activeAudioTracks;
+    if ((pending == null ? _playingAudioFile : pending.file) == null) {
+      return active;
+    }
+    return [for (final index in active) _embeddedAudioCount + index];
+  }
+
   @override
   set activeAudioTracks(List<int> value) {
     if (_released('activeAudioTracks=')) return;
-    _mdkPlayer.activeAudioTracks = value;
+    if (_externalAudio.isEmpty) {
+      _mdkPlayer.activeAudioTracks = value;
+      return;
+    }
+    if (value.isEmpty) {
+      _selectAudio(_playingAudioFile, const []);
+      return;
+    }
+    final external = value.first >= _embeddedAudioCount;
+    final offset = external ? _embeddedAudioCount : 0;
+    final count = external ? _externalAudio.length : _embeddedAudioCount;
+    if (value.any((index) => index < offset || index >= offset + count)) return;
+    final relative = [for (final index in value) index - offset];
+    _selectAudio(external ? _externalAudioFile : null, relative);
+  }
+
+  void _selectAudio(String? file, List<int> tracks) {
+    // While paused, detaching a source can join a decoder that is waiting
+    // for the audio output to resume. Remember only the last menu choice.
+    if (_mdkPlayer.state == mdk.PlaybackState.paused) {
+      _pendingAudioSelection = (file: file, tracks: tracks);
+      return;
+    }
+    _pendingAudioSelection = null;
+    _applyAudioSelection(file, tracks);
+  }
+
+  void _applyAudioSelection(String? file, List<int> tracks) {
+    if (file == _playingAudioFile) {
+      if (!listEquals(tracks, _mdkPlayer.activeAudioTracks)) {
+        _mdkPlayer.activeAudioTracks = tracks;
+      }
+      return;
+    }
+    final position = _mdkPlayer.position;
+    _mdkPlayer.setMedia(file ?? '', mdk.MediaType.audio);
+    _mdkPlayer.activeAudioTracks = tracks;
+    _playingAudioFile = file;
+    // The new source otherwise starts at zero and drags the playback clock
+    // back. Seeking through the adapter also respects a later user seek.
+    if (position > 0) {
+      unawaited(seekAndWait(position: position).catchError((Object error) {
+        debugPrint('MDK: 无法对齐外挂音轨 (${error.runtimeType})');
+      }));
+    }
   }
 
   @override
@@ -507,23 +545,65 @@ class MdkPlayerAdapter
     }
   }
 
+  void _resetAudioSources() {
+    _audioRevision++;
+    _externalAudioFile = null;
+    _externalAudio = const [];
+    _embeddedAudioCount = 0;
+    _playingAudioFile = null;
+    _pendingAudioSelection = null;
+  }
+
+  Future<List<PlayerAudioStreamInfo>> _probeAudio(String path) async =>
+      await _probeMedia(_createAudioProbe(), path,
+          (info) => _audioStreams(info.audio, external: true)) ??
+      const [];
+
+  @override
+  Future<bool> attachExternalAudio(String path,
+      {bool Function()? isCurrent}) async {
+    if (path.isEmpty || _isDisposed || isCurrent?.call() == false) return false;
+    if (_externalAudioFile == path) return true;
+    final revision = ++_audioRevision;
+    final tracks = await _probeAudio(path);
+    if (_isDisposed ||
+        revision != _audioRevision ||
+        tracks.isEmpty ||
+        isCurrent?.call() == false) {
+      return false;
+    }
+    _embeddedAudioCount = _mdkPlayer.mediaInfo.audio?.length ?? 0;
+    _externalAudio = tracks;
+    _externalAudioFile = path;
+    // A late download must not override a language selected by the user.
+    if (_embeddedAudioCount == 0 || _playingAudioFile != null) {
+      _selectAudio(path, [0]);
+    }
+    _audioTrackVersion.value++;
+    return true;
+  }
+
   @override
   void setMedia(String path, PlayerMediaType type) {
     if (_released('setMedia')) return;
     if (type == PlayerMediaType.video || type == PlayerMediaType.unknown) {
+      _cancelPendingSeek();
+      _resetAudioSources();
       _buffering.value = false;
     }
     if (type == PlayerMediaType.audio) {
-      if (path.isNotEmpty) {
-        // 记录当前内部音频轨道数，用于区分外挂MKA轨道
-        try {
-          _internalAudioTrackCount = _mdkPlayer.mediaInfo.audio?.length ?? 0;
-        } catch (_) {
-          _internalAudioTrackCount = 0;
+      if (path.isEmpty && _externalAudio.isNotEmpty) {
+        _audioRevision++;
+        _externalAudioFile = null;
+        _externalAudio = const [];
+        _pendingAudioSelection = null;
+        if (_playingAudioFile != null) {
+          _selectAudio(null, _embeddedAudioCount > 0 ? [0] : []);
         }
-      } else {
-        _internalAudioTrackCount = 0;
+        _audioTrackVersion.value++;
+        return;
       }
+      _resetAudioSources();
     }
     _mdkPlayer.setMedia(path, _fromPlayerMediaType(type));
   }
@@ -543,18 +623,30 @@ class MdkPlayerAdapter
     }
   }
 
+  // MDK's default includes keyFrame. With a long GOP the selected keyframe
+  // can be seconds away from the requested subtitle and danmaku timestamp.
+  static const _timeSeekFlags =
+      mdk.SeekFlag(mdk.SeekFlag.fromStart | mdk.SeekFlag.inCache);
+
   @override
   void seek({required int position}) {
     if (_released('seek')) return;
-    _seekGeneration++;
-    _mdkPlayer.seek(position: position);
+    unawaited(seekAndWait(position: position).catchError((Object error) {
+      if (!_isDisposed) debugPrint('MDK: 跳转失败: ${error.runtimeType}');
+    }));
   }
 
   @override
   Future<void> stopAndWait({bool clearMedia = false}) {
     if (_released('stopAndWait')) return Future<void>.value();
-    return _pendingStop = (_pendingStop ?? Future<void>.value())
+    _audioRevision++;
+    _cancelPendingSeek();
+    final stop = (_pendingStop ?? Future<void>.value())
         .then((_) => _stopNative(clearMedia: clearMedia));
+    // Propagate failure to this caller, but let a later retry or disposal
+    // proceed once the native operation has settled.
+    _pendingStop = stop.catchError((Object _) {});
+    return stop;
   }
 
   Future<void> _stopNative({required bool clearMedia}) async {
@@ -565,31 +657,71 @@ class MdkPlayerAdapter
       _buffering.value = false;
       _activeVideoDecoder = null;
       _activeAudioDecoder = null;
-      _internalAudioTrackCount = 0;
+      _resetAudioSources();
       debugPrint('[PlayerReset] MDK media clear requested');
       await _mdkPlayer.setMediaOffThread('');
       debugPrint('[PlayerReset] MDK media clear completed');
     }
   }
 
-  /// MDK cancels a seek (-2), or turns it away (-10), while a seek of its own
-  /// is running, such as the one an active-track change makes to the current
-  /// position; playback then goes on from where that one went. So this waits
-  /// for MDK's answer and, when MDK did not take the seek and nothing has
-  /// asked for another position since, asks again once MDK's own seek is
-  /// done.
   @override
   Future<void> seekAndWait({required int position}) async {
-    if (_released('seekAndWait')) return;
-    final generation = ++_seekGeneration;
-    for (var attempt = 0; attempt < 3; attempt++) {
-      final result = await _mdkPlayer
-          .seek(position: position)
-          .timeout(const Duration(seconds: 3), onTimeout: () => 0);
-      if (result >= 0 || _isDisposed || generation != _seekGeneration) return;
-      debugPrint('MDK: seek($position) 未被执行（$result），内核自己的 seek 结束后再请求一次');
-      await _untilSeekSettled();
-      if (_isDisposed || generation != _seekGeneration) return;
+    await _seek(timeMs: position);
+  }
+
+  @override
+  Future<int?> stepForward() => _seek(forward: true);
+
+  @override
+  Future<int?> stepBackward() => _seek(forward: false);
+
+  // FVP has one seek callback per player. Replacing it during a frame step
+  // can cancel the pending callback (-2) AND reject the new time seek (-10).
+  // Wait for the native operation. Only the latest time seek survives, with
+  // any frame steps requested *after* it kept in order.
+  Future<int?> _seek({int? timeMs, bool forward = false}) async {
+    if (_released('seek')) return null;
+    final frame = timeMs == null;
+    final generation = frame ? _seekGeneration : ++_seekGeneration;
+    final transport = _transportRevision;
+    bool current() => !_isDisposed &&
+        generation == _seekGeneration &&
+        (!frame || transport == _transportRevision);
+
+    final previous = _seekDone;
+    final done = _seekDone = Completer<void>();
+    try {
+      if (previous != null) await previous.future;
+      if (!current()) return null;
+      if (frame && _mdkPlayer.mediaStatus.test(mdk.MediaStatus.seeking)) {
+        await _untilSeekSettled();
+        if (!current()) return null;
+      }
+      if (!frame) _steppedVideoMs = null;
+      // With audio the master clock can stay ahead of paused video. Use
+      // the last picture's PTS when stepping backward.
+      final request = timeMs == null
+          ? mdkFrameStep(forward ? 0 : _steppedVideoMs ?? position, forward)
+          : (position: timeMs, flags: _timeSeekFlags);
+      if (request == null) return null;
+      for (var attempt = 0; attempt < 3; attempt++) {
+        final at = await _mdkPlayer
+            .seek(position: request.position, flags: request.flags)
+            .timeout(const Duration(seconds: 3), onTimeout: () => -3);
+        if (!current()) return null;
+        if (at >= 0) {
+          if (frame) _steppedVideoMs = at;
+          return at;
+        }
+        // An active-track change can trigger a native seek of its own.
+        if (at != -2 && at != -10) return null;
+        await _untilSeekSettled();
+        if (!current()) return null;
+      }
+      return null;
+    } finally {
+      if (identical(_seekDone, done)) _seekDone = null;
+      done.complete();
     }
   }
 
@@ -600,6 +732,13 @@ class MdkPlayerAdapter
     return (_seekSettled ??= Completer<void>())
         .future
         .timeout(const Duration(seconds: 2), onTimeout: () {});
+  }
+
+  void _cancelPendingSeek() {
+    _seekDone = null;
+    _steppedVideoMs = null;
+    _seekGeneration++;
+    _settleSeek();
   }
 
   void _settleSeek() {
@@ -625,6 +764,7 @@ class MdkPlayerAdapter
       await _pendingStop;
     } finally {
       _buffering.dispose();
+      _audioTrackVersion.dispose();
       _settleSeek();
       await _mediaStatusSubscription?.cancel();
       PlayerKernelManager.traceHotSwapStage('mdk teardown: begin');
@@ -714,27 +854,6 @@ class MdkPlayerAdapter
   }
 
   @override
-  void stepForward() {
-    // MDK: 使用 seek 模拟逐帧前进（约 1/24 秒 = ~42ms）
-    final fps = mediaInfo.video?.isNotEmpty == true
-        ? (mediaInfo.video!.first.codec.width > 0 ? 24 : 24) // 默认24fps
-        : 24;
-    final frameDuration = 1000 ~/ fps;
-    final currentPos = position;
-    seek(position: currentPos + frameDuration);
-    state = PlayerPlaybackState.paused;
-  }
-
-  @override
-  void stepBackward() {
-    final fps = 24; // 默认24fps
-    final frameDuration = 1000 ~/ fps;
-    final currentPos = position;
-    seek(position: (currentPos - frameDuration).clamp(0, currentPos));
-    state = PlayerPlaybackState.paused;
-  }
-
-  @override
   Future<void> setVideoSurfaceSize({int? width, int? height}) async {
     // MDK 内核由自身窗口管理渲染尺寸，这里保持空实现。
   }
@@ -748,7 +867,7 @@ class MdkPlayerAdapter
   Future<void> playDirectly() async {
     if (_released('playDirectly')) return;
     try {
-      _mdkPlayer.state = mdk.PlaybackState.playing;
+      state = PlayerPlaybackState.playing;
     } catch (e) {}
   }
 
@@ -756,7 +875,7 @@ class MdkPlayerAdapter
   Future<void> pauseDirectly() async {
     if (_released('pauseDirectly')) return;
     try {
-      _mdkPlayer.state = mdk.PlaybackState.paused;
+      state = PlayerPlaybackState.paused;
     } catch (e) {}
   }
 
@@ -771,62 +890,37 @@ class MdkPlayerAdapter
       return {'kernel': 'MDK', 'video': <dynamic>[], 'audio': <dynamic>[], 'duration': 0};
     }
     final info = _mdkPlayer.mediaInfo;
-    final Map<String, dynamic> ret = {
+    return {
       'kernel': 'MDK',
-      'video': <dynamic>[],
-      'audio': <dynamic>[],
       'duration': info.duration,
+      'format': info.format,
+      'bitRate': info.bitRate,
+      'video': [
+        for (final video in info.video ?? const <mdk.VideoStreamInfo>[])
+          {
+            'codecName': video.codec.codec,
+            'width': video.codec.width,
+            'height': video.codec.height,
+            'frameRate': video.codec.frameRate,
+            'bitRate': video.codec.bitRate,
+            'raw': video.toString(),
+          },
+      ],
+      'audio': [
+        for (final audio in [
+          ..._audioStreams(info.audio),
+          ..._externalAudio,
+        ])
+          {
+            'codecName': audio.codec.name,
+            'bitRate': audio.codec.bitRate,
+            'channels': audio.codec.channels,
+            'sampleRate': audio.codec.sampleRate,
+            'isExternal': audio.isExternal,
+            'raw': audio.rawRepresentation,
+          },
+      ],
     };
-
-    try {
-      ret['video'] = (info.video ?? []).map((v) {
-        final codec = v.codec;
-        String codecName = 'unknown';
-        try {
-          final dynamic name = (v as dynamic).codecName;
-          if (name is String && name.isNotEmpty) codecName = name;
-        } catch (_) {
-          codecName = codec.toString();
-        }
-        return {
-          'codecName': codecName,
-          'width': codec.width,
-          'height': codec.height,
-          'raw': v.toString(),
-        };
-      }).toList();
-    } catch (_) {}
-
-    try {
-      ret['audio'] = (info.audio ?? []).map((a) {
-        final dynamic c = (a as dynamic).codec;
-        String? name;
-        int? bitRate;
-        int? channels;
-        int? sampleRate;
-        try {
-          name = c?.name as String?;
-        } catch (_) {}
-        try {
-          bitRate = c?.bit_rate as int?;
-        } catch (_) {}
-        try {
-          channels = c?.channels as int?;
-        } catch (_) {}
-        try {
-          sampleRate = c?.sample_rate as int?;
-        } catch (_) {}
-        return {
-          'codecName': name,
-          'bitRate': bitRate,
-          'channels': channels,
-          'sampleRate': sampleRate,
-          'raw': a.toString(),
-        };
-      }).toList();
-    } catch (_) {}
-
-    return ret;
   }
 
   // MDK 的异步接口：直接返回同步结果（MDK 获取多为同步）

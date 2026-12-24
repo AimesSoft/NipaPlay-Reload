@@ -114,13 +114,28 @@ class PlayerFrame {
   });
 }
 
+/// Decoded image and current output size, in pixels.
+typedef PlayerVideoDimensions = ({
+  int width,
+  int height,
+  int? displayWidth,
+  int? displayHeight,
+});
+
 class PlayerVideoCodecParams {
   final int width;
   final int height;
   final String? name;
+  final double? frameRate;
+  final int? bitRate;
 
-  PlayerVideoCodecParams(
-      {required this.width, required this.height, this.name});
+  PlayerVideoCodecParams({
+    required this.width,
+    required this.height,
+    this.name,
+    this.frameRate,
+    this.bitRate,
+  });
 }
 
 class PlayerVideoStreamInfo {
