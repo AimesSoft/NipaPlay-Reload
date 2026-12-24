@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 import 'package:smb_connect/smb_connect.dart';
 
 import 'package:nipaplay/constants/media_extensions.dart';
+import 'package:nipaplay/services/shared_attachment_cache.dart';
 import 'package:nipaplay/services/smb2_native_service.dart';
 import 'package:nipaplay/services/smb_service.dart';
 import 'package:nipaplay/services/webdav_service.dart';
@@ -28,6 +29,26 @@ sealed class RemoteSubtitleCandidate {
 
   /// 服务端声明的文件大小（若已知），用于检测远程字幕是否已变化。
   int? get fileSize => null;
+
+  Map<String, dynamic> menuEntry(String cachedPath) => {
+        'path': cachedPath,
+        'name': name,
+        'type': p.extension(cachedPath).replaceFirst('.', '').toLowerCase(),
+        'addTime': DateTime.now().millisecondsSinceEpoch,
+        'isActive': false,
+        'remoteSource': sourceLabel,
+        if (this case WebDavRemoteSubtitleCandidate candidate) ...{
+          'remoteType': 'webdav',
+          'remoteConn': candidate.connection.name,
+          'remotePath': candidate.remotePath,
+        },
+        if (this case SmbRemoteSubtitleCandidate candidate) ...{
+          'remoteType': 'smb',
+          'remoteConn': candidate.connection.name,
+          'remotePath': candidate.smbPath,
+        },
+      };
+
 }
 
 class WebDavRemoteSubtitleCandidate extends RemoteSubtitleCandidate {
@@ -75,6 +96,7 @@ class SmbRemoteSubtitleCandidate extends RemoteSubtitleCandidate {
 class DandanplayRemoteSubtitleCandidate extends RemoteSubtitleCandidate {
   final String entryId;
   final String fileName;
+  final String? sourceScope;
 
   @override
   final String name;
@@ -88,6 +110,7 @@ class DandanplayRemoteSubtitleCandidate extends RemoteSubtitleCandidate {
   const DandanplayRemoteSubtitleCandidate({
     required this.entryId,
     required this.fileName,
+    this.sourceScope,
     required this.name,
     required this.extension,
     this.fileSize,
@@ -101,6 +124,7 @@ class SharedRemoteSubtitleCandidate extends RemoteSubtitleCandidate {
   final String shareId;
   final String fileName;
   final Uri subtitleUri;
+  final String? lastModified;
   final String? authorizationHeader;
   final bool isLikelyMatch;
 
@@ -117,6 +141,7 @@ class SharedRemoteSubtitleCandidate extends RemoteSubtitleCandidate {
     required this.shareId,
     required this.fileName,
     required this.subtitleUri,
+    this.lastModified,
     required this.authorizationHeader,
     required this.isLikelyMatch,
     required this.name,
@@ -136,6 +161,8 @@ class RemoteAudioCandidate {
   final bool isLikelyMatch;
   final String name;
   final String extension;
+  final int? fileSize;
+  final String? lastModified;
 
   const RemoteAudioCandidate({
     required this.shareId,
@@ -145,6 +172,8 @@ class RemoteAudioCandidate {
     required this.isLikelyMatch,
     required this.name,
     required this.extension,
+    this.fileSize,
+    this.lastModified,
   });
 }
 
@@ -156,6 +185,8 @@ class RemoteFontCandidate {
   final bool isLikelyMatch;
   final String name;
   final String extension;
+  final int? fileSize;
+  final String? lastModified;
 
   const RemoteFontCandidate({
     required this.shareId,
@@ -165,13 +196,45 @@ class RemoteFontCandidate {
     required this.isLikelyMatch,
     required this.name,
     required this.extension,
+    this.fileSize,
+    this.lastModified,
   });
 }
+
+typedef _AttachmentItem = ({
+  String name,
+  String extension,
+  int? size,
+  String? modified,
+  bool matches,
+});
+
+typedef _PendingSubtitle = ({
+  Future<String> operation,
+  Object version,
+  bool force,
+});
 
 class RemoteSubtitleService {
   RemoteSubtitleService._();
 
   static final RemoteSubtitleService instance = RemoteSubtitleService._();
+
+  /// A short dandanplay:// ID is only meaningful within one media server.
+  /// Do not put stream credentials or account details in preference keys.
+  String videoPreferenceKey(String videoPath) {
+    if (!videoPath.contains('://')) return videoPath;
+    final remote = DandanplayRemoteService.instance;
+    if (remote.isDandanplayStreamUrl(videoPath)) {
+      final identity = jsonEncode([remote.subtitleCacheScope, videoPath]);
+      return 'dandanplay:${sha256.convert(utf8.encode(identity))}';
+    }
+    final uri = Uri.tryParse(videoPath);
+    if (uri != null && uri.userInfo.isNotEmpty) {
+      return 'remote:${sha256.convert(utf8.encode(videoPath))}';
+    }
+    return videoPath;
+  }
 
   bool isPotentialRemoteVideoPath(String videoPath) {
     if (videoPath.isEmpty) return false;
@@ -219,7 +282,7 @@ class RemoteSubtitleService {
 
     logPlayerEvent(
       'Subtitle',
-      '远程字幕候选列表: ${candidates.length} 个（${videoPath}）',
+      '远程字幕候选列表: ${candidates.length} 个',
     );
     return candidates;
   }
@@ -276,28 +339,63 @@ class RemoteSubtitleService {
     }
   }
 
-  String _sourceKey(RemoteSubtitleCandidate candidate) => switch (candidate) {
-        WebDavRemoteSubtitleCandidate() =>
-          'webdav:${candidate.connection.id}:${candidate.remotePath}',
-        SmbRemoteSubtitleCandidate() =>
-          'smb:${candidate.connection.id}:${candidate.smbPath}',
-        DandanplayRemoteSubtitleCandidate() =>
-          'dandanplay:${candidate.entryId}:${candidate.fileName}',
-        SharedRemoteSubtitleCandidate() =>
-          'shared:${candidate.subtitleUri.replace(userInfo: '', fragment: '')}',
-      };
+  // A path can refer to different content under another connection or account.
+  // The same scope is used when grouping VobSub companions and in-flight work.
+  String _scope(RemoteSubtitleCandidate candidate) {
+    final parts = switch (candidate) {
+      WebDavRemoteSubtitleCandidate(:final connection) => [
+          'webdav',
+          connection.id,
+          connection.url,
+          connection.wanUrl,
+          connection.username,
+        ],
+      SmbRemoteSubtitleCandidate(:final connection) => [
+          'smb',
+          connection.id,
+          connection.credentialAuthority,
+          connection.domain,
+          connection.username,
+        ],
+      DandanplayRemoteSubtitleCandidate() => [
+          'dandanplay',
+          candidate.sourceScope ??
+              DandanplayRemoteService.instance.subtitleCacheScope,
+          candidate.entryId,
+        ],
+      SharedRemoteSubtitleCandidate() => [
+          'shared',
+          candidate.shareId,
+          candidate.subtitleUri.origin,
+          candidate.authorizationHeader ?? '',
+        ],
+    };
+    return sha256.convert(utf8.encode(jsonEncode(parts))).toString();
+  }
 
-  String _sourceDirectory(RemoteSubtitleCandidate candidate) =>
-      switch (candidate) {
-        WebDavRemoteSubtitleCandidate() =>
-          'webdav:${candidate.connection.id}:${p.dirname(candidate.remotePath)}',
-        SmbRemoteSubtitleCandidate() =>
-          'smb:${candidate.connection.id}:${p.dirname(candidate.smbPath)}',
-        DandanplayRemoteSubtitleCandidate() =>
-          'dandanplay:${candidate.entryId}',
-        SharedRemoteSubtitleCandidate() =>
-          'shared:${candidate.shareId}:${candidate.subtitleUri.origin}:${p.dirname(candidate.subtitleUri.path)}',
-      };
+  String _sourceKey(RemoteSubtitleCandidate candidate) {
+    final path = switch (candidate) {
+      WebDavRemoteSubtitleCandidate() => candidate.remotePath,
+      SmbRemoteSubtitleCandidate() => candidate.smbPath,
+      DandanplayRemoteSubtitleCandidate() => candidate.fileName,
+      SharedRemoteSubtitleCandidate() =>
+        candidate.subtitleUri.replace(userInfo: '', fragment: '').toString(),
+    };
+    return '${_scope(candidate)}:$path';
+  }
+
+  String _sourceDirectory(RemoteSubtitleCandidate candidate) {
+    final directory = switch (candidate) {
+      WebDavRemoteSubtitleCandidate() => p.posix.dirname(candidate.remotePath),
+      SmbRemoteSubtitleCandidate() => p.posix.dirname(candidate.smbPath),
+      DandanplayRemoteSubtitleCandidate() => '',
+      SharedRemoteSubtitleCandidate() => jsonEncode([
+          p.posix.dirname(candidate.subtitleUri.path),
+          candidate.subtitleUri.queryParameters['path'],
+        ]),
+    };
+    return '${_scope(candidate)}:$directory';
+  }
 
   RemoteSubtitleCandidate? _findPair(RemoteSubtitleCandidate candidate,
       List<RemoteSubtitleCandidate> candidates, String extension) {
@@ -309,34 +407,69 @@ class RemoteSubtitleService {
     return null;
   }
 
-  final Map<String, Future<String>> _pairDownloads = {};
+  final _pairDownloads = <String, _PendingSubtitle>{};
+  final _subtitleDownloads = <String, _PendingSubtitle>{};
 
-  final Map<String, Future<String>> _subtitleDownloads = {};
+  String? _modified(RemoteSubtitleCandidate candidate) =>
+      candidate is SharedRemoteSubtitleCandidate
+          ? candidate.lastModified
+          : null;
+
+  (int?, String?) _version(RemoteSubtitleCandidate candidate) =>
+      (candidate.fileSize, _modified(candidate));
+
+  Future<String> _runDownload(
+    Map<String, _PendingSubtitle> pending,
+    String key,
+    Object version,
+    bool force,
+    Future<String> Function() run,
+  ) async {
+    while (true) {
+      final current = pending[key];
+      if (current == null) break;
+      if (version == current.version && (!force || current.force)) {
+        return current.operation;
+      }
+      // Serialize publications to the same destination. A different revision
+      // must recheck the file, even when the previous request failed.
+      try {
+        await current.operation;
+      } catch (_) {}
+    }
+    final operation = run();
+    pending[key] = (operation: operation, version: version, force: force);
+    try {
+      return await operation;
+    } finally {
+      if (identical(pending[key]?.operation, operation)) pending.remove(key);
+    }
+  }
 
   Future<String> ensureSubtitleCached(
     RemoteSubtitleCandidate candidate, {
     bool forceRefresh = false,
     List<RemoteSubtitleCandidate> allCandidates = const [],
   }) async {
-    final key = _sourceKey(candidate);
-    final pending = _subtitleDownloads[key];
-    if (pending != null) {
-      if (!forceRefresh) return pending;
-      try {
-        await pending;
-      } catch (_) {}
-      return ensureSubtitleCached(candidate,
-          forceRefresh: true, allCandidates: allCandidates);
+    if (candidate is DandanplayRemoteSubtitleCandidate &&
+        candidate.sourceScope != null &&
+        candidate.sourceScope !=
+            DandanplayRemoteService.instance.subtitleCacheScope) {
+      throw StateError('远程媒体来源已变更');
     }
-    final operation = _resolveSubtitleCache(candidate,
-        forceRefresh: forceRefresh, allCandidates: allCandidates);
-    _subtitleDownloads[key] = operation;
-    try {
-      return await operation;
-    } finally {
-      if (identical(_subtitleDownloads[key], operation))
-        _subtitleDownloads.remove(key);
-    }
+    final other = switch (candidate.extension.toLowerCase()) {
+      '.idx' => _findPair(candidate, allCandidates, '.sub'),
+      '.sub' => _findPair(candidate, allCandidates, '.idx'),
+      _ => null,
+    };
+    return _runDownload(
+      _subtitleDownloads,
+      _sourceKey(candidate),
+      (_version(candidate), other == null ? null : _version(other)),
+      forceRefresh,
+      () => _resolveSubtitleCache(candidate,
+          forceRefresh: forceRefresh, allCandidates: allCandidates),
+    );
   }
 
   Future<String> _resolveSubtitleCache(
@@ -362,24 +495,56 @@ class RemoteSubtitleService {
   Future<String> _ensurePairCached(
       RemoteSubtitleCandidate idx, RemoteSubtitleCandidate sub,
       {required bool forceRefresh, File? cachedSub}) async {
-    final key = _sourceKey(idx);
     // Both entry points (.sub and .idx) share the same publication transaction.
-    final pending = _pairDownloads[key];
-    if (pending != null) {
-      if (!forceRefresh) return pending;
-      try {
-        await pending;
-      } catch (_) {}
-      return _ensurePairCached(idx, sub,
-          forceRefresh: true, cachedSub: cachedSub);
+    return _runDownload(
+      _pairDownloads,
+      _sourceKey(idx),
+      (_version(idx), _version(sub)),
+      forceRefresh,
+      () => _downloadPair(idx, sub,
+          forceRefresh: forceRefresh, cachedSub: cachedSub),
+    );
+  }
+
+  // Dart's setLastModified truncates fractions of a second on some volumes.
+  // Keep the exact server revision separately and bind it to this local file.
+  String _revisionStamp(String modified, FileStat stat) => jsonEncode(
+        [modified, stat.size, stat.modified.millisecondsSinceEpoch],
+      );
+
+  Future<bool> _matches(RemoteSubtitleCandidate candidate, File file) async {
+    final stat = await file.stat();
+    final expected = candidate.fileSize;
+    if (stat.type != FileSystemEntityType.file ||
+        stat.size <= 0 ||
+        (expected != null && expected > 0 && expected != stat.size)) {
+      return false;
     }
-    final operation = _downloadPair(idx, sub,
-        forceRefresh: forceRefresh, cachedSub: cachedSub);
-    _pairDownloads[key] = operation;
+    final modified = _modified(candidate);
+    if (modified == null || modified.isEmpty) return true;
     try {
-      return await operation;
-    } finally {
-      if (identical(_pairDownloads[key], operation)) _pairDownloads.remove(key);
+      final stamp = await File('${file.path}.revision').readAsString();
+      return stamp == _revisionStamp(modified, stat);
+    } on IOException {
+      return false;
+    } on FormatException {
+      return false;
+    }
+  }
+
+  Future<void> _rememberRevision(
+      File file, RemoteSubtitleCandidate candidate) async {
+    if (candidate is! SharedRemoteSubtitleCandidate) return;
+    final modified = _modified(candidate);
+    final stamp = File('${file.path}.revision');
+    try {
+      if (modified == null || modified.isEmpty) {
+        if (await stamp.exists()) await stamp.delete();
+      } else {
+        await stamp.writeAsString(_revisionStamp(modified, await file.stat()));
+      }
+    } on FileSystemException {
+      // An unavailable revision forces a future recheck, never a partial file.
     }
   }
 
@@ -387,7 +552,7 @@ class RemoteSubtitleService {
       RemoteSubtitleCandidate idx, RemoteSubtitleCandidate sub,
       {required bool forceRefresh, File? cachedSub}) async {
     final storage = await StorageService.getAppStorageDirectory();
-    final hash = sha1.convert(utf8.encode(_sourceKey(idx))).toString();
+    final hash = sha256.convert(utf8.encode(_sourceKey(idx))).toString();
     final readable = _readableCacheFileName(idx.name, hash, '');
     final root =
         Directory(p.join(storage.path, 'remote_subtitles', '$readable-vobsub'));
@@ -406,13 +571,12 @@ class RemoteSubtitleService {
       final index = File(p.join(root.path, generation, 'subtitle.idx'));
       final bitmap = File(p.setExtension(index.path, '.sub'));
       if (!await index.exists() || !await bitmap.exists()) return null;
-      final indexSize = await index.length(),
-          bitmapSize = await bitmap.length();
-      if (indexSize == 0 || bitmapSize == 0 || !isVobSubBinaryFile(bitmap.path))
+      if (await index.length() == 0 || !isVobSubBinaryFile(bitmap.path))
         return null;
       if (checkSize &&
-          (idx.fileSize != null && idx.fileSize != indexSize ||
-              sub.fileSize != null && sub.fileSize != bitmapSize)) return null;
+          (!await _matches(idx, index) || !await _matches(sub, bitmap))) {
+        return null;
+      }
       if (await pairDigest(index, bitmap) != generation) return null;
       await registerRemoteSubtitleDisplayName(index.path, idx.name);
       return index.path;
@@ -456,6 +620,10 @@ class RemoteSubtitleService {
         }
       }
       if (!await destination.exists()) await staging.rename(destination.path);
+      await _rememberRevision(
+          File(p.join(destination.path, 'subtitle.idx')), idx);
+      await _rememberRevision(
+          File(p.join(destination.path, 'subtitle.sub')), sub);
       final next = File('${manifest.path}.next');
       await next.writeAsString(digest, flush: true);
       await next.rename(manifest.path);
@@ -491,18 +659,7 @@ class RemoteSubtitleService {
     // 缓存键不包含 fileSize：dandanplay 等服务端对同一文件两次列表请求可能
     // 返回不同/缺失的 size，size 参与哈希会导致同一字幕每次落到不同缓存名，
     // 配合下载失败就表现为“挂载选中永远无效”。内容变化由下面的 size 比对处理。
-    final cacheKey = switch (candidate) {
-      WebDavRemoteSubtitleCandidate() =>
-        'webdav:${candidate.connection.id}:${candidate.remotePath}',
-      SmbRemoteSubtitleCandidate() =>
-        'smb:${candidate.connection.id}:${candidate.smbPath}',
-      DandanplayRemoteSubtitleCandidate() =>
-        'dandanplay:${candidate.entryId}:${candidate.fileName}',
-      SharedRemoteSubtitleCandidate() =>
-        'shared:${candidate.subtitleUri.replace(userInfo: '', fragment: '').toString()}',
-    };
-
-    final hash = sha1.convert(utf8.encode(cacheKey)).toString();
+    final hash = sha256.convert(utf8.encode(_sourceKey(candidate))).toString();
     // Source identity belongs in the path; equal filenames from different
     // directories must never overwrite a saved video's subtitle mapping.
     final target = File(p.join(
@@ -510,41 +667,32 @@ class RemoteSubtitleService {
       _readableCacheFileName(candidate.name, hash, extension),
     ));
 
-    if (!forceRefresh && await target.exists()) {
-      final size = await target.length();
-      if (size > 0) {
-        // 服务端声明了大小且与缓存不一致 -> 远程字幕可能已变化，尝试刷新
-        final declared = candidate.fileSize;
-        if (declared == null || declared == size) {
-          logPlayerEvent(
-            'Subtitle',
-            '远程字幕命中缓存: ${candidate.name}（${candidate.sourceLabel}）',
-          );
-          await registerRemoteSubtitleDisplayName(target.path, candidate.name);
-          return target.path;
-        }
-        debugPrint(
-          'RemoteSubtitleService: 远程字幕大小变化($size -> $declared)，尝试刷新缓存',
-        );
-      }
+    if (!forceRefresh && await _matches(candidate, target)) {
+      logPlayerEvent(
+        'Subtitle',
+        '远程字幕命中缓存: ${candidate.name}（${candidate.sourceLabel}）',
+      );
+      await registerRemoteSubtitleDisplayName(target.path, candidate.name);
+      return target.path;
     }
 
-    final tmp = File('${target.path}.downloading');
-    if (await tmp.exists()) {
-      await tmp.delete();
-    }
-
+    final stage = await cacheDir.createTemp('.download-');
+    final tmp = File(p.join(stage.path, 'subtitle'));
     try {
       logPlayerEvent(
         'Subtitle',
         '开始下载远程字幕: ${candidate.name}（${candidate.sourceLabel}）',
       );
       await _downloadToFile(candidate, tmp);
-      // 先下载成功再替换旧缓存；下载失败时旧缓存保持可用（下方回退）。
-      if (await target.exists()) {
-        await target.delete();
+      final bytes = await tmp.length();
+      final declared = candidate.fileSize;
+      if (bytes == 0 ||
+          (declared != null && declared > 0 && bytes != declared)) {
+        throw const HttpException('字幕文件不完整');
       }
+      // 同一文件系统内直接替换；发布失败时已有映射仍指向完整文件。
       await tmp.rename(target.path);
+      await _rememberRevision(target, candidate);
       await registerRemoteSubtitleDisplayName(target.path, candidate.name);
       logPlayerEvent(
         'Subtitle',
@@ -552,9 +700,6 @@ class RemoteSubtitleService {
       );
       return target.path;
     } catch (e) {
-      if (await tmp.exists()) {
-        await tmp.delete();
-      }
       // 刷新失败但本地已有可用缓存（移除字幕后的重新挂载场景）：回退缓存，
       // 不要让一次网络/服务端错误把挂载彻底打断。
       if (!forceRefresh && await target.exists() && await target.length() > 0) {
@@ -574,6 +719,8 @@ class RemoteSubtitleService {
         level: 'ERROR',
       );
       rethrow;
+    } finally {
+      if (await stage.exists()) await stage.delete(recursive: true);
     }
   }
 
@@ -587,8 +734,16 @@ class RemoteSubtitleService {
     var base = p.setExtension(originalName, '').trim();
     base = base.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '_').trim();
     if (base.isEmpty) base = 'subtitle';
-    if (base.length > 80) base = base.substring(0, 80);
-    final shortHash = hash.length >= 8 ? hash.substring(0, 8) : hash;
+    // Leave room for the source suffix on filesystems with a 255-byte limit.
+    final stem = StringBuffer();
+    var bytes = 0;
+    for (final rune in base.runes.take(80)) {
+      bytes += utf8.encode(String.fromCharCode(rune)).length;
+      if (bytes > 192) break;
+      stem.writeCharCode(rune);
+    }
+    base = stem.toString();
+    final shortHash = hash.substring(0, 16);
     return '$base-$shortHash$extension';
   }
 
@@ -604,6 +759,7 @@ class RemoteSubtitleService {
       final Map<String, dynamic> table = raw != null && raw.isNotEmpty
           ? (json.decode(raw) as Map).cast<String, dynamic>()
           : <String, dynamic>{};
+      if (table[cachedPath] == originalName) return;
       table[cachedPath] = originalName;
       // 上限保护：注册表只增不减会无限膨胀，超量时丢弃最早写入的一半
       if (table.length > 200) {
@@ -659,168 +815,67 @@ class RemoteSubtitleService {
     return const [];
   }
 
-  /// 缓存目录最大总大小（100 MB），超过时自动清理最旧的文件
-  static const int _maxCacheSizeBytes = 100 * 1024 * 1024;
+  final _audioCache = SharedAttachmentCache(fonts: false);
+  final _fontCache = SharedAttachmentCache(fonts: true);
 
-  /// 清理缓存目录：当总大小超过 [_maxCacheSizeBytes] 时，按最后修改时间删除最旧的文件
-  Future<void> _cleanupCacheIfNeeded(Directory cacheDir) async {
-    try {
-      if (!await cacheDir.exists()) return;
-      final files = <File>[];
-      int totalSize = 0;
-      await for (final entity in cacheDir.list()) {
-        if (entity is File) {
-          try {
-            totalSize += await entity.length();
-            files.add(entity);
-          } catch (_) {}
+  Future<String> ensureAudioCached(RemoteAudioCandidate candidate,
+          {bool forceRefresh = false}) =>
+      _audioCache.ensure(
+        uri: candidate.audioUri,
+        shareId: candidate.shareId,
+        authorizationHeader: candidate.authorizationHeader,
+        extension: candidate.extension,
+        size: candidate.fileSize,
+        lastModified: candidate.lastModified,
+        forceRefresh: forceRefresh,
+      );
+
+  Future<String> ensureFontCached(RemoteFontCandidate candidate,
+          {bool forceRefresh = false, VoidCallback? onCacheHit}) =>
+      _fontCache.ensure(
+        uri: candidate.fontUri,
+        shareId: candidate.shareId,
+        authorizationHeader: candidate.authorizationHeader,
+        extension: candidate.extension,
+        size: candidate.fileSize,
+        lastModified: candidate.lastModified,
+        forceRefresh: forceRefresh,
+        onCacheHit: onCacheHit,
+      );
+
+  /// ASS font families need not match filenames. Fetch all unique attachments
+  /// without queuing an entire directory after the viewer has changed tracks.
+  Future<({String directory, bool changed})?> cacheFontsForVideo(
+    String videoPath, {
+    required bool Function() isCurrent,
+  }) async {
+    final candidates = await listFontsForVideo(videoPath);
+    if (candidates.isEmpty || !isCurrent()) return null;
+    int next = 0;
+    String? directory;
+    bool changed = false;
+    Future<void> worker() async {
+      while (isCurrent() && next < candidates.length) {
+        final candidate = candidates[next++];
+        try {
+          var hit = false;
+          final path =
+              await ensureFontCached(candidate, onCacheHit: () => hit = true);
+          directory = p.dirname(path);
+          if (!hit) changed = true;
+        } catch (error) {
+          if (kDebugMode) {
+            debugPrint('RemoteSubtitleService: 字体不可用 (${error.runtimeType})');
+          }
         }
       }
-      if (totalSize <= _maxCacheSizeBytes) return;
-
-      // 按最后修改时间排序（异步获取时间），最旧的在前
-      final sorted = await _sortFilesByModifiedTime(files);
-
-      // 删除最旧的文件直到总大小低于阈值
-      for (final file in sorted) {
-        if (totalSize <= _maxCacheSizeBytes * 80 ~/ 100) break; // 清理到 80%
-        try {
-          final size = await file.length();
-          await file.delete();
-          totalSize -= size;
-        } catch (_) {}
-      }
-    } catch (_) {
-      // 清理失败不影响主流程
-    }
-  }
-
-  /// 按最后修改时间排序文件列表（最旧在前）
-  Future<List<File>> _sortFilesByModifiedTime(List<File> files) async {
-    final withTime = <MapEntry<File, DateTime>>[];
-    for (final f in files) {
-      try {
-        withTime.add(MapEntry(f, await f.lastModified()));
-      } catch (_) {
-        withTime.add(MapEntry(f, DateTime.fromMillisecondsSinceEpoch(0)));
-      }
-    }
-    withTime.sort((a, b) => a.value.compareTo(b.value));
-    return withTime.map((e) => e.key).toList();
-  }
-
-  /// 下载远程外挂音轨到本地缓存，返回缓存文件路径
-  Future<String> ensureAudioCached(RemoteAudioCandidate candidate,
-      {bool forceRefresh = false}) async {
-    if (kIsWeb) {
-      throw UnsupportedError('Web 平台不支持缓存远程音轨');
     }
 
-    final baseDir = await StorageService.getAppStorageDirectory();
-    final cacheDir = Directory(p.join(baseDir.path, 'remote_audio'));
-    if (!await cacheDir.exists()) {
-      await cacheDir.create(recursive: true);
-    }
-
-    // 异步清理缓存（不阻塞当前下载）
-    _cleanupCacheIfNeeded(cacheDir);
-
-    final extension =
-        candidate.extension.isNotEmpty ? candidate.extension : '.mka';
-    final cacheKey =
-        'shared:${candidate.audioUri.replace(userInfo: '', fragment: '').toString()}';
-    final hash = sha1.convert(utf8.encode(cacheKey)).toString();
-    final target = File(p.join(cacheDir.path, '$hash$extension'));
-
-    if (!forceRefresh && await target.exists()) {
-      final size = await target.length();
-      if (size > 0) {
-        return target.path;
-      }
-    }
-
-    final tmp = File('${target.path}.downloading');
-    if (await tmp.exists()) {
-      await tmp.delete();
-    }
-
-    try {
-      await _downloadSharedRemoteAudio(candidate, tmp);
-      if (await target.exists()) {
-        await target.delete();
-      }
-      await tmp.rename(target.path);
-      return target.path;
-    } catch (e) {
-      if (await tmp.exists()) {
-        await tmp.delete();
-      }
-      rethrow;
-    }
-  }
-
-  /// 下载远程字体到本地 subtitle_fonts 缓存目录，返回缓存文件路径
-  Future<String> ensureFontCached(RemoteFontCandidate candidate,
-      {bool forceRefresh = false}) async {
-    if (kIsWeb) {
-      throw UnsupportedError('Web 平台不支持缓存远程字体');
-    }
-
-    final baseDir = await StorageService.getAppStorageDirectory();
-    final cacheDir = Directory(p.join(baseDir.path, 'subtitle_fonts'));
-    if (kDebugMode)
-      debugPrint(
-          '[FONT_DEBUG] ensureFontCached: baseDir=${baseDir.path}, subtitle_fonts=${cacheDir.path}, exists=${await cacheDir.exists()}');
-    if (!await cacheDir.exists()) {
-      await cacheDir.create(recursive: true);
-      if (kDebugMode)
-        debugPrint('[FONT_DEBUG] ensureFontCached: 创建了 subtitle_fonts 目录');
-    }
-
-    // 异步清理缓存（不阻塞当前下载）
-    _cleanupCacheIfNeeded(cacheDir);
-
-    final extension =
-        candidate.extension.isNotEmpty ? candidate.extension : '.ttf';
-    final cacheKey =
-        'shared:${candidate.fontUri.replace(userInfo: '', fragment: '').toString()}';
-    final hash = sha1.convert(utf8.encode(cacheKey)).toString();
-    final target = File(p.join(cacheDir.path, '$hash$extension'));
-    if (kDebugMode)
-      debugPrint(
-          '[FONT_DEBUG] ensureFontCached: candidate=${candidate.name}, hash=$hash, target=${target.path}');
-
-    if (!forceRefresh && await target.exists()) {
-      final size = await target.length();
-      if (size > 0) {
-        if (kDebugMode)
-          debugPrint('[FONT_DEBUG] ensureFontCached: 字体已缓存, size=$size, 跳过下载');
-        return target.path;
-      }
-    }
-
-    final tmp = File('${target.path}.downloading');
-    if (await tmp.exists()) {
-      await tmp.delete();
-    }
-
-    try {
-      await _downloadSharedRemoteFont(candidate, tmp);
-      if (await target.exists()) {
-        await target.delete();
-      }
-      await tmp.rename(target.path);
-      if (kDebugMode)
-        debugPrint(
-            '[FONT_DEBUG] ensureFontCached: 下载完成, 最终路径=${target.path}, size=${await target.length()}');
-      return target.path;
-    } catch (e) {
-      if (kDebugMode) debugPrint('[FONT_DEBUG] ensureFontCached: 下载失败: $e');
-      if (await tmp.exists()) {
-        await tmp.delete();
-      }
-      rethrow;
-    }
+    await Future.wait(
+        [for (var i = 0; i < 3 && i < candidates.length; i++) worker()]);
+    final path = directory;
+    if (path == null || !isCurrent()) return null;
+    return (directory: path, changed: changed);
   }
 
   Future<void> _downloadToFile(
@@ -852,8 +907,10 @@ class RemoteSubtitleService {
     );
     if (entryId == null || entryId.isEmpty) return const [];
 
-    final subtitles =
-        await DandanplayRemoteService.instance.getSubtitleList(entryId);
+    final remote = DandanplayRemoteService.instance;
+    final scope = remote.subtitleCacheScope;
+    final subtitles = await remote.getSubtitleList(entryId);
+    if (scope != remote.subtitleCacheScope) return const [];
 
     final candidateNames =
         subtitles.map((item) => item.fileName.trim().toLowerCase()).toSet();
@@ -868,6 +925,7 @@ class RemoteSubtitleService {
       candidates.add(
         DandanplayRemoteSubtitleCandidate(
           entryId: entryId,
+          sourceScope: scope,
           fileName: name,
           name: name,
           extension: ext,
@@ -927,592 +985,181 @@ class RemoteSubtitleService {
     );
   }
 
+  final _pendingListings = <(Uri, String?), Future<List<_AttachmentItem>>>{};
+
+  /// Share overlapping menu and auto-detection requests only. Reopening the
+  /// menu must still observe additions and changed versions on the server.
+  Future<List<_AttachmentItem>> _listAttachments(
+      Uri uri, String? authorization) async {
+    final key = (uri, authorization);
+    final pending = _pendingListings[key];
+    if (pending != null) return pending;
+    final operation = _fetchAttachments(uri, authorization);
+    _pendingListings[key] = operation;
+    try {
+      return await operation;
+    } finally {
+      _pendingListings.remove(key);
+    }
+  }
+
+  Future<List<_AttachmentItem>> _fetchAttachments(
+      Uri uri, String? authorization) async {
+    final dio = Dio(BaseOptions(
+      connectTimeout: const Duration(seconds: 10),
+      receiveTimeout: const Duration(seconds: 15),
+      sendTimeout: const Duration(seconds: 10),
+      responseType: ResponseType.plain,
+      headers: {
+        HttpHeaders.acceptHeader: 'application/json',
+        HttpHeaders.userAgentHeader: 'NipaPlay',
+        if (authorization != null)
+          HttpHeaders.authorizationHeader: authorization,
+      },
+    ));
+    try {
+      final response = await dio.getUri<String>(uri);
+      final body = response.data;
+      if (response.statusCode != 200 || body == null || body.isEmpty) {
+        return const [];
+      }
+      final payload = jsonDecode(body);
+      if (payload is! Map) return const [];
+      final data = payload['data'];
+      final rawItems = payload['items'] is List
+          ? payload['items']
+          : data is Map
+              ? data['items']
+              : null;
+      if (rawItems is! List) return const [];
+      final items = <_AttachmentItem>[];
+      final seen = <String>{};
+      for (final map in rawItems.whereType<Map>()) {
+        final name = (map['name']?.toString() ?? '').trim();
+        if (name.isEmpty || !seen.add(name)) continue;
+        final rawSize = map['size'] ?? map['fileSize'] ?? map['bytes'];
+        final size = int.tryParse(rawSize?.toString().trim() ?? '');
+        items.add((
+          name: name,
+          extension: p.posix.extension(name).toLowerCase(),
+          size: size != null && size > 0 ? size : null,
+          modified: map['lastModified']?.toString(),
+          matches: map['isLikelyMatch'] == true,
+        ));
+      }
+      items.sort((a, b) => a.name.compareTo(b.name));
+      return items;
+    } catch (error) {
+      if (kDebugMode) {
+        debugPrint('RemoteSubtitleService: 无法读取共享附件列表 (${error.runtimeType})');
+      }
+      return const [];
+    } finally {
+      dio.close(force: true);
+    }
+  }
+
   Future<List<RemoteSubtitleCandidate>> _listManagedLibraryCandidates(
     _ManagedLibraryStreamInfo info,
-  ) async {
-    final authHeader = _buildBasicAuthHeader(info.streamUri);
-    final requestUri = info.streamUri.replace(
-      userInfo: '',
-      path: '/api/media/local/manage/subtitles',
-      queryParameters: {'path': info.videoPath},
-      fragment: '',
-    );
-
-    final headers = <String, String>{
-      'accept': 'application/json',
-      'user-agent': 'NipaPlay',
-    };
-    if (authHeader != null) {
-      headers['authorization'] = authHeader;
-    }
-
-    final dio = Dio(
-      BaseOptions(
-        connectTimeout: const Duration(milliseconds: 10000),
-        receiveTimeout: const Duration(milliseconds: 15000),
-        sendTimeout: const Duration(milliseconds: 10000),
-        followRedirects: true,
-        responseType: ResponseType.plain,
-        headers: headers,
-      ),
-    );
-
-    Response<String> response;
-    try {
-      response = await dio.get<String>(requestUri.toString());
-    } catch (_) {
-      return const [];
-    }
-
-    final status = response.statusCode ?? 0;
-    if (status != 200) {
-      return const [];
-    }
-
-    final body = response.data;
-    if (body == null || body.trim().isEmpty) {
-      return const [];
-    }
-
-    Map<String, dynamic> payload;
-    try {
-      final decoded = json.decode(body);
-      payload = decoded is Map<String, dynamic>
-          ? decoded
-          : (decoded is Map ? decoded.cast<String, dynamic>() : const {});
-    } catch (_) {
-      return const [];
-    }
-    if (payload.isEmpty) {
-      return const [];
-    }
-
-    dynamic rawItems = payload['items'];
-    if (rawItems is! List) {
-      final data = payload['data'];
-      if (data is Map<String, dynamic>) {
-        rawItems = data['items'];
-      } else if (data is Map) {
-        rawItems = data['items'];
-      }
-    }
-    if (rawItems is! List) {
-      return const [];
-    }
-
-    final candidates = <RemoteSubtitleCandidate>[];
-    final managedNames = rawItems
-        .whereType<Map>()
-        .map((item) => (item['name']?.toString() ?? '').trim().toLowerCase())
-        .toSet();
-    for (final item in rawItems) {
-      if (item is! Map) continue;
-      final map = item.cast<String, dynamic>();
-      final name = (map['name']?.toString() ?? '').trim();
-      if (name.isEmpty) continue;
-      final ext = p.extension(name).toLowerCase();
-      if (!subtitleExtensions.contains(ext)) continue;
-      if (!isVobSubPairCompleteInNames(name, managedNames)) continue;
-
-      final subtitleUri = info.streamUri.replace(
-        path: '/api/media/local/manage/subtitle',
-        queryParameters: {
-          'path': info.videoPath,
-          'name': name,
-        },
-        fragment: '',
+  ) =>
+      _listSubtitles(
+        info.streamUri,
+        shareId: 'manage',
+        listing: '/api/media/local/manage/subtitles',
+        file: '/api/media/local/manage/subtitle',
+        parameters: {'path': info.videoPath},
       );
-
-      candidates.add(
-        SharedRemoteSubtitleCandidate(
-          shareId: 'manage',
-          fileName: name,
-          subtitleUri: subtitleUri,
-          authorizationHeader: authHeader,
-          isLikelyMatch: map['isLikelyMatch'] == true,
-          name: name,
-          extension: ext,
-          fileSize: _parseItemFileSize(map),
-        ),
-      );
-    }
-
-    candidates.sort((a, b) => a.name.compareTo(b.name));
-    return candidates;
-  }
-
-  /// 从字幕 item map 中解析服务端声明的文件大小（jellyfin 等可能返回 size/bytes）。
-  int? _parseItemFileSize(Map<String, dynamic> map) {
-    final raw = map['size'] ?? map['fileSize'] ?? map['bytes'];
-    if (raw is int) return raw;
-    if (raw is String) return int.tryParse(raw.trim());
-    return null;
-  }
 
   Future<List<RemoteSubtitleCandidate>> _listSharedRemoteCandidates(
     _SharedRemoteStreamInfo info,
-  ) async {
-    final authHeader = _buildBasicAuthHeader(info.streamUri);
-    final requestUri = info.streamUri.replace(
-      userInfo: '',
-      path: info.subtitlesPath,
-      query: '',
-      queryParameters: null,
-      fragment: '',
-    );
-
-    final headers = <String, String>{
-      'accept': 'application/json',
-      'user-agent': 'NipaPlay',
-    };
-    if (authHeader != null) {
-      headers['authorization'] = authHeader;
-    }
-
-    final dio = Dio(
-      BaseOptions(
-        connectTimeout: const Duration(milliseconds: 10000),
-        receiveTimeout: const Duration(milliseconds: 15000),
-        sendTimeout: const Duration(milliseconds: 10000),
-        followRedirects: true,
-        responseType: ResponseType.plain,
-        headers: headers,
-      ),
-    );
-
-    Response<String> response;
-    try {
-      response = await dio.get<String>(requestUri.toString());
-    } catch (_) {
-      return const [];
-    }
-
-    final status = response.statusCode ?? 0;
-    if (status != 200) {
-      return const [];
-    }
-
-    final body = response.data;
-    if (body == null || body.trim().isEmpty) {
-      return const [];
-    }
-
-    Map<String, dynamic> payload;
-    try {
-      final decoded = json.decode(body);
-      payload = decoded is Map<String, dynamic>
-          ? decoded
-          : (decoded is Map ? decoded.cast<String, dynamic>() : const {});
-    } catch (_) {
-      return const [];
-    }
-    if (payload.isEmpty) {
-      return const [];
-    }
-
-    final rawItems = payload['items'];
-    if (rawItems is! List) {
-      return const [];
-    }
-
-    final candidates = <RemoteSubtitleCandidate>[];
-    final sharedNames = rawItems
-        .whereType<Map>()
-        .map((item) => (item['name']?.toString() ?? '').trim().toLowerCase())
-        .toSet();
-    for (final item in rawItems) {
-      if (item is! Map) continue;
-      final map = item.cast<String, dynamic>();
-      final name = (map['name']?.toString() ?? '').trim();
-      if (name.isEmpty) continue;
-      final ext = p.extension(name).toLowerCase();
-      if (!subtitleExtensions.contains(ext)) continue;
-      if (!isVobSubPairCompleteInNames(name, sharedNames)) continue;
-
-      final subtitleUri = info.streamUri.replace(
-        path: info.subtitlePath,
-        queryParameters: {'name': name},
-        fragment: '',
+  ) =>
+      _listSubtitles(
+        info.streamUri,
+        shareId: info.shareId,
+        listing: info.subtitlesPath,
+        file: info.subtitlePath,
       );
 
-      candidates.add(
-        SharedRemoteSubtitleCandidate(
-          shareId: info.shareId,
-          fileName: name,
-          subtitleUri: subtitleUri,
-          authorizationHeader: authHeader,
-          isLikelyMatch: map['isLikelyMatch'] == true,
-          name: name,
-          extension: ext,
-          fileSize: _parseItemFileSize(map),
-        ),
-      );
-    }
-
-    candidates.sort((a, b) => a.name.compareTo(b.name));
-    return candidates;
+  Future<List<RemoteSubtitleCandidate>> _listSubtitles(
+    Uri stream, {
+    required String shareId,
+    required String listing,
+    required String file,
+    Map<String, String> parameters = const {},
+  }) async {
+    final authorization = _buildBasicAuthHeader(stream);
+    final uri = stream.replace(
+        userInfo: '', path: listing, queryParameters: parameters, fragment: '');
+    final items = await _listAttachments(uri, authorization);
+    final names = items.map((e) => e.name.toLowerCase()).toSet();
+    return [
+      for (final item in items)
+        if (subtitleExtensions.contains(item.extension) &&
+            isVobSubPairCompleteInNames(item.name, names))
+          SharedRemoteSubtitleCandidate(
+            shareId: shareId,
+            fileName: item.name,
+            subtitleUri: uri.replace(
+                path: file,
+                queryParameters: {...parameters, 'name': item.name}),
+            authorizationHeader: authorization,
+            isLikelyMatch: item.matches,
+            name: item.name,
+            extension: item.extension,
+            fileSize: item.size,
+            lastModified: item.modified,
+          ),
+    ];
   }
 
   Future<List<RemoteAudioCandidate>> _listSharedRemoteAudioCandidates(
     _SharedRemoteStreamInfo info,
   ) async {
-    final authHeader = _buildBasicAuthHeader(info.streamUri);
-    final requestUri = info.streamUri.replace(
-      userInfo: '',
-      path: info.audioPath,
-      query: '',
-      queryParameters: null,
-      fragment: '',
-    );
-
-    if (kDebugMode)
-      debugPrint(
-          '[MKA_DEBUG] _listSharedRemoteAudioCandidates: requestUri=$requestUri, audioPath=${info.audioPath}, audioFilePath=${info.audioFilePath}');
-
-    final headers = <String, String>{
-      'accept': 'application/json',
-      'user-agent': 'NipaPlay',
-    };
-    if (authHeader != null) {
-      headers['authorization'] = authHeader;
-    }
-
-    final dio = Dio(
-      BaseOptions(
-        connectTimeout: const Duration(milliseconds: 10000),
-        receiveTimeout: const Duration(milliseconds: 15000),
-        sendTimeout: const Duration(milliseconds: 10000),
-        followRedirects: true,
-        responseType: ResponseType.plain,
-        headers: headers,
-      ),
-    );
-
-    Response<String> response;
-    try {
-      response = await dio.get<String>(requestUri.toString());
-    } catch (e) {
-      if (kDebugMode)
-        debugPrint(
-            '[MKA_DEBUG] _listSharedRemoteAudioCandidates: HTTP请求失败: $e');
-      return const [];
-    }
-
-    final status = response.statusCode ?? 0;
-    if (kDebugMode)
-      debugPrint(
-          '[MKA_DEBUG] _listSharedRemoteAudioCandidates: HTTP status=$status, body length=${response.data?.length ?? 0}');
-    if (status != 200) {
-      return const [];
-    }
-
-    final body = response.data;
-    if (body == null || body.trim().isEmpty) {
-      return const [];
-    }
-
-    Map<String, dynamic> payload;
-    try {
-      final decoded = json.decode(body);
-      payload = decoded is Map<String, dynamic>
-          ? decoded
-          : (decoded is Map ? decoded.cast<String, dynamic>() : const {});
-    } catch (e) {
-      if (kDebugMode)
-        debugPrint(
-            '[MKA_DEBUG] _listSharedRemoteAudioCandidates: JSON解析失败: $e');
-      return const [];
-    }
-    if (payload.isEmpty) {
-      return const [];
-    }
-
-    final rawItems = payload['items'];
-    if (rawItems is! List) {
-      if (kDebugMode)
-        debugPrint(
-            '[MKA_DEBUG] _listSharedRemoteAudioCandidates: payload中无items, keys=${payload.keys.toList()}');
-      return const [];
-    }
-
-    if (kDebugMode)
-      debugPrint(
-          '[MKA_DEBUG] _listSharedRemoteAudioCandidates: rawItems count=${rawItems.length}');
-
-    final candidates = <RemoteAudioCandidate>[];
-    for (final item in rawItems) {
-      if (item is! Map) continue;
-      final map = item.cast<String, dynamic>();
-      final name = (map['name']?.toString() ?? '').trim();
-      if (name.isEmpty) continue;
-      final ext = p.extension(name).toLowerCase();
-      if (!audioExtensions.contains(ext)) continue;
-
-      final audioUri = info.streamUri.replace(
-        path: info.audioFilePath,
-        queryParameters: {'name': name},
-        fragment: '',
-      );
-
-      candidates.add(
-        RemoteAudioCandidate(
-          shareId: info.shareId,
-          fileName: name,
-          audioUri: audioUri,
-          authorizationHeader: authHeader,
-          isLikelyMatch: map['isLikelyMatch'] == true,
-          name: name,
-          extension: ext,
-        ),
-      );
-    }
-
-    candidates.sort((a, b) => a.name.compareTo(b.name));
-    return candidates;
+    final authorization = _buildBasicAuthHeader(info.streamUri);
+    final uri = info.streamUri
+        .replace(userInfo: '', path: info.audioPath, query: '', fragment: '');
+    final items = await _listAttachments(uri, authorization);
+    return [
+      for (final item in items)
+        if (audioExtensions.contains(item.extension))
+          RemoteAudioCandidate(
+            shareId: info.shareId,
+            fileName: item.name,
+            audioUri: uri.replace(
+                path: info.audioFilePath, queryParameters: {'name': item.name}),
+            authorizationHeader: authorization,
+            isLikelyMatch: item.matches,
+            name: item.name,
+            extension: item.extension,
+            fileSize: item.size,
+            lastModified: item.modified,
+          ),
+    ];
   }
 
   Future<List<RemoteFontCandidate>> _listSharedRemoteFontCandidates(
     _SharedRemoteStreamInfo info,
   ) async {
-    final authHeader = _buildBasicAuthHeader(info.streamUri);
-    final requestUri = info.streamUri.replace(
-      userInfo: '',
-      path: info.fontsPath,
-      query: '',
-      queryParameters: null,
-      fragment: '',
-    );
-
-    if (kDebugMode)
-      debugPrint(
-          '[FONT_DEBUG] _listSharedRemoteFontCandidates: requestUri=$requestUri, shareId=${info.shareId}, fontsPath=${info.fontsPath}, fontPath=${info.fontPath}');
-
-    final headers = <String, String>{
-      'accept': 'application/json',
-      'user-agent': 'NipaPlay',
-    };
-    if (authHeader != null) {
-      headers['authorization'] = authHeader;
-    }
-
-    final dio = Dio(
-      BaseOptions(
-        connectTimeout: const Duration(milliseconds: 10000),
-        receiveTimeout: const Duration(milliseconds: 15000),
-        sendTimeout: const Duration(milliseconds: 10000),
-        followRedirects: true,
-        responseType: ResponseType.plain,
-        headers: headers,
-      ),
-    );
-
-    Response<String> response;
-    try {
-      response = await dio.get<String>(requestUri.toString());
-    } catch (e) {
-      if (kDebugMode)
-        debugPrint(
-            '[FONT_DEBUG] _listSharedRemoteFontCandidates: HTTP请求失败: $e');
-      return const [];
-    }
-
-    final status = response.statusCode ?? 0;
-    if (kDebugMode)
-      debugPrint(
-          '[FONT_DEBUG] _listSharedRemoteFontCandidates: HTTP status=$status, body length=${response.data?.length ?? 0}');
-    if (status != 200) {
-      return const [];
-    }
-
-    final body = response.data;
-    if (body == null || body.trim().isEmpty) {
-      return const [];
-    }
-
-    Map<String, dynamic> payload;
-    try {
-      final decoded = json.decode(body);
-      payload = decoded is Map<String, dynamic>
-          ? decoded
-          : (decoded is Map ? decoded.cast<String, dynamic>() : const {});
-    } catch (e) {
-      if (kDebugMode)
-        debugPrint(
-            '[FONT_DEBUG] _listSharedRemoteFontCandidates: JSON解析失败: $e');
-      return const [];
-    }
-    if (payload.isEmpty) {
-      return const [];
-    }
-
-    final rawItems = payload['items'];
-    if (rawItems is! List) {
-      if (kDebugMode)
-        debugPrint(
-            '[FONT_DEBUG] _listSharedRemoteFontCandidates: payload中无items字段, keys=${payload.keys.toList()}');
-      return const [];
-    }
-
-    if (kDebugMode)
-      debugPrint(
-          '[FONT_DEBUG] _listSharedRemoteFontCandidates: rawItems count=${rawItems.length}');
-
-    final candidates = <RemoteFontCandidate>[];
-    for (final item in rawItems) {
-      if (item is! Map) continue;
-      final map = item.cast<String, dynamic>();
-      final name = (map['name']?.toString() ?? '').trim();
-      if (name.isEmpty) continue;
-      final ext = p.extension(name).toLowerCase();
-      if (!fontExtensions.contains(ext)) continue;
-
-      final fontUri = info.streamUri.replace(
-        path: info.fontPath,
-        queryParameters: {'name': name},
-        fragment: '',
-      );
-
-      candidates.add(
-        RemoteFontCandidate(
-          shareId: info.shareId,
-          fileName: name,
-          fontUri: fontUri,
-          authorizationHeader: authHeader,
-          isLikelyMatch: map['isLikelyMatch'] == true,
-          name: name,
-          extension: ext,
-        ),
-      );
-    }
-
-    candidates.sort((a, b) => a.name.compareTo(b.name));
-    if (kDebugMode)
-      debugPrint(
-          '[FONT_DEBUG] _listSharedRemoteFontCandidates: 最终候选数=${candidates.length}');
-    return candidates;
-  }
-
-  Future<void> _downloadSharedRemoteAudio(
-      RemoteAudioCandidate candidate, File destination) async {
-    final headers = <String, String>{
-      'user-agent': 'NipaPlay',
-      'accept': '*/*',
-    };
-    if (candidate.authorizationHeader != null &&
-        candidate.authorizationHeader!.isNotEmpty) {
-      headers['authorization'] = candidate.authorizationHeader!;
-    }
-
-    final requestUri = candidate.audioUri.replace(userInfo: '');
-    if (kDebugMode)
-      debugPrint(
-          '[MKA_DEBUG] _downloadSharedRemoteAudio: 开始流式下载, uri=$requestUri');
-
-    // MKA/FLAC 文件通常很大（几十到几百MB），使用 ResponseType.stream 流式下载
-    // 避免将整个文件缓冲到内存导致 OOM 或连接超时
-    final dio = Dio(
-      BaseOptions(
-        connectTimeout: const Duration(milliseconds: 15000),
-        receiveTimeout: const Duration(milliseconds: 300000), // 5分钟超时
-        sendTimeout: const Duration(milliseconds: 10000),
-        followRedirects: true,
-        responseType: ResponseType.stream,
-        headers: headers,
-      ),
-    );
-
-    final response = await dio.get<ResponseBody>(requestUri.toString());
-    final status = response.statusCode ?? 0;
-    if (status != 200 && status != 206) {
-      throw Exception('共享媒体外挂音轨下载失败 (HTTP $status)');
-    }
-
-    final body = response.data;
-    if (body == null) {
-      throw Exception('共享媒体外挂音轨返回空流');
-    }
-
-    // 流式写入文件
-    final sink = destination.openWrite();
-    try {
-      await for (final chunk in body.stream) {
-        sink.add(chunk);
-      }
-      await sink.close();
-    } catch (e) {
-      try {
-        await sink.close();
-      } catch (_) {}
-      rethrow;
-    }
-
-    final size = await destination.length();
-    if (kDebugMode)
-      debugPrint(
-          '[MKA_DEBUG] _downloadSharedRemoteAudio: 下载完成, size=$size bytes');
-    if (size == 0) {
-      throw Exception('共享媒体外挂音轨下载结果为空文件');
-    }
-  }
-
-  Future<void> _downloadSharedRemoteFont(
-      RemoteFontCandidate candidate, File destination) async {
-    final headers = <String, String>{
-      'user-agent': 'NipaPlay',
-      'accept': '*/*',
-    };
-    if (candidate.authorizationHeader != null &&
-        candidate.authorizationHeader!.isNotEmpty) {
-      headers['authorization'] = candidate.authorizationHeader!;
-    }
-
-    final requestUri = candidate.fontUri.replace(userInfo: '');
-    if (kDebugMode)
-      debugPrint(
-          '[FONT_DEBUG] _downloadSharedRemoteFont: 请求字体 ${candidate.name}, uri=$requestUri');
-    // CJK 字体可达 10–20MB+，使用流式下载避免 OOM，与音频下载保持一致
-    final dio = Dio(
-      BaseOptions(
-        connectTimeout: const Duration(milliseconds: 15000),
-        receiveTimeout: const Duration(milliseconds: 120000), // 2分钟超时
-        sendTimeout: const Duration(milliseconds: 10000),
-        followRedirects: true,
-        responseType: ResponseType.stream,
-        headers: headers,
-      ),
-    );
-
-    final response = await dio.get<ResponseBody>(requestUri.toString());
-    final status = response.statusCode ?? 0;
-    if (status != 200 && status != 206) {
-      throw Exception('共享媒体字体下载失败 (HTTP $status)');
-    }
-    final body = response.data;
-    if (body == null) {
-      throw Exception('共享媒体字体返回空流');
-    }
-
-    // 流式写入文件
-    final sink = destination.openWrite();
-    try {
-      await for (final chunk in body.stream) {
-        sink.add(chunk);
-      }
-      await sink.close();
-    } catch (e) {
-      try {
-        await sink.close();
-      } catch (_) {}
-      rethrow;
-    }
-
-    final size = await destination.length();
-    if (kDebugMode)
-      debugPrint(
-          '[FONT_DEBUG] _downloadSharedRemoteFont: 下载完成, size=$size bytes');
-    if (size == 0) {
-      throw Exception('共享媒体字体下载结果为空文件');
-    }
+    final authorization = _buildBasicAuthHeader(info.streamUri);
+    final uri = info.streamUri
+        .replace(userInfo: '', path: info.fontsPath, query: '', fragment: '');
+    final items = await _listAttachments(uri, authorization);
+    return [
+      for (final item in items)
+        if (fontExtensions.contains(item.extension))
+          RemoteFontCandidate(
+            shareId: info.shareId,
+            fileName: item.name,
+            fontUri: uri.replace(
+                path: info.fontPath, queryParameters: {'name': item.name}),
+            authorizationHeader: authorization,
+            isLikelyMatch: item.matches,
+            name: item.name,
+            extension: item.extension,
+            fileSize: item.size,
+            lastModified: item.modified,
+          ),
+    ];
   }
 
   Future<List<RemoteSubtitleCandidate>> _listWebDavCandidates(
@@ -1849,25 +1496,37 @@ class RemoteSubtitleService {
       ),
     );
 
-    final resp = await webDavAuthenticatedGet(
-      dio,
-      Uri.parse(rawUrl),
-      auth,
-      headers: const {'user-agent': 'NipaPlay', 'accept': '*/*'},
-    );
+    try {
+      final resp = await webDavAuthenticatedGet(
+        dio,
+        Uri.parse(rawUrl),
+        auth,
+        headers: const {
+          HttpHeaders.userAgentHeader: 'NipaPlay',
+          HttpHeaders.acceptHeader: '*/*',
+          HttpHeaders.acceptEncodingHeader: 'identity',
+        },
+      );
 
-    final status = resp.statusCode ?? 0;
-    if (status != 200 && status != 206) {
-      final message = status == 401 || status == 403
-          ? 'WebDAV 服务器拒绝了提供的用户名或密码 (HTTP $status)'
-          : 'WebDAV 下载失败 (HTTP $status)';
-      throw Exception(message);
+      final status = resp.statusCode ?? 0;
+      if (status != 200 && status != 206) {
+        final message = status == 401 || status == 403
+            ? 'WebDAV 服务器拒绝了提供的用户名或密码 (HTTP $status)'
+            : 'WebDAV 下载失败 (HTTP $status)';
+        throw HttpException(message);
+      }
+      final bytes = resp.data;
+      final expected = SharedAttachmentCache.completeResponseLength(
+        status, resp.headers,
+      );
+      if (bytes == null || bytes.isEmpty ||
+          (expected != null && expected != bytes.length)) {
+        throw const HttpException('WebDAV 字幕文件不完整');
+      }
+      await destination.writeAsBytes(bytes, flush: true);
+    } finally {
+      dio.close(force: true);
     }
-    final data = resp.data;
-    if (data == null || data.isEmpty) {
-      throw Exception('WebDAV 返回空内容');
-    }
-    await destination.writeAsBytes(data, flush: true);
   }
 
   Future<void> _downloadSmbSubtitle(
@@ -1919,11 +1578,14 @@ class RemoteSubtitleService {
 
   Future<void> _downloadDandanplaySubtitle(
       DandanplayRemoteSubtitleCandidate candidate, File destination) async {
-    final data =
-        await DandanplayRemoteService.instance.downloadSubtitleFileBytes(
+    final remote = DandanplayRemoteService.instance;
+    final scope = candidate.sourceScope ?? remote.subtitleCacheScope;
+    if (scope != remote.subtitleCacheScope) throw StateError('远程媒体来源已变更');
+    final data = await remote.downloadSubtitleFileBytes(
       candidate.entryId,
       candidate.fileName,
     );
+    if (scope != remote.subtitleCacheScope) throw StateError('远程媒体来源已变更');
     if (data.isEmpty) {
       throw Exception('弹弹play 返回空字幕内容');
     }
@@ -1931,39 +1593,13 @@ class RemoteSubtitleService {
   }
 
   Future<void> _downloadSharedRemoteSubtitle(
-      SharedRemoteSubtitleCandidate candidate, File destination) async {
-    final headers = <String, String>{
-      'user-agent': 'NipaPlay',
-      'accept': '*/*',
-    };
-    if (candidate.authorizationHeader != null &&
-        candidate.authorizationHeader!.isNotEmpty) {
-      headers['authorization'] = candidate.authorizationHeader!;
-    }
-
-    final requestUri = candidate.subtitleUri.replace(userInfo: '');
-    final dio = Dio(
-      BaseOptions(
-        connectTimeout: const Duration(milliseconds: 10000),
-        receiveTimeout: const Duration(milliseconds: 45000),
-        sendTimeout: const Duration(milliseconds: 10000),
-        followRedirects: true,
-        responseType: ResponseType.bytes,
-        headers: headers,
-      ),
-    );
-
-    final response = await dio.get<List<int>>(requestUri.toString());
-    final status = response.statusCode ?? 0;
-    if (status != 200 && status != 206) {
-      throw Exception('共享媒体字幕下载失败 (HTTP $status)');
-    }
-    final data = response.data;
-    if (data == null || data.isEmpty) {
-      throw Exception('共享媒体字幕返回空内容');
-    }
-    await destination.writeAsBytes(data, flush: true);
-  }
+          SharedRemoteSubtitleCandidate candidate, File destination) =>
+      SharedAttachmentCache.downloadToFile(
+        destination,
+        candidate.subtitleUri.replace(userInfo: '', fragment: ''),
+        authorization: candidate.authorizationHeader,
+        timeout: const Duration(seconds: 45),
+      );
 
   Future<void> _writeStreamToFile(
     Stream<List<int>> stream,

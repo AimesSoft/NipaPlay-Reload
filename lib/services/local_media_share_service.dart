@@ -395,6 +395,7 @@ class LocalMediaShareService {
       case '.otf':
         return 'font/otf';
       case '.ttc':
+      case '.otc':
         return 'font/collection';
       case '.ass':
       case '.ssa':

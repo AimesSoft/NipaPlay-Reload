@@ -7,6 +7,7 @@ const Set<String> subtitleExtensions = {
   '.ass',
   '.ssa',
   '.srt',
+  '.vtt',
   '.sub',
   '.sup',
   '.idx',
@@ -26,8 +27,13 @@ const Set<String> fontExtensions = {
   '.ttf',
   '.otf',
   '.ttc',
+  '.otc',
 };
 
+/// 远程附件下载器保留的文件名，手动导入时避开以防被当作缓存清理。
+final _sharedAttachmentStem = RegExp(r'^np-remote-[0-9a-f]{64}$');
+bool isSharedAttachmentStem(String name) =>
+    _sharedAttachmentStem.hasMatch(name);
 
 /// 外部播放器类型,
 /// 决定弹幕 ASS 字幕的注入参数

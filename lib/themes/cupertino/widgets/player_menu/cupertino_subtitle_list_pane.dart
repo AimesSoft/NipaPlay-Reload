@@ -109,26 +109,29 @@ class _CupertinoSubtitleListPaneState extends State<CupertinoSubtitleListPane> {
       String? subtitlePath =
           widget.videoState.getActiveExternalSubtitlePath()?.trim();
 
-      subtitlePath ??= widget.videoState.currentVideoPath != null
-          ? _subtitleService
-              .findDefaultSubtitleFile(widget.videoState.currentVideoPath!)
-          : null;
+      final videoPath = widget.videoState.currentVideoPath;
+      if ((subtitlePath == null || subtitlePath.isEmpty) && videoPath != null) {
+        subtitlePath = await _subtitleService.findDefaultSubtitleFile(videoPath);
+        if (!mounted) return;
+      }
 
       if (subtitlePath != null && subtitlePath.isNotEmpty) {
-        if (subtitlePath.toLowerCase().endsWith('.sup')) {
+        final extension = subtitlePath.toLowerCase();
+        if (extension.endsWith('.sup') || extension.endsWith('.idx')) {
           setState(() {
             _isLoading = false;
-            _errorMessage = '检测到图像字幕 (.sup)，暂不支持内容预览';
+            _errorMessage = '图像字幕暂不支持内容预览';
           });
           return;
         }
 
-        final entries = await _subtitleService.parseSubtitleFile(subtitlePath);
+        final entries = await widget.videoState.subtitleManager
+            .loadSubtitleEntries(subtitlePath);
         if (!mounted) return;
-        if (entries.isEmpty) {
+        if (entries == null || entries.isEmpty) {
           setState(() {
             _isLoading = false;
-            _errorMessage = '字幕文件为空或解析失败';
+            _errorMessage = entries == null ? '字幕文件不存在或无法访问' : '字幕文件为空或解析失败';
           });
           return;
         }

@@ -6,6 +6,8 @@ import 'package:nipaplay/player_abstraction/media_kit_player_adapter.dart';
 import 'package:nipaplay/player_abstraction/player_abstraction.dart';
 import 'package:nipaplay/security/credential_store.dart';
 import 'package:nipaplay/services/webdav_service.dart';
+import 'package:nipaplay/services/subtitle_service.dart';
+import 'package:nipaplay/services/remote_subtitle_service.dart';
 import 'package:nipaplay/services/dandanplay_remote_service.dart';
 import 'package:nipaplay/utils/subtitle_manager.dart';
 import 'package:nipaplay/utils/storage_service.dart';
@@ -42,6 +44,7 @@ void main() {
   for (final (protocol, extension) in [
     (true, 'ass'),
     (false, 'ass'),
+    (true, 'vtt'),
     (true, 'srt')
   ]) {
     final simplifiedName = '字幕.SC.$extension';
@@ -73,11 +76,13 @@ void main() {
         } else if (request.uri.path == '/api/v1/subtitle/file/entry') {
           final name = request.uri.queryParameters['fileName']!;
           downloaded.add(name);
-          request.response.write(extension == 'srt'
-              ? '1\n00:00:00,000 --> 00:00:05,000\n$name\n'
-              : '[Script Info]\nScriptType: v4.00+\n[Events]\n'
-                  'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n'
-                  'Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,$name\n');
+          request.response.write(extension == 'vtt'
+              ? 'WEBVTT\n\n00:00:00.000 --> 00:00:05.000\n$name\n'
+              : extension == 'srt'
+                  ? '1\n00:00:00,000 --> 00:00:05,000\n$name\n'
+                  : '[Script Info]\nScriptType: v4.00+\n[Events]\n'
+                      'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n'
+                      'Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,$name\n');
         } else {
           request.response.statusCode = HttpStatus.notFound;
         }
@@ -121,7 +126,7 @@ void main() {
       await manager.addExternalSubtitleToStack(simplified,
           displayName: simplifiedName);
       expect(manager.getAllActiveExternalSubtitlePaths(), [simplified]);
-      if (extension == 'srt') {
+      if (extension == 'srt' || extension == 'vtt') {
         expect(manager.getCurrentExternalSubtitleTextAt(1000), simplifiedName);
         await manager.removeExternalSubtitleFromStack(simplified);
       } else {
@@ -129,7 +134,7 @@ void main() {
       }
       await manager.addExternalSubtitleToStack(japanese,
           displayName: japaneseName);
-      if (extension == 'srt') {
+      if (extension == 'srt' || extension == 'vtt') {
         expect(manager.getCurrentExternalSubtitleTextAt(1000), japaneseName);
         expect(delegate.selected, isEmpty);
       } else {
@@ -142,6 +147,79 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 150));
     });
   }
+  test('切换弹弹play服务器后不复用同条目编号的字幕、映射或菜单', () async {
+    final directory = await Directory.systemTemp.createTemp('dandan_scoped_');
+    final oldStorage = StorageService.debugAppStorageDirectoryOverride;
+    final oldCredentials = CredentialStore.instance;
+    CredentialStore.instance = CredentialStore(MemoryVault(), desktop: true);
+    StorageService.debugAppStorageDirectoryOverride = directory;
+    SharedPreferences.setMockInitialValues({});
+    final remote = DandanplayRemoteService.instance;
+    final files = <String>[];
+    final servers = <HttpServer>[];
+    final service = SubtitleService();
+    const video = 'dandanplay://id/entry';
+    for (final source in ['A', 'B']) {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      servers.add(server);
+      server.listen((request) async {
+        if (request.uri.path == '/api/v1/subtitle/info/entry') {
+          request.response.write(jsonEncode({
+            'subtitles': [
+              {'fileName': 'same.SC.srt'}
+            ],
+          }));
+        } else if (request.uri.path == '/api/v1/subtitle/file/entry') {
+          files.add(source);
+          request.response.write('1\n00:00:00,000 --> 00:00:05,000\n$source\n');
+        } else {
+          request.response.write('[]');
+        }
+        await request.response.close();
+      });
+    }
+    addTearDown(() async {
+      await remote.disconnect();
+      for (final server in servers) {
+        await server.close(force: true);
+      }
+      service.clearAllCache();
+      StorageService.debugAppStorageDirectoryOverride = oldStorage;
+      CredentialStore.instance = oldCredentials;
+      await directory.delete(recursive: true);
+    });
+    String url(int index) => 'http://127.0.0.1:${servers[index].port}';
+    final selected = <String>[];
+    RemoteSubtitleCandidate? oldCandidate;
+    for (final i in [0, 1, 0]) {
+      await remote.configureAddress(url(i));
+      final manager = SubtitleManager(player: Player.withDelegate(_Player()));
+      addTearDown(manager.dispose);
+      manager.setCurrentVideoPath(video);
+      if (i == 1) {
+        expect(await manager.getVideoSubtitlePath(video), isNull);
+        expect(await service.loadExternalSubtitles(video), isEmpty);
+        await expectLater(
+          RemoteSubtitleService.instance
+              .ensureSubtitleCached(oldCandidate!, forceRefresh: true),
+          throwsStateError,
+        );
+      }
+      await manager.autoDetectAndLoadSubtitle(video);
+      selected.add(manager.getAllActiveExternalSubtitlePaths().single);
+      expect(
+          manager.getCurrentExternalSubtitleTextAt(1000), i == 0 ? 'A' : 'B');
+      expect((await service.loadExternalSubtitles(video)).single['path'],
+          selected.last);
+      oldCandidate ??=
+          (await RemoteSubtitleService.instance.listCandidatesForVideo(video))
+              .single;
+    }
+    expect(files, ['A', 'B']);
+    expect(selected[0], selected[2]);
+    expect(selected[1], isNot(selected[0]));
+  });
+
   test('authenticated DAV auto-discovers ASS and applies a different language',
       () async {
     final directory = await Directory.systemTemp.createTemp('dav_sidecar_');
