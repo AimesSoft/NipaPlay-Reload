@@ -12,11 +12,11 @@ import 'package:nipaplay/themes/nipaplay/widgets/hover_scale_text_button.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/large_screen_focusable_action.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/large_screen_mode_scope.dart';
 import 'package:nipaplay/utils/app_accent_color.dart';
+import 'package:nipaplay/utils/app_build_info.dart';
 import 'package:nipaplay/utils/build_target_label.dart';
 import 'package:nipaplay/utils/globals.dart' as globals;
 import 'package:nipaplay/widgets/adaptive_markdown.dart';
 import 'package:nipaplay/widgets/about_version_banner_text.dart';
-import 'package:package_info_plus/package_info_plus.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -45,6 +45,7 @@ class _AboutSettingsContentState extends State<AboutSettingsContent>
   String _version = '';
   bool _versionLoadFailed = false;
   UpdateInfo? _updateInfo;
+  bool _manualCheckStarted = false;
   bool _isCheckingUpdate = false;
   bool _isUpdateActionHovered = false;
 
@@ -149,6 +150,8 @@ class _AboutSettingsContentState extends State<AboutSettingsContent>
   }) {
     final l10n = context.l10n;
     final isPhoneLayout = AdaptiveSettingsScope.isPhoneLayout(context);
+    final releaseUrl = _updateInfo?.releaseUrl ?? '';
+    final canOpen = hasUpdate && releaseUrl.isNotEmpty;
     final colorScheme = Theme.of(context).colorScheme;
     final textColor = isPhoneLayout
         ? cupertino.CupertinoDynamicColor.resolve(
@@ -184,9 +187,9 @@ class _AboutSettingsContentState extends State<AboutSettingsContent>
           ),
           const SizedBox(height: 20),
           GestureDetector(
-            onTap: hasUpdate ? () => _launchURL(_updateInfo!.releaseUrl) : null,
+            onTap: canOpen ? () => _launchURL(releaseUrl) : null,
             child: MouseRegion(
-              cursor: hasUpdate
+              cursor: canOpen
                   ? SystemMouseCursors.click
                   : SystemMouseCursors.basic,
               child: Stack(
@@ -433,10 +436,10 @@ class _AboutSettingsContentState extends State<AboutSettingsContent>
 
   Future<void> _loadVersion() async {
     try {
-      final info = await PackageInfo.fromPlatform();
+      final version = await loadAppVersion();
       if (!mounted) return;
       setState(() {
-        _version = info.version;
+        _version = version;
         _versionLoadFailed = false;
       });
     } catch (_) {
@@ -448,15 +451,11 @@ class _AboutSettingsContentState extends State<AboutSettingsContent>
   }
 
   Future<void> _checkForUpdatesInBackgroundIfEnabled() async {
-    final enabled = await UpdateService.isAutoCheckEnabled();
-    if (!enabled || !mounted) return;
-    _checkForUpdates();
-  }
-
-  Future<void> _checkForUpdates() async {
     try {
+      final enabled = await UpdateService.isAutoCheckEnabled();
+      if (!enabled || !mounted || _manualCheckStarted) return;
       final updateInfo = await UpdateService.checkForUpdates();
-      if (!mounted) return;
+      if (!mounted || _manualCheckStarted || updateInfo.error != null) return;
       setState(() {
         _updateInfo = updateInfo;
       });
@@ -468,6 +467,7 @@ class _AboutSettingsContentState extends State<AboutSettingsContent>
   Future<void> _manualCheckForUpdates() async {
     if (_isCheckingUpdate) return;
     setState(() {
+      _manualCheckStarted = true;
       _isCheckingUpdate = true;
     });
 
@@ -481,12 +481,10 @@ class _AboutSettingsContentState extends State<AboutSettingsContent>
     if (!mounted) return;
     setState(() {
       _isCheckingUpdate = false;
-      if (info != null) {
-        _updateInfo = info;
-      }
+      _updateInfo = info;
     });
 
-    if (info == null) {
+    if (info == null || info.error != null) {
       await BlurDialog.show(
         context: context,
         title: context.l10n.updateCheckFailed,
@@ -527,13 +525,6 @@ class _AboutSettingsContentState extends State<AboutSettingsContent>
               Text(context.l10n.aboutReleaseNameLabel(info.releaseName.trim())),
             if (publishedAt.isNotEmpty)
               Text(context.l10n.aboutPublishedAtLabel(publishedAt)),
-            if (info.error != null && info.error!.trim().isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Text(
-                info.error!.trim(),
-                style: const TextStyle(color: Colors.redAccent),
-              ),
-            ],
             const SizedBox(height: 12),
             Text(
               context.l10n.aboutReleaseNotesTitle,

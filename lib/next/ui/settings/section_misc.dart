@@ -312,6 +312,7 @@ class AboutSectionState extends State<AboutSection> {
   UiAbout? _about;
   UiUpdateCheck? _update;
   bool _checking = false;
+  bool _checkStarted = false;
 
   /// The check could not be made, or failed.
   bool _failed = false;
@@ -333,16 +334,28 @@ class AboutSectionState extends State<AboutSection> {
     widget.data.about().then((a) {
       if (mounted) setState(() => _about = a);
     });
-    widget.upkeep.lastUpdate().then((u) {
-      if (mounted && !_checking) setState(() => _update = u);
+    widget.upkeep.lastUpdate().then((u) async {
+      if (!mounted || _checkStarted) return;
+      if (u == null) {
+        if (widget.model['general.autoCheckUpdates']?.value == true) {
+          await check();
+        }
+        return;
+      }
+      setState(() {
+        _update = u;
+        _failed = u.failed || u.newer == null;
+      });
     }, onError: (Object _) {
-      if (mounted && !_checking) setState(() => _failed = true);
+      if (mounted && !_checkStarted) setState(() => _failed = true);
     });
   }
 
   /// Looks for a newer version, as 检查更新 does (debug).
   Future<void> check() async {
+    if (_checking) return;
     setState(() {
+      _checkStarted = true;
       _checking = true;
       _note = null;
     });
