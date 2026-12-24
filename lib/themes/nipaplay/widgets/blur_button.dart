@@ -119,7 +119,10 @@ class _BlurButtonState extends State<BlurButton> {
                 ? FontWeight.w500
                 : FontWeight.normal,
           ),
-      child: Text(widget.text),
+      child: Text(
+        widget.text,
+        textAlign: widget.expandHorizontally ? TextAlign.center : null,
+      ),
     );
 
     final row = Row(
@@ -139,7 +142,7 @@ class _BlurButtonState extends State<BlurButton> {
           ),
           SizedBox(width: 4),
         ],
-        text,
+        if (widget.expandHorizontally) Flexible(child: text) else text,
       ],
     );
 

@@ -199,7 +199,8 @@ class _IOS26ButtonState extends State<IOS26Button> {
       });
     }
 
-    if (oldWidget.enabled != widget.enabled) {
+    if (oldWidget.enabled != widget.enabled ||
+        (oldWidget.onPressed == null) != (widget.onPressed == null)) {
       _channel.invokeMethod('setEnabled', {
         'enabled': widget.enabled && widget.onPressed != null,
       });
@@ -297,41 +298,18 @@ class _IOS26ButtonState extends State<IOS26Button> {
         ((color.b * 255.0).round() & 0xFF);
   }
 
-  double get _height {
-    switch (widget.size) {
-      case IOS26ButtonSize.small:
-        return 28.0;
-      case IOS26ButtonSize.medium:
-        return 36.0;
-      case IOS26ButtonSize.large:
-        return 44.0;
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
-    // Only use native implementation on iOS
     if (!kIsWeb && Platform.isIOS) {
-      if (!ios26NativeViewRouteIsCurrent(context)) {
-        return SizedBox(height: _height);
-      }
-
-      final platformView = UiKitView(
-        viewType: 'adaptive_platform_ui/ios26_button',
-        creationParams: _buildCreationParams(),
-        creationParamsCodec: const StandardMessageCodec(),
-      );
-
-      return SizedBox(
-        height: _height,
-        child: widget.isChildMode
-            ? Stack(
-                children: [
-                  Positioned.fill(child: platformView),
-                  Center(child: IgnorePointer(child: widget.child!)),
-                ],
+      return IOS26ButtonFrame(
+        button: widget,
+        platformView: ios26NativeViewRouteIsCurrent(context)
+            ? UiKitView(
+                viewType: 'adaptive_platform_ui/ios26_button',
+                creationParams: _buildCreationParams(),
+                creationParamsCodec: const StandardMessageCodec(),
               )
-            : platformView,
+            : null,
       );
     }
 
@@ -381,5 +359,72 @@ class _IOS26ButtonState extends State<IOS26Button> {
           child: buttonChild,
         );
     }
+  }
+}
+
+/// A UIKit view expands to its maximum constraints. In a Row or a trailing
+/// slot that width is infinite. Let Flutter size the label or icon first and
+/// give UIKit exactly that rectangle, including when the route reappears.
+class IOS26ButtonFrame extends StatelessWidget {
+  const IOS26ButtonFrame({
+    super.key,
+    required this.button,
+    required this.platformView,
+  });
+
+  final IOS26Button button;
+  final Widget? platformView;
+
+  @override
+  Widget build(BuildContext context) {
+    final (height, fontSize) = switch (button.size) {
+      IOS26ButtonSize.small => (28.0, 13.0),
+      IOS26ButtonSize.medium => (36.0, 15.0),
+      IOS26ButtonSize.large => (44.0, 17.0),
+    };
+    final minWidth = button.minSize?.width ?? height;
+    // Match the title font and horizontal insets of iOS26ButtonView.swift.
+    final content = button.child != null
+        ? Padding(
+            padding: button.padding ?? EdgeInsets.zero,
+            child: button.child,
+          )
+        : (button.sfSymbol != null
+              ? SizedBox(width: button.sfSymbol!.size + 32)
+              : Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Text(
+                    button.label,
+                    maxLines: 1,
+                    textScaler: TextScaler.noScaling,
+                    style: TextStyle(
+                      fontSize: fontSize,
+                      fontWeight: button.size == IOS26ButtonSize.large
+                          ? FontWeight.w600
+                          : FontWeight.w500,
+                    ),
+                  ),
+                ));
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        minWidth: minWidth.isFinite && minWidth > 0 ? minWidth : height,
+      ),
+      child: SizedBox(
+        height: height,
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            if (platformView != null) Positioned.fill(child: platformView!),
+            Center(
+              child: IgnorePointer(
+                child: button.isChildMode && platformView != null
+                    ? content
+                    : Opacity(opacity: 0, child: content),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
