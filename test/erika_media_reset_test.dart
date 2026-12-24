@@ -4,14 +4,29 @@ import 'dart:io';
 import 'package:erika_flutter/erika_flutter.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter/widgets.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:nipaplay/models/watch_history_database.dart';
+import 'package:nipaplay/models/watch_history_model.dart';
 import 'package:nipaplay/player_abstraction/erika_player_adapter.dart';
 import 'package:nipaplay/player_abstraction/player_abstraction.dart';
 import 'package:nipaplay/player_abstraction/player_factory.dart';
+import 'package:nipaplay/providers/appearance_settings_provider.dart';
+import 'package:nipaplay/providers/settings_provider.dart';
+import 'package:nipaplay/services/playback_position_store.dart';
+import 'package:nipaplay/themes/nipaplay/widgets/send_danmaku_dialog.dart';
+import 'package:nipaplay/utils/danmaku_dialog_manager.dart';
 import 'package:nipaplay/utils/video_player_state.dart';
+import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+class _FastSettings extends ChangeNotifier implements SettingsProvider {
+  @override
+  bool get fastPlaybackStartup => true;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -106,6 +121,74 @@ void main() {
     await delivered.future;
     await Future<void>.delayed(Duration.zero);
   }
+
+  test('open waits for the initial track event, even when it arrives later', () async {
+    final player = Player.withDelegate(ErikaPlayerAdapter())..media = 'a.mkv';
+    addTearDown(player.disposeAsync);
+    await player.prepare();
+    var ready = false;
+    final update = player.updateTexture().then((_) => ready = true);
+    await Future<void>.delayed(Duration.zero);
+    expect(ready, isFalse);
+    await emit(1, ErikaEventKind.tracksChanged, withSubtitles: true);
+    await update;
+    expect(player.mediaInfo.subtitle, hasLength(1));
+    expect(player.activeSubtitleTracks, [0]);
+  });
+
+  test('a different file retires the previous tracks and pending seek', () async {
+    final player = Player.withDelegate(ErikaPlayerAdapter())..media = 'a.mkv';
+    addTearDown(player.disposeAsync);
+    await player.prepare();
+    await emit(1, ErikaEventKind.tracksChanged, withSubtitles: true);
+    await player.seekAndWait(position: 11000);
+    player.media = 'b.mkv';
+    expect(player.activeSubtitleTracks, isEmpty);
+    expect(player.activeAudioTracks, isEmpty);
+    expect(player.state, PlaybackState.stopped);
+    await player.prepare();
+    await emit(1, ErikaEventKind.positionChanged, position: 300);
+    expect(player.position, closeTo(300, 100));
+  });
+
+  test('switching files unblocks only the old track waiter', () async {
+    final player = Player.withDelegate(ErikaPlayerAdapter())..media = 'a.mkv';
+    addTearDown(player.disposeAsync);
+    await player.prepare();
+    final first = player.updateTexture();
+    player.media = 'b.mkv';
+    await first;
+    await player.prepare();
+    var ready = false;
+    final second = player.updateTexture().then((_) => ready = true);
+    await Future<void>.delayed(Duration.zero);
+    expect(ready, isFalse);
+    await emit(1, ErikaEventKind.tracksChanged);
+    await second;
+  });
+
+  test('an old stop completion cannot clear the replacement media', () async {
+    final player = Player.withDelegate(ErikaPlayerAdapter())
+      ..media = 'first.mkv';
+    await player.prepare();
+    heldMethod = 'stop';
+    holdPlayback = Completer<void>();
+    try {
+      final stopping = player.releaseForMediaChange();
+      await Future<void>.delayed(Duration.zero);
+      expect(calls.where((c) => c.method == 'stop'), hasLength(1));
+      expect(player.releaseForMediaChange(), same(stopping));
+      player.media = 'second.mkv';
+      holdPlayback!.complete();
+      await stopping;
+      expect(player.media, 'second.mkv');
+      await player.prepare();
+      expect(player.state, PlaybackState.paused);
+    } finally {
+      if (!holdPlayback!.isCompleted) holdPlayback!.complete();
+      await player.disposeAsync();
+    }
+  });
 
   test('a missing Stopped and old queued events cannot affect the next media',
       () async {
@@ -238,9 +321,13 @@ void main() {
     final a = await File('${directory.path}/a.mkv').create();
     final b = await File('${directory.path}/b.mkv').create();
     addTearDown(() async {
-      if (holdScreenshot != null && !holdScreenshot!.isCompleted)
+      if (holdScreenshot != null && !holdScreenshot!.isCompleted) {
         holdScreenshot!.complete();
+      }
       state.dispose();
+      await PlaybackPositionStore.instance.flush();
+      await WatchHistoryDatabase.instance.close();
+      WatchHistoryManager.resetForTesting();
       messenger.setMockMethodCallHandler(paths, null);
       await directory.delete(recursive: true);
     });
@@ -251,6 +338,53 @@ void main() {
       method == 'play' ? player.playDirectly() : player.pauseDirectly();
 
   for (final method in ['play', 'pause']) {
+    test('a second toggle wins while $method is awaiting its native reply',
+        () async {
+      final fixture = await createPlaybackFixture();
+      final state = fixture.state;
+      await state.initializePlayer(fixture.a.path, manualMatchHandled: true);
+      if (method == 'play') {
+        state.pause();
+        await Future<void>.delayed(Duration.zero);
+      }
+      final previous = calls.length;
+      heldMethod = method;
+      holdPlayback = Completer<void>();
+      state.togglePlayPause();
+      await Future<void>.delayed(Duration.zero);
+      state.togglePlayPause();
+      holdPlayback!.complete();
+      await Future<void>.delayed(Duration.zero);
+      final actions = calls.skip(previous).map((call) => call.method)
+          .where((m) => m == 'play' || m == 'pause');
+      expect(actions, [method, method == 'play' ? 'pause' : 'play']);
+      expect(state.status,
+          method == 'play' ? PlayerStatus.paused : PlayerStatus.playing);
+      expect(state.player.state,
+          method == 'play' ? PlaybackState.paused : PlaybackState.playing);
+    });
+
+    test('stop cancels the outstanding $method command on the same player',
+        () async {
+      final fixture = await createPlaybackFixture();
+      final state = fixture.state;
+      await state.initializePlayer(fixture.a.path, manualMatchHandled: true);
+      if (method == 'play') {
+        state.pause();
+        await Future<void>.delayed(Duration.zero);
+      }
+      heldMethod = method;
+      holdPlayback = Completer<void>();
+      state.togglePlayPause();
+      await Future<void>.delayed(Duration.zero);
+      await state.stop();
+      holdPlayback!.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(state.status, PlayerStatus.idle);
+      expect(state.player.state, PlaybackState.stopped);
+      expect(state.currentVideoPath, isNull);
+    });
+
     test('$method on a retired adapter never reaches the plugin', () async {
       final first = Player.withDelegate(ErikaPlayerAdapter())..media = 'a';
       await first.prepare();
@@ -329,6 +463,184 @@ void main() {
       expect(state.status, PlayerStatus.idle);
     });
   }
+
+  for (final action in ['dismiss', 'pause', 'stop', 'already paused', 'wait']) {
+    testWidgets('send dialog respects $action on its own playback',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      VideoPlayerState? active;
+      try {
+        await tester.pumpWidget(
+          ChangeNotifierProvider(
+            create: (_) => AppearanceSettingsProvider(),
+            child: const MaterialApp(home: Scaffold(body: Text('Video'))),
+          ),
+        );
+        final context = tester.element(find.text('Video'));
+        await tester.runAsync(() async {
+          final fixture = await createPlaybackFixture();
+          final state = active = fixture.state;
+          await state.initializePlayer(
+            fixture.a.path,
+            episodeFileSelectionHandled: true,
+            manualMatchHandled: true,
+            startPaused: action == 'already paused',
+            historyItem: WatchHistoryItem(
+              filePath: fixture.a.path,
+              animeName: 'Example',
+              episodeId: 17,
+              watchProgress: 0,
+              lastPosition: 0,
+              duration: 12000,
+              lastWatchTime: DateTime(2026),
+            ),
+          );
+          await state.toggleTimelineDanmaku(false);
+          state.setContext(context);
+          state.seekTo(const Duration(milliseconds: 3456));
+        });
+        final state = active!;
+        final initial = calls.length;
+        if (action == 'wait') {
+          heldMethod = 'pause';
+          holdPlayback = Completer<void>();
+        }
+        late Future<void> dialog;
+        await tester.runAsync(() async {
+          // Pause persists progress in a real isolate.
+          dialog = state.showSendDanmakuDialog();
+          await PlaybackPositionStore.instance.flush();
+        });
+        await tester.pump();
+        if (action == 'wait') {
+          unawaited(state.showSendDanmakuDialog());
+          await tester.pump();
+          expect(find.byType(SendDanmakuDialogContent), findsNothing);
+          await tester.runAsync(() async {
+            holdPlayback!.complete();
+            await Future<void>.delayed(Duration.zero);
+          });
+        }
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(state.status, PlayerStatus.paused);
+        final form = tester.widget<SendDanmakuDialogContent>(
+          find.byType(SendDanmakuDialogContent),
+        );
+        if (action == 'pause') state.pause();
+        if (action == 'stop') await state.stop();
+        form.onDanmakuSent!({'time': 3.456, 'content': 'local'});
+        final echo = state.danmakuList.any((row) => row['content'] == 'local');
+        DanmakuDialogManager().closeCurrentDialog();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.runAsync(() => dialog.timeout(const Duration(seconds: 3)));
+        final shouldPlay = action == 'dismiss' || action == 'wait';
+        final expected = action == 'stop'
+            ? PlayerStatus.idle
+            : shouldPlay
+                ? PlayerStatus.playing
+                : PlayerStatus.paused;
+        expect(state.status, expected);
+        expect(form.currentTime, 3.456);
+        expect(form.episodeId, 17);
+        expect(echo, action != 'stop');
+        expect(calls.skip(initial).where((c) => c.method == 'play'),
+            hasLength(shouldPlay ? 1 : 0));
+        expect(calls.skip(initial).where((c) => c.method == 'pause'),
+            hasLength(action == 'already paused' ? 0 : 1));
+      } finally {
+        if (holdPlayback != null && !holdPlayback!.isCompleted) {
+          holdPlayback!.complete();
+        }
+        DanmakuDialogManager().closeCurrentDialog();
+        await tester.runAsync(() async => active?.stop());
+        await tester.pump(const Duration(seconds: 5));
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+  }
+
+  testWidgets('fast startup loads sidecars once when the first frame is paused',
+      (tester) async {
+    try {
+      await tester.pumpWidget(ChangeNotifierProvider<SettingsProvider>(
+        create: (_) => _FastSettings(),
+        child: const SizedBox(),
+      ));
+      final context = tester.element(find.byType(SizedBox));
+      await tester.runAsync(() async {
+        final fixture = await createPlaybackFixture();
+        final state = fixture.state;
+        state.setContext(context);
+        final loaded = Completer<void>();
+        final paths = <String>[];
+        state.nextLocalDanmakuLoader = (path) async {
+          paths.add(path);
+          if (!loaded.isCompleted) loaded.complete();
+          return true;
+        };
+        await state.initializePlayer(fixture.a.path,
+            manualMatchHandled: true,
+            episodeFileSelectionHandled: true,
+            startPaused: true);
+        expect(state.status, PlayerStatus.paused);
+        await loaded.future.timeout(const Duration(seconds: 2));
+        expect(state.status, PlayerStatus.paused);
+        state.play();
+        await Future<void>.delayed(Duration.zero);
+        expect(paths, [fixture.a.path]);
+        await state.stop();
+      });
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  test('a kernel handoff preserves selected tracks on this media only',
+      () async {
+    final fixture = await createPlaybackFixture();
+    final state = fixture.state;
+    await state.toggleTimelineDanmaku(false);
+    await state.initializePlayer(fixture.a.path,
+        manualMatchHandled: true, startPaused: true, mediaKey: 'file:a');
+    for (final name in ['一', '二']) {
+      await state.loadDanmakuFromLocal({
+        'comments': [
+          {'content': name, 'time': 2.0}
+        ]
+      }, trackName: name);
+    }
+    expect(state.status, PlayerStatus.paused);
+    state.setDanmakuTrackOffset('一', 1.25);
+    state.toggleDanmakuTrack('二', false);
+    final snapshot = state.captureDanmakuForKernelSwap();
+    expect(snapshot, isNotNull);
+    final source = state.danmakuTracks['一']!['danmakuList'];
+    await state.initializePlayer(fixture.a.path,
+        mediaKey: 'file:a',
+        startPaused: true,
+        manualMatchHandled: true,
+        danmakuSnapshot: snapshot);
+    expect(state.status, PlayerStatus.paused);
+    expect(state.danmakuList.single['time'], .75);
+    expect(state.danmakuTracks['一']!['danmakuList'], same(source));
+    expect(state.danmakuTrackEnabled['二'], isFalse);
+    state.toggleDanmakuTrack('二', true);
+    expect(state.danmakuList, hasLength(2));
+    await state.initializePlayer(fixture.a.path,
+        mediaKey: 'file:b',
+        startPaused: true,
+        manualMatchHandled: true,
+        danmakuSnapshot: snapshot);
+    expect(state.danmakuTracks, isEmpty);
+    await state.initializePlayer(fixture.b.path,
+        mediaKey: 'file:a',
+        startPaused: true,
+        manualMatchHandled: true,
+        danmakuSnapshot: snapshot);
+    expect(state.danmakuTracks, isEmpty);
+  });
 
   for (final lateTrack in [false, true]) {
     test(
@@ -429,6 +741,37 @@ void main() {
     expect(state.player, same(second));
     expect(calls.lastWhere((c) => c.method == 'open').arguments['playerId'],
         newId);
+  });
+
+  testWidgets('the same overlay element can replace a blocked player',
+      (tester) async {
+    final first = ErikaPlayerAdapter(sessionOwned: true);
+    final second = ErikaPlayerAdapter(sessionOwned: true);
+    final attach = holdFirstAttach = Completer<void>();
+    try {
+      await tester.pumpWidget(first.buildPlatformVideoSurface());
+      await tester.pump();
+      final original = tester.element(find.byType(SizedBox).first);
+      expect(calls.where((call) => call.method == 'attachOverlay'), hasLength(1));
+      await tester.pumpWidget(second.buildPlatformVideoSurface());
+      await tester.pump();
+      expect(tester.element(find.byType(SizedBox).first), same(original));
+      expect(calls.where((call) => call.method == 'attachOverlay')
+          .map((call) => call.arguments['playerId']), [1, 2]);
+      expect(calls.where((call) => call.method == 'detachOverlay')
+          .map((call) => call.arguments['playerId']), [1]);
+      attach.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(calls.where((call) => call.method == 'attachOverlay'), hasLength(2));
+    } finally {
+      if (!attach.isCompleted) attach.complete();
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      await first.disposeAsync();
+      await second.disposeAsync();
+      debugDefaultTargetPlatformOverride = null;
+    }
   });
 
   testWidgets(

@@ -113,172 +113,75 @@ extension VideoPlayerStateCapture on VideoPlayerState {
     // 不再需要停止定时器，但保留方法以避免其他地方调用出错
   }
 
-  // 不暂停视频的截图方法
-  Future<String?> _captureVideoFrameWithoutPausing() async {
-    if (kIsWeb) return null;
-    if (_currentVideoPath == null || !hasVideo) return null;
+  Future<String?> _captureVideoFrameWithoutPausing() =>
+      _captureThumbnail(pauseForFrame: false);
+
+  Future<String?> captureVideoFrame() => _captureThumbnail(pauseForFrame: true);
+
+  Future<String?> _captureThumbnail({required bool pauseForFrame}) async {
+    final path = _currentVideoPath;
+    if (kIsWeb || _isDisposed || path == null || !hasVideo) return null;
+    final target = player;
+    final generation = _playbackGeneration;
+    final intent = _playbackIntentGeneration;
+    final capture = _screenshotCompleter;
+
+    // An exit can advance the generation while waiting for this very frame.
+    // A timeout, a new source or a new player retires it unconditionally.
+    bool current() =>
+        !_isDisposed &&
+        identical(target, player) &&
+        path == _currentVideoPath &&
+        (capture == null || identical(capture, _screenshotCompleter)) &&
+        (generation == _playbackGeneration ||
+            (capture != null &&
+                _pendingPlayerExit?.generation == _playbackGeneration));
 
     try {
-      final targetSize = _resolveThumbnailTargetSize();
-
-      // 使用Player的snapshot方法获取当前帧，保留原始宽高比
-      final videoFrame = await player.snapshot(
-        width: targetSize.width,
-        height: targetSize.height,
-      );
-      if (videoFrame == null) {
-        debugPrint('截图失败: 播放器返回了null');
-        return null;
-      }
-
-      // 检查截图尺寸
-      debugPrint(
-          '获取到的截图尺寸: ${videoFrame.width}x${videoFrame.height}, 字节数: ${videoFrame.bytes.length}');
-
-      // 使用缓存的哈希值或重新计算哈希值
-      String videoFileHash;
-      if (_currentVideoHash != null) {
-        videoFileHash = _currentVideoHash!;
-      } else {
-        videoFileHash = await _calculateFileHash(_currentVideoPath!);
-        _currentVideoHash = videoFileHash; // 缓存哈希值
-      }
-
-      // 创建缩略图目录
-      final appDir = await StorageService.getAppStorageDirectory();
-      final thumbnailDir = Directory('${appDir.path}/thumbnails');
-      if (!thumbnailDir.existsSync()) {
-        thumbnailDir.createSync(recursive: true);
-      }
-
-      // 保存缩略图文件路径
-      final thumbnailPath = '${thumbnailDir.path}/$videoFileHash.jpg';
-      final legacyPngPath = '${thumbnailDir.path}/$videoFileHash.png';
-      final thumbnailFile = File(thumbnailPath);
-
-      final jpegBytes = await _encodeFrameToThumbnailBytes(videoFrame);
-      if (jpegBytes == null || jpegBytes.isEmpty) {
-        debugPrint('无法转换截图数据，跳过保存');
-        return null;
-      }
-
-      await thumbnailFile.writeAsBytes(jpegBytes, flush: true);
-      final legacyPngFile = File(legacyPngPath);
-      if (legacyPngFile.existsSync()) {
-        try {
-          legacyPngFile.deleteSync();
-        } catch (_) {}
-      }
-      debugPrint('成功保存截图，大小: ${jpegBytes.length} 字节');
-      return thumbnailPath;
-    } catch (e) {
-      debugPrint('无暂停截图时出错: $e');
-      return null;
-    }
-  }
-
-  // 捕获视频帧的方法（会暂停视频，用于手动截图）
-  Future<String?> captureVideoFrame() async {
-    if (kIsWeb) return null;
-    if (_currentVideoPath == null || !hasVideo) return null;
-
-    try {
-      // 暂停播放，以便获取当前帧
-      final isPlaying = player.state == PlaybackState.playing;
-      if (isPlaying) {
-        player.state = PlaybackState.paused;
-      }
-
-      // 等待一段时间确保暂停完成
-      await Future.delayed(const Duration(milliseconds: 50));
-
-      final targetSize = _resolveThumbnailTargetSize();
-
-      // 使用Player的snapshot方法获取当前帧，保持宽高比
-      final videoFrame = await player.snapshot(
-        width: targetSize.width,
-        height: targetSize.height,
-      );
-      if (videoFrame == null) {
-        //debugPrint('无法捕获视频帧');
-
-        // 恢复播放状态
-        if (isPlaying) {
-          player.state = PlaybackState.playing;
-        }
-
-        return null;
-      }
-
-      // 使用缓存的哈希值或重新计算哈希值
-      String videoFileHash;
-      if (_currentVideoHash != null) {
-        videoFileHash = _currentVideoHash!;
-      } else {
-        videoFileHash = await _calculateFileHash(_currentVideoPath!);
-        _currentVideoHash = videoFileHash; // 缓存哈希值
-      }
-
+      final resume = pauseForFrame && target.state == PlaybackState.playing;
+      final PlayerFrame? frame;
       try {
-        final jpegBytes = await _encodeFrameToThumbnailBytes(videoFrame);
-        if (jpegBytes == null || jpegBytes.isEmpty) {
-          // 恢复播放状态
-          if (isPlaying) {
-            player.state = PlaybackState.playing;
-          }
-          return null;
+        if (resume) {
+          target.state = PlaybackState.paused;
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          if (!current()) return null;
         }
-
-        // 创建缩略图目录
-        final appDir = await StorageService.getAppStorageDirectory();
-        final thumbnailDir = Directory('${appDir.path}/thumbnails');
-        if (!thumbnailDir.existsSync()) {
-          thumbnailDir.createSync(recursive: true);
+        final size = _resolveThumbnailTargetSize();
+        frame = await target.snapshot(width: size.width, height: size.height);
+      } finally {
+        // Hashing, JPEG encoding and disk writes do not need a paused player.
+        if (resume &&
+            current() &&
+            !_isResetting &&
+            intent == _playbackIntentGeneration &&
+            target.state == PlaybackState.paused) {
+          target.state = PlaybackState.playing;
         }
-
-        // 保存缩略图文件
-        final thumbnailPath = '${thumbnailDir.path}/$videoFileHash.jpg';
-        final legacyPngPath = '${thumbnailDir.path}/$videoFileHash.png';
-        final thumbnailFile = File(thumbnailPath);
-        await thumbnailFile.writeAsBytes(jpegBytes, flush: true);
-        final legacyPngFile = File(legacyPngPath);
-        if (legacyPngFile.existsSync()) {
-          try {
-            legacyPngFile.deleteSync();
-          } catch (_) {}
-        }
-
-        // 恢复播放状态
-        if (isPlaying) {
-          player.state = PlaybackState.playing;
-        }
-
-        debugPrint(
-            '视频帧缩略图已保存: $thumbnailPath, 尺寸: ${targetSize.width}x${targetSize.height}');
-
-        // 更新当前缩略图路径
-        _currentThumbnailPath = thumbnailPath;
-
-        return thumbnailPath;
-      } catch (e) {
-        //debugPrint('处理图像数据时出错: $e');
-
-        // 恢复播放状态
-        if (isPlaying) {
-          player.state = PlaybackState.playing;
-        }
-
-        return null;
       }
-    } catch (e) {
-      //debugPrint('截取视频帧时出错: $e');
+      if (frame == null || !current()) return null;
+      final hash = _currentVideoHash ?? await _calculateFileHash(path);
+      if (!current()) return null;
+      _currentVideoHash = hash;
 
-      // 恢复播放状态
-      if (player.state == PlaybackState.paused &&
-          _status == PlayerStatus.playing) {
-        player.state = PlaybackState.playing;
+      final bytes = await _encodeFrameToThumbnailBytes(frame);
+      if (!current() || bytes == null || bytes.isEmpty) return null;
+      final root = await StorageService.getAppStorageDirectory();
+      final dir = await Directory(p.join(root.path, 'thumbnails'))
+          .create(recursive: true);
+      if (!current()) return null;
+      final thumbnail = File(p.join(dir.path, '$hash.jpg'));
+      await thumbnail.writeAsBytes(bytes, flush: true);
+      final legacy = File(p.join(dir.path, '$hash.png'));
+      try {
+        if (await legacy.exists()) await legacy.delete();
+      } on FileSystemException {
+        // The JPEG is usable even when an old PNG is locked.
       }
-
+      if (!current()) return null;
+      if (pauseForFrame) _currentThumbnailPath = thumbnail.path;
+      return thumbnail.path;
+    } catch (error) {
+      debugPrint('生成视频缩略图失败: $error');
       return null;
     }
   }

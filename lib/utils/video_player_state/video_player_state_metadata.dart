@@ -1,23 +1,6 @@
 part of video_player_state;
 
 extension VideoPlayerStateMetadata on VideoPlayerState {
-  // 添加setter方法以支持手动匹配后立即更新标题
-  void setAnimeTitle(String? title) {
-    _animeTitle = title;
-    _notifyListeners();
-
-    // 立即更新历史记录，确保历史记录卡片显示正确的动画名称
-    _updateHistoryWithNewTitles();
-  }
-
-  void setEpisodeTitle(String? title) {
-    _episodeTitle = title;
-    _notifyListeners();
-
-    // 立即更新历史记录，确保历史记录卡片显示正确的动画名称
-    _updateHistoryWithNewTitles();
-  }
-
   Future<void> _removeHistoryEntry(String filePath) async {
     try {
       final watchHistoryProvider = _resolveWatchHistoryProvider();
@@ -31,67 +14,6 @@ extension VideoPlayerStateMetadata on VideoPlayerState {
     }
   }
 
-  /// 使用新的标题更新历史记录
-  Future<void> _updateHistoryWithNewTitles() async {
-    final targetVideoPath = _currentVideoPath;
-    if (targetVideoPath == null) return;
-    final targetGeneration = _playbackGeneration;
-    final targetAnimeTitle = _animeTitle;
-    final targetEpisodeTitle = _episodeTitle;
-    final targetEpisodeId = _episodeId;
-    final targetAnimeId = _animeId;
-    bool canContinue() =>
-        !_isDisposed &&
-        _currentVideoPath == targetVideoPath &&
-        _playbackGeneration == targetGeneration;
-
-    // 只有当两个标题都有值时才更新
-    if (targetAnimeTitle == null || targetAnimeTitle.isEmpty) return;
-
-    try {
-      debugPrint(
-          '[VideoPlayerState] 使用新标题更新历史记录: $targetAnimeTitle - $targetEpisodeTitle');
-
-      // 获取现有历史记录
-      final existingHistory = await WatchHistoryDatabase.instance
-          .getHistoryByFilePath(targetVideoPath);
-      if (!canContinue()) return;
-      if (existingHistory == null) {
-        debugPrint('[VideoPlayerState] 未找到现有历史记录，跳过更新');
-        return;
-      }
-
-      // 创建更新后的历史记录
-      final updatedHistory = WatchHistoryItem(
-        filePath: existingHistory.filePath,
-        animeName: targetAnimeTitle,
-        episodeTitle: targetEpisodeTitle ?? existingHistory.episodeTitle,
-        episodeId: targetEpisodeId ?? existingHistory.episodeId,
-        animeId: targetAnimeId ?? existingHistory.animeId,
-        watchProgress: existingHistory.watchProgress,
-        lastPosition: existingHistory.lastPosition,
-        duration: existingHistory.duration,
-        lastWatchTime: DateTime.now(),
-        thumbnailPath: existingHistory.thumbnailPath,
-        isFromScan: existingHistory.isFromScan,
-      );
-
-      // 保存更新后的记录
-      if (!canContinue()) return;
-      await WatchHistoryDatabase.instance
-          .insertOrUpdateWatchHistory(updatedHistory);
-      if (!canContinue()) return;
-
-      debugPrint(
-          '[VideoPlayerState] 成功更新历史记录: ${updatedHistory.animeName} - ${updatedHistory.episodeTitle}');
-
-      // 通知UI刷新历史记录
-      _resolveWatchHistoryProvider()?.refresh();
-    } catch (e) {
-      debugPrint('[VideoPlayerState] 更新历史记录时出错: $e');
-    }
-  }
-
   Future<void> _recognizeVideo(
     String videoPath, {
     String? probePath,
@@ -99,10 +21,12 @@ extension VideoPlayerStateMetadata on VideoPlayerState {
     if (videoPath.isEmpty || _isDisposed || _currentVideoPath != videoPath) {
       return;
     }
+    final recognition = ++_remoteDanmakuRevision;
     final targetGeneration = _playbackGeneration;
     bool canContinue() =>
         !_isDisposed &&
         _currentVideoPath == videoPath &&
+        _remoteDanmakuRevision == recognition &&
         _playbackGeneration == targetGeneration;
 
     // 每次识别新视频时重置自动弹幕偏移
@@ -146,7 +70,11 @@ extension VideoPlayerStateMetadata on VideoPlayerState {
           'timeout=${recognitionTimeout.inSeconds}s',
         );
         final videoInfo = await DanmakuMatchingService.instance
-            .getVideoInfo(videoPath, probePath: probePath)
+            .getVideoInfo(
+              videoPath,
+              probePath: probePath,
+              includeComments: false,
+            )
             .timeout(recognitionTimeout, onTimeout: () {
           //debugPrint('获取视频信息超时');
           throw TimeoutException(
@@ -178,138 +106,13 @@ extension VideoPlayerStateMetadata on VideoPlayerState {
                 autoOffset = double.tryParse(shiftValue) ?? 0.0;
               }
               if (!canContinue()) return;
-              _setAutoDanmakuOffset(autoOffset);
-              try {
-                //debugPrint('尝试加载弹幕...');
-                _setStatus(PlayerStatus.recognizing, message: '正在加载弹幕...');
-                final episodeId = match['episodeId'].toString();
-                final animeId = match['animeId'] as int;
-
-                // 保存当前匹配到的弹幕ID，供后续流程/发送弹幕使用
-                _episodeId = int.tryParse(episodeId);
-                _animeId = animeId;
-
-                // 从缓存加载弹幕
-                //debugPrint('检查弹幕缓存...');
-                final cachedDanmakuRaw =
-                    await DanmakuCacheManager.getDanmakuFromCache(episodeId);
-                if (!canContinue()) return;
-                if (cachedDanmakuRaw != null) {
-                  //debugPrint('从缓存加载弹幕...');
-                  _setStatus(PlayerStatus.recognizing, message: '正在从缓存解析弹幕...');
-
-                  // 设置最终加载阶段标志，减少动画性能消耗
-                  _isInFinalLoadingPhase = true;
-                  _notifyListeners();
-
-                  final parsedDanmaku =
-                      await DanmakuParser.parseDanmakuListOptimized(
-                    cachedDanmakuRaw as List<dynamic>?,
-                    (data) => compute(parseDanmakuListInBackground, data),
-                  );
-                  if (!canContinue()) return;
-                  _danmakuList = parsedDanmaku;
-                  _danmakuListVersion++;
-
-                  // Sort the list immediately after parsing
-                  _danmakuList.sort((a, b) {
-                    final timeA = (a['time'] as double?) ?? 0.0;
-                    final timeB = (b['time'] as double?) ?? 0.0;
-                    return timeA.compareTo(timeB);
-                  });
-                  //debugPrint('缓存弹幕解析并排序完成');
-
-                  // 同步到多轨道弹幕结构，避免后续合并（如时间轴轨道）覆盖弹幕列表
-                  _danmakuTracks['dandanplay'] = {
-                    'name': '弹弹play',
-                    'source': 'dandanplay',
-                    'episodeId': episodeId,
-                    'animeId': animeId.toString(),
-                    'danmakuList': _danmakuList,
-                    'count': _danmakuList.length,
-                  };
-                  _danmakuTrackEnabled['dandanplay'] = true;
-
-                  _notifyListeners();
-                  _setStatus(PlayerStatus.recognizing,
-                      message: '从缓存加载弹幕完成 (${_danmakuList.length}条)');
-                  return; // Return early after loading from cache
-                }
-
-                //debugPrint('从网络加载弹幕...');
-                // 从网络加载弹幕
-                final danmakuData =
-                    await DandanplayService.getDanmaku(episodeId, animeId)
-                        .timeout(const Duration(seconds: 32), onTimeout: () {
-                  //debugPrint('加载弹幕超时');
-                  throw TimeoutException('加载弹幕超时');
-                });
-                if (!canContinue()) return;
-
-                // 设置最终加载阶段标志，减少动画性能消耗
-                _isInFinalLoadingPhase = true;
-                _notifyListeners();
-
-                _setStatus(PlayerStatus.recognizing, message: '正在解析网络弹幕...');
-                if (danmakuData['comments'] != null &&
-                    danmakuData['comments'] is List) {
-                  // Use compute for parsing network danmaku, using the imported function
-                  final parsedDanmaku =
-                      await DanmakuParser.parseDanmakuListOptimized(
-                    danmakuData['comments'] as List<dynamic>?,
-                    (data) => compute(parseDanmakuListInBackground, data),
-                  );
-                  if (!canContinue()) return;
-                  _danmakuList = parsedDanmaku;
-                  _danmakuListVersion++;
-
-                  // Sort the list immediately after parsing
-                  _danmakuList.sort((a, b) {
-                    final timeA = (a['time'] as double?) ?? 0.0;
-                    final timeB = (b['time'] as double?) ?? 0.0;
-                    return timeA.compareTo(timeB);
-                  });
-                  //debugPrint('网络弹幕解析并排序完成');
-
-                  // 同步到多轨道弹幕结构，避免后续合并（如时间轴轨道）覆盖弹幕列表
-                  _danmakuTracks['dandanplay'] = {
-                    'name': '弹弹play',
-                    'source': 'dandanplay',
-                    'episodeId': episodeId,
-                    'animeId': animeId.toString(),
-                    'danmakuList': _danmakuList,
-                    'count': _danmakuList.length,
-                  };
-                  _danmakuTrackEnabled['dandanplay'] = true;
-                } else {
-                  _danmakuList = [];
-                  _danmakuListVersion++;
-                  _danmakuTracks.clear();
-                  _danmakuTrackEnabled.clear();
-                }
-
-                _notifyListeners();
-                _setStatus(PlayerStatus.recognizing,
-                    message: '弹幕加载完成 (${_danmakuList.length}条)');
-
-                // 如果是GPU模式，预构建字符集
-                await _prebuildGPUDanmakuCharsetIfNeeded();
-              } catch (e) {
-                if (!canContinue()) return;
-                //debugPrint('弹幕加载/解析错误: $e\n$s');
-                _danmakuList = [];
-                _danmakuListVersion++;
-                _danmakuTracks.clear();
-                _danmakuTrackEnabled.clear();
-                _setStatus(PlayerStatus.recognizing, message: '弹幕加载失败，跳过');
-              }
+              await loadDanmaku(
+                match['episodeId'].toString(),
+                match['animeId'].toString(),
+                autoOffset: autoOffset,
+              );
             }
           } else {
-            //debugPrint('视频未匹配到信息');
-            _danmakuList = [];
-            _danmakuListVersion++;
-            _danmakuTracks.clear();
-            _danmakuTrackEnabled.clear();
             final handled = await _tryManualMatchDanmaku(
               videoPath,
               initialFileName: videoInfo['fileName']?.toString(),
@@ -331,11 +134,7 @@ extension VideoPlayerStateMetadata on VideoPlayerState {
         unawaited(_promptDandanplayLogin());
       } catch (e) {
         if (!canContinue()) return;
-        debugPrint('[弹幕自动匹配] 视频识别或网络请求失败: $e');
-        _danmakuList = [];
-        _danmakuListVersion++;
-        _danmakuTracks.clear();
-        _danmakuTrackEnabled.clear();
+        debugPrint('[弹幕自动匹配] 视频识别或网络请求失败 (${e.runtimeType})');
         _setStatus(PlayerStatus.recognizing, message: '无法连接服务器，跳过加载弹幕');
       }
     } catch (e) {
@@ -375,106 +174,111 @@ extension VideoPlayerStateMetadata on VideoPlayerState {
     }
   }
 
-  String _buildManualMatchInitialKeyword(
-    String videoPath, {
-    String? fileName,
-  }) {
-    final rawName = fileName?.toString().trim() ?? '';
-    if (rawName.isNotEmpty) {
-      return p.basenameWithoutExtension(rawName);
+  String? _manualMatchKeyword(String path, String? fileName) {
+    final name = fileName?.trim() ?? '';
+    if (name.isNotEmpty) return p.basenameWithoutExtension(name);
+    if (path.startsWith('jellyfin://') || path.startsWith('emby://')) {
+      final title = _animeTitle?.trim() ?? '';
+      return title.isEmpty ? null : title;
     }
-    return p.basenameWithoutExtension(videoPath);
+    return p.basenameWithoutExtension(path);
+  }
+
+  /// Keep the selection tied to the playback that opened the dialog, even
+  /// when a menu is dismissed or the same path is reopened while it is up.
+  Future<bool> matchDanmakuManually(
+    Future<Map<String, dynamic>?> Function(String? keyword) select, {
+    String? initialFileName,
+    void Function(String message)? feedback,
+  }) async {
+    final path = _currentVideoPath;
+    if (_isDisposed || path == null || path.isEmpty) return false;
+    final generation = _playbackGeneration;
+    final dialog = ++_manualDanmakuDialog;
+    bool current() =>
+        !_isDisposed &&
+        _currentVideoPath == path &&
+        _playbackGeneration == generation;
+
+    final result = await select(_manualMatchKeyword(path, initialFileName));
+    if (result == null || !current() || dialog != _manualDanmakuDialog) {
+      return false;
+    }
+    final episode = int.tryParse(result['episodeId']?.toString() ?? '');
+    final anime = int.tryParse(result['animeId']?.toString() ?? '');
+    if (episode == null || episode <= 0 || anime == null || anime <= 0) {
+      feedback?.call('未选择有效的弹幕记录');
+      return false;
+    }
+
+    // Supersede any automatic recognition or previous selection before the
+    // first history await. Commit the IDs and both titles as a single update.
+    final revision = ++_remoteDanmakuRevision;
+    final changed = _episodeId != episode || _animeId != anime;
+    _episodeId = episode;
+    _animeId = anime;
+    final title = result['animeTitle']?.toString().trim() ?? '';
+    final episodeTitle = result['episodeTitle']?.toString().trim() ?? '';
+    if (title.isNotEmpty) _animeTitle = title;
+    if (episodeTitle.isNotEmpty) _episodeTitle = episodeTitle;
+    if (changed) clearSkipSegments();
+    if (!current() || revision != _remoteDanmakuRevision) return false;
+    await _updateWatchHistoryWithVideoInfo(path, {
+      'animeTitle': _animeTitle,
+      'episodeTitle': _episodeTitle,
+      'matches': [
+        {'animeId': anime, 'episodeId': episode},
+      ],
+    });
+    if (!current() || revision != _remoteDanmakuRevision) return false;
+    feedback?.call('已开始加载弹幕');
+    if (!current() || revision != _remoteDanmakuRevision) return false;
+    await loadDanmaku(episode.toString(), anime.toString());
+    return current() && _episodeId == episode && _animeId == anime;
   }
 
   Future<bool> _tryManualMatchDanmaku(
     String videoPath, {
     String? initialFileName,
   }) async {
-    if (_context == null ||
-        !_context!.mounted ||
-        _isDisposed ||
-        _currentVideoPath != videoPath) {
+    final context = _context;
+    if (context == null || !context.mounted || _currentVideoPath != videoPath) {
       return false;
     }
-    final targetGeneration = _playbackGeneration;
-    bool canContinue() =>
-        !_isDisposed &&
-        _currentVideoPath == videoPath &&
-        _playbackGeneration == targetGeneration;
-
-    final initialKeyword = _buildManualMatchInitialKeyword(
-      videoPath,
-      fileName: initialFileName,
-    );
-
     try {
-      final result = await ManualDanmakuMatcher.instance.showManualMatchDialog(
-        _context!,
-        initialVideoTitle: initialKeyword,
+      return await matchDanmakuManually(
+        (keyword) => ManualDanmakuMatcher.instance.showManualMatchDialog(
+          context,
+          initialVideoTitle: keyword,
+        ),
+        initialFileName: initialFileName,
       );
-
-      if (result != null && canContinue()) {
-        final episodeIdStr = result['episodeId']?.toString() ?? '';
-        final animeIdStr = result['animeId']?.toString() ?? '';
-
-        if (episodeIdStr.isNotEmpty && animeIdStr.isNotEmpty) {
-          final episodeIdInt = int.tryParse(episodeIdStr) ?? 0;
-          final animeIdInt = int.tryParse(animeIdStr) ?? 0;
-          if (episodeIdInt <= 0 || animeIdInt <= 0) {
-            _setStatus(PlayerStatus.recognizing, message: '无效的弹幕ID，跳过加载');
-            return true;
-          }
-
-          _episodeId = episodeIdInt;
-          _animeId = animeIdInt;
-          _animeTitle = result['animeTitle']?.toString();
-          _episodeTitle = result['episodeTitle']?.toString();
-
-          final manualVideoInfo = <String, dynamic>{
-            'isMatched': true,
-            'animeTitle': _animeTitle,
-            'episodeTitle': _episodeTitle,
-            'matches': [
-              {
-                'animeId': animeIdInt,
-                'episodeId': episodeIdInt,
-                'animeTitle': _animeTitle,
-                'episodeTitle': _episodeTitle,
-                'shift': 0,
-              }
-            ],
-          };
-          await _updateWatchHistoryWithVideoInfo(
-            videoPath,
-            manualVideoInfo,
-          );
-          if (!canContinue()) return false;
-
-          _setStatus(PlayerStatus.recognizing, message: '正在加载弹幕...');
-          await loadDanmaku(episodeIdStr, animeIdStr);
-          return canContinue();
-        }
-      }
-    } catch (e) {
-      if (!canContinue()) return false;
-      debugPrint('自动弹出手动匹配弹幕对话框失败: $e');
+    } catch (error) {
+      debugPrint('自动弹出手动匹配弹幕对话框失败: ${error.runtimeType}');
+      return false;
     }
-
-    return false;
   }
 
   // 根据视频识别信息更新观看记录
   Future<void> _updateWatchHistoryWithVideoInfo(
       String path, Map<String, dynamic> videoInfo) async {
     if (_isDisposed || _currentVideoPath != path) return;
+    final recognition = _remoteDanmakuRevision;
     final targetGeneration = _playbackGeneration;
     bool canContinue() =>
         !_isDisposed &&
         _currentVideoPath == path &&
+        _remoteDanmakuRevision == recognition &&
         _playbackGeneration == targetGeneration;
 
     try {
-      //debugPrint('更新观看记录开始，视频路径: $path');
+      // Reads are supersedable, but an already submitted write cannot be
+      // withdrawn. Read its committed result before saving a newer choice.
+      final previous = _matchHistoryWrites[path];
+      if (previous != null) {
+        await previous;
+        if (!canContinue()) return;
+      }
       // 获取现有记录
       WatchHistoryItem? existingHistory;
 
@@ -560,26 +364,15 @@ extension VideoPlayerStateMetadata on VideoPlayerState {
       if (_episodeTitle != null && _episodeTitle!.isNotEmpty) {
         message += ' - $_episodeTitle';
       }
-      // 直接设置状态和消息，但不改变PlayerStatus本身
-      _setStatus(_status, message: message);
+      // A title change must not replay status side effects such as waking
+      // the screen or restarting playback timers.
+      _addStatusMessage(message);
 
-      _notifyListeners();
-
-      // 创建更新后的观看记录
-      final updatedHistory = WatchHistoryItem(
-        filePath: existingHistory.filePath,
+      final updatedHistory = existingHistory.copyWith(
         animeName: resolvedAnimeName,
-        episodeTitle: (episodeTitle != null && episodeTitle.isNotEmpty)
-            ? episodeTitle
-            : existingHistory.episodeTitle,
-        episodeId: episodeId ?? existingHistory.episodeId,
-        animeId: animeId ?? existingHistory.animeId,
-        watchProgress: existingHistory.watchProgress,
-        lastPosition: existingHistory.lastPosition,
-        duration: existingHistory.duration,
-        lastWatchTime: existingHistory.lastWatchTime, // 保留上次观看时间，直到真正播放并更新进度
-        thumbnailPath: existingHistory.thumbnailPath,
-        isFromScan: existingHistory.isFromScan,
+        episodeTitle: episodeTitle?.isNotEmpty == true ? episodeTitle : null,
+        episodeId: episodeId,
+        animeId: animeId,
       );
 
       debugPrint(
@@ -587,15 +380,18 @@ extension VideoPlayerStateMetadata on VideoPlayerState {
 
       // 保存更新后的记录
       if (!canContinue()) return;
-      if (watchHistoryProvider != null) {
-        await watchHistoryProvider.addOrUpdateHistory(updatedHistory);
-      } else {
-        await WatchHistoryDatabase.instance
-            .insertOrUpdateWatchHistory(updatedHistory);
-      }
-
-      if (canContinue()) {
-        debugPrint('成功更新观看记录');
+      final done = Completer<void>();
+      _matchHistoryWrites[path] = done.future;
+      try {
+        if (watchHistoryProvider != null) {
+          await watchHistoryProvider.addOrUpdateHistory(updatedHistory);
+        } else {
+          await WatchHistoryDatabase.instance
+              .insertOrUpdateWatchHistory(updatedHistory);
+        }
+      } finally {
+        _matchHistoryWrites.remove(path);
+        done.complete();
       }
     } catch (e) {
       debugPrint('更新观看记录时出错: $e');
@@ -617,15 +413,7 @@ extension VideoPlayerStateMetadata on VideoPlayerState {
       return md5.convert(utf8.encode(filePath)).toString();
     }
     try {
-      final file = File(filePath);
-      if (!file.existsSync()) {
-        throw Exception('文件不存在: $filePath');
-      }
-
-      const int maxBytes = 16 * 1024 * 1024; // 16MB
-      final bytes =
-          await file.openRead(0, maxBytes).expand((chunk) => chunk).toList();
-      return md5.convert(bytes).toString();
+      return await computeFileHeadMd5(filePath);
     } catch (e) {
       //debugPrint('计算文件哈希值失败: $e');
       // 返回一个基于文件名的备用哈希值
@@ -658,7 +446,12 @@ extension VideoPlayerStateMetadata on VideoPlayerState {
 
   // 立即更新观看记录中的缩略图
   Future<void> _updateWatchHistoryWithNewThumbnail(String thumbnailPath) async {
-    if (_currentVideoPath == null) return;
+    final path = _currentVideoPath;
+    if (path == null) return;
+    final generation = _playbackGeneration;
+    bool current() => !_isDisposed &&
+        generation == _playbackGeneration &&
+        _currentVideoPath == path;
 
     try {
       // 获取当前播放记录
@@ -667,27 +460,22 @@ extension VideoPlayerStateMetadata on VideoPlayerState {
       final watchHistoryProvider = _resolveWatchHistoryProvider();
       if (watchHistoryProvider != null) {
         existingHistory =
-            await watchHistoryProvider.getHistoryItem(_currentVideoPath!);
+            await watchHistoryProvider.getHistoryItem(path);
       } else {
         existingHistory = await WatchHistoryDatabase.instance
-            .getHistoryByFilePath(_currentVideoPath!);
+            .getHistoryByFilePath(path);
       }
 
+      if (!current()) return;
       if (existingHistory != null) {
-        // 仅更新缩略图和时间戳，保留其他所有字段
-        final updatedHistory = WatchHistoryItem(
-          filePath: existingHistory.filePath,
-          animeName: existingHistory.animeName,
-          episodeTitle: existingHistory.episodeTitle,
-          episodeId:
-              _episodeId ?? existingHistory.episodeId, // 优先使用存储的 episodeId
-          animeId: _animeId ?? existingHistory.animeId, // 优先使用存储的 animeId
+        final updatedHistory = existingHistory.copyWith(
+          episodeId: _episodeId,
+          animeId: _animeId,
           watchProgress: _progress, // 更新当前进度
           lastPosition: _position.inMilliseconds, // 更新当前位置
           duration: _duration.inMilliseconds,
           lastWatchTime: DateTime.now(),
           thumbnailPath: thumbnailPath,
-          isFromScan: existingHistory.isFromScan,
         );
 
         // 保存更新后的记录
@@ -700,17 +488,17 @@ extension VideoPlayerStateMetadata on VideoPlayerState {
 
         debugPrint('观看记录缩略图已更新: $thumbnailPath');
 
+        if (!current()) return;
         // 通知缩略图已更新，需要刷新UI
         _notifyThumbnailUpdateListeners();
 
         // 尝试刷新已显示的缩略图
         _triggerImageCacheRefresh(thumbnailPath);
 
-        if (SharedRemoteHistoryHelper.isSharedRemoteStreamPath(
-            _currentVideoPath!)) {
+        if (SharedRemoteHistoryHelper.isSharedRemoteStreamPath(path)) {
           unawaited(
             SharedRemotePlaybackSyncService.instance.syncThumbnail(
-              videoUrl: _currentVideoPath!,
+              videoUrl: path,
               thumbnailPath: thumbnailPath,
               clientUpdatedAt: DateTime.now(),
             ),

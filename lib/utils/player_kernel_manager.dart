@@ -148,22 +148,29 @@ class PlayerKernelManager {
     final currentDuration = videoPlayerState.duration;
     final currentProgress = videoPlayerState.progress;
     final currentPlaybackRate = videoPlayerState.playbackRate;
-    final wasPlaying = videoPlayerState.status == PlayerStatus.playing;
-    final recovering = videoPlayerState.status == PlayerStatus.error;
+    final status = videoPlayerState.status;
+    final hasPosition = currentPath != null &&
+        (status == PlayerStatus.playing || status == PlayerStatus.paused);
+    final wasPlaying = hasPosition && videoPlayerState.playbackRequested;
+    final mediaKey = request?.mediaKey ??
+        (currentPath == null ? null : videoPlayerState.currentMediaKey);
+    final detailContext = request?.detailContext ??
+        (currentPath == null ? null : videoPlayerState.playbackDetailContext);
 
-    // 1.1 主动写进度到 PlaybackPositionStore：initializePlayer 内部
-    // _getVideoPosition 会 flush + 读同一个 store，确保切换后从精确
-    // 位置恢复，不依赖周期性保存的 ~650ms 误差。
-    // A failed open has no reliable position. Do not overwrite resume data.
-    if (!recovering && currentPath != null && currentPath.isNotEmpty) {
+    // A failed or unfinished open has no reliable position. Preserve any
+    // saved progress until an active player has an actual timeline.
+    if (hasPosition && currentPath.isNotEmpty) {
       await videoPlayerState.persistCurrentPositionForHotSwap(
         path: currentPath,
         positionMs: currentPosition.inMilliseconds,
       );
     }
 
+    final danmakuSnapshot =
+        hasPosition ? videoPlayerState.captureDanmakuForKernelSwap() : null;
     final historyItem = WatchHistoryItem(
       filePath: currentPath ?? '',
+      mediaKey: mediaKey,
       animeName: videoPlayerState.animeTitle ?? '',
       episodeTitle: videoPlayerState.episodeTitle,
       episodeId: videoPlayerState.episodeId,
@@ -240,34 +247,32 @@ class PlayerKernelManager {
     await videoPlayerState.applySubtitleStylePreference();
     if (videoPlayerState.isDisposed) return;
 
-    // 5. 重新初始化播放（沿用上游流程：内部 _getVideoPosition 读
-    // PlaybackPositionStore → seekAndWait(lastPosition) → play，
-    // 媒体就绪后 seek 自然生效，不会丢进度）
+    // Pass the in-memory position directly: a queued history write must
+    // not change the position between teardown and the replacement open.
     await videoPlayerState.initializePlayer(
       currentPath,
       historyItem: historyItem,
       actualPlayUrl: request?.actualPlayUrl,
       playbackSession: request?.playbackSession,
-      playbackDetailContext: request?.detailContext,
-      mediaKey: request?.mediaKey,
+      playbackDetailContext: detailContext,
+      mediaKey: mediaKey,
       resetManualDanmakuOffset: false,
+      danmakuSnapshot: danmakuSnapshot,
       manualMatchHandled: request != null,
       restartCompleted: false,
+      resumeAt: hasPosition ? currentPosition : null,
+      startPaused: hasPosition && !wasPlaying,
       episodeFileSelectionHandled: true,
     );
     if (videoPlayerState.isDisposed) return;
 
-    // 6. 恢复播放状态（initializePlayer 内部已 seek + play，
-    // 不再外部 seekTo 避免双 seek 竞态；只处理暂停场景）
+    // 6. 播放或暂停状态在初始化时恢复。
     if (videoPlayerState.hasVideo) {
       videoPlayerState.applyPlayerVolume();
       // 恢复播放速度设置
       if (currentPlaybackRate != 1.0) {
         videoPlayerState.player.setPlaybackRate(currentPlaybackRate);
         debugPrint('[PlayerKernelManager] 恢复播放速度设置: ${currentPlaybackRate}x');
-      }
-      if (!wasPlaying && !recovering) {
-        videoPlayerState.pause();
       }
       debugPrint(
           '[PlayerKernelManager] 播放器内核热切换完成，恢复状态 wasPlaying=$wasPlaying position=${videoPlayerState.position.inMilliseconds}ms 内核=${videoPlayerState.player.getPlayerKernelName()}');

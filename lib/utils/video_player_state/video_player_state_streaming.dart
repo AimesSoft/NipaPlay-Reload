@@ -117,7 +117,9 @@ extension VideoPlayerStateStreaming on VideoPlayerState {
       }
       if (newThumbnailPath != null) {
         // 检查视频是否已切换，避免更新错误的视频记录
-        if (_currentVideoPath == capturedVideoPath) {
+        if (!_isDisposed &&
+            identical(_screenshotCompleter, screenshotCompleter) &&
+            _currentVideoPath == capturedVideoPath) {
           _currentThumbnailPath = newThumbnailPath;
           debugPrint('条件截图完成($triggerEvent): $_currentThumbnailPath');
 
@@ -125,6 +127,11 @@ extension VideoPlayerStateStreaming on VideoPlayerState {
           await _updateWatchHistoryWithNewThumbnail(newThumbnailPath);
 
           // 截图后检查解码器状态
+          if (_isDisposed ||
+              _currentVideoPath != capturedVideoPath ||
+              !identical(_screenshotCompleter, screenshotCompleter)) {
+            return;
+          }
           await _decoderManager.checkDecoderAfterScreenshot();
         } else {
           debugPrint('截图完成时视频已切换，跳过缩略图更新($triggerEvent)');
@@ -514,83 +521,6 @@ extension VideoPlayerStateStreaming on VideoPlayerState {
       return parts.join(' · ');
     }
     return p.basename(subtitleFilePath);
-  }
-
-  // 检查是否是流媒体视频并使用现有的IDs直接加载弹幕
-  Future<bool> _checkAndLoadStreamingDanmaku(
-      String videoPath, WatchHistoryItem? historyItem) async {
-    if (_isDisposed || _currentVideoPath != videoPath) return false;
-    final targetGeneration = _playbackGeneration;
-    bool canContinue() =>
-        !_isDisposed &&
-        _currentVideoPath == videoPath &&
-        _playbackGeneration == targetGeneration;
-
-    // 检查是否是Jellyfin视频URL (多种可能格式)
-    bool isJellyfinStream = videoPath.startsWith('jellyfin://') ||
-        (videoPath.contains('jellyfin') && videoPath.startsWith('http')) ||
-        (videoPath.contains('/Videos/') && videoPath.contains('/stream')) ||
-        (videoPath.contains('MediaSourceId=') &&
-            (videoPath.contains('api_key=') || videoPath.contains('ApiKey=')));
-
-    // 检查是否是Emby视频URL (多种可能格式)
-    bool isEmbyStream = videoPath.startsWith('emby://') ||
-        (videoPath.contains('emby') && videoPath.startsWith('http')) ||
-        (videoPath.contains('/emby/Videos/') &&
-            videoPath.contains('/stream')) ||
-        (videoPath.contains('api_key=') && videoPath.contains('emby'));
-
-    if ((isJellyfinStream || isEmbyStream) && historyItem != null) {
-      debugPrint(
-          '检测到流媒体视频URL: $videoPath (Jellyfin: $isJellyfinStream, Emby: $isEmbyStream)');
-
-      // 检查historyItem是否包含所需的danmaku IDs
-      if (historyItem.episodeId != null && historyItem.animeId != null) {
-        debugPrint(
-            '使用historyItem的IDs直接加载Jellyfin弹幕: episodeId=${historyItem.episodeId}, animeId=${historyItem.animeId}');
-
-        try {
-          // 使用已有的episodeId和animeId直接加载弹幕，跳过文件哈希计算
-          _setStatus(PlayerStatus.recognizing,
-              message: '正在为Jellyfin流媒体加载弹幕...');
-          await loadDanmaku(
-              historyItem.episodeId.toString(), historyItem.animeId.toString());
-          if (!canContinue()) return true;
-
-          // 更新当前实例的弹幕ID
-          _episodeId = historyItem.episodeId;
-          _animeId = historyItem.animeId;
-
-          // 如果历史记录中有正确的动画名称和剧集标题，立即更新当前实例
-          if (historyItem.animeName.isNotEmpty &&
-              historyItem.animeName != 'Unknown') {
-            _animeTitle = historyItem.animeName;
-            _episodeTitle = historyItem.episodeTitle;
-            debugPrint('[流媒体弹幕] 从历史记录更新标题: $_animeTitle - $_episodeTitle');
-
-            // 立即更新历史记录，确保UI显示正确的信息
-            await _updateHistoryWithNewTitles();
-            if (!canContinue()) return true;
-          }
-
-          return true; // 表示已处理
-        } catch (e) {
-          if (!canContinue()) return true;
-          debugPrint('Jellyfin流媒体弹幕加载失败: $e');
-          _danmakuList = [];
-          _danmakuListVersion++;
-          _danmakuTracks.clear();
-          _danmakuTrackEnabled.clear();
-          _setStatus(PlayerStatus.recognizing, message: 'Jellyfin弹幕加载失败，跳过');
-          return true; // 尽管失败，但仍标记为已处理
-        }
-      } else {
-        debugPrint(
-            'Jellyfin流媒体historyItem缺少弹幕IDs: episodeId=${historyItem.episodeId}, animeId=${historyItem.animeId}');
-        _setStatus(PlayerStatus.recognizing, message: 'Jellyfin视频匹配数据不完整，跳过弹幕');
-      }
-    }
-    return false; // 表示未处理
   }
 
   // 播放完成时回传观看记录到弹弹play

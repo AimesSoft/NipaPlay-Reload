@@ -12,7 +12,7 @@ extension VideoPlayerStateChapters on VideoPlayerState {
   /// 当前播放所在的章节索引。
   /// -1 表示无章节或位于首个章节之前；-2 保留语义（参考 mpv get_current_chapter 返回 -2）。
   /// 当前实现：-1=无章节/首章前，>=0=章节索引。
-  int get currentChapter => _currentChapterIndex;
+  int get currentChapter => _chapterIndexAtPosition(chapters);
 
   /// 跳转到指定索引的章节（使用 mpv 原生 `chapter` 属性，keyframe 对齐）。
   /// 参考 REFERENCE/mpv/player/command.c:996 (queue_seek MPSEEK_CHAPTER)。
@@ -34,44 +34,43 @@ extension VideoPlayerStateChapters on VideoPlayerState {
     // 顺序：seekTo 先同步 UI（同步执行），setChapter 用 scheduleMicrotask 延后到下一微任务，
     // 确保 UI 状态先于 mpv chapter seek 生效，避免两段式 seek 视觉闪烁（进度条先到精确位置，
     // mpv keyframe 校正差异在视觉不可察觉范围内）。
+    if (!hasVideo) return;
+    final owner = player;
+    final generation = _playbackGeneration;
     seekTo(Duration(milliseconds: chapter.startMs));
-    // 立即更新本地索引，UI 即时反馈（实际 position 由导航循环校正）
-    _currentChapterIndex = index;
-    // 延后 setChapter：让 seekTo 的 UI 同步先渲染，再触发 mpv keyframe 对齐 seek
-    scheduleMicrotask(() async {
-      await player.setChapter(index);
+    final revision = _seekRevision;
+    await Future<void>.microtask(() async {
+      if (_isDisposed ||
+          !hasVideo ||
+          !identical(player, owner) ||
+          generation != _playbackGeneration ||
+          revision != _seekRevision) {
+        return;
+      }
+      await owner.setChapter(index);
     });
   }
 
-  /// 根据 position（毫秒）计算并更新当前章节索引。
-  /// 算法参考 REFERENCE/mpv/player/playloop.c:607 get_current_chapter：
-  /// 遍历 chapters 找到首个 startMs > position 的，取其前一个索引；
-  /// 全部 <= position 则取最后一个；空列表返回 -1。
-  void _updateCurrentChapterFromPosition(int positionMs) {
-    final list = chapters;
-    if (list.isEmpty) {
-      if (_currentChapterIndex != -1) {
-        _currentChapterIndex = -1;
+  // Look up the chapter only when a control needs it. Paused seeks and
+  // chapters arriving after the first frame then work without a ticker.
+  int _chapterIndexAtPosition(List<PlayerChapter> list) {
+    final time = _position.inMilliseconds;
+    var low = 0;
+    var high = list.length;
+    while (low < high) {
+      final mid = (low + high) >> 1;
+      if (list[mid].startMs <= time) {
+        low = mid + 1;
+      } else {
+        high = mid;
       }
-      return;
     }
-    int newIndex = -1;
-    for (int i = 0; i < list.length; i++) {
-      if (list[i].startMs > positionMs) {
-        break;
-      }
-      newIndex = i;
-    }
-    // 首章节起始 > 0 且 position < 首章节起点 → newIndex 保持 -1（位于首章前）
-    if (newIndex != _currentChapterIndex) {
-      _currentChapterIndex = newIndex;
-    }
+    return low - 1;
   }
 
-  /// 当前章节标题（用于 UI 显示）。无章节时返回 null。
   String? get currentChapterTitle {
-    final idx = _currentChapterIndex;
     final list = chapters;
+    final idx = _chapterIndexAtPosition(list);
     if (idx < 0 || idx >= list.length) return null;
     final title = list[idx].title;
     return title.isEmpty ? null : title;

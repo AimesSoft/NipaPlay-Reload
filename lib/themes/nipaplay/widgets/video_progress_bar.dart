@@ -81,6 +81,7 @@ class _VideoProgressBarState extends State<VideoProgressBar>
   );
   String? _hoverThumbnailPath;
   int? _hoverBucket;
+  int? _hoverRevision;
   Offset? _lastDragLocalPosition;
   DateTime? _lastDragUpdateTime;
 
@@ -102,15 +103,34 @@ class _VideoProgressBarState extends State<VideoProgressBar>
   }
 
   @override
+  void didUpdateWidget(covariant VideoProgressBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.videoState, widget.videoState) ||
+        !widget.showHoverPreview ||
+        (_hoverRevision != null &&
+            _hoverRevision != widget.videoState.timelinePreviewRevision)) {
+      _removeOverlay();
+    }
+  }
+
+  @override
   void dispose() {
-    _previewDebounceTimer?.cancel();
     _thumbHoverController.dispose();
     _thumbDeformController.dispose();
     _removeOverlay();
     super.dispose();
   }
 
+  void _cancelPreview() {
+    _previewDebounceTimer?.cancel();
+    _previewDebounceTimer = null;
+    _hoverRevision = null;
+    _hoverBucket = null;
+    _hoverThumbnailPath = null;
+  }
+
   void _removeOverlay() {
+    _cancelPreview();
     _overlayEntry?.remove();
     _overlayEntry?.dispose();
     _overlayEntry = null;
@@ -143,28 +163,39 @@ class _VideoProgressBarState extends State<VideoProgressBar>
       Offset(_overlayProgress * sliderBox.size.width, 0),
     ));
     final thumbnailPath = _overlayThumbnailPath;
+    final insets = MediaQuery.paddingOf(context);
+    final maxWidth = (overlayBox.size.width - insets.horizontal - 16)
+        .clamp(1.0, double.infinity);
     final hasPreview = thumbnailPath != null &&
-        thumbnailPath.isNotEmpty &&
-        _isPreviewReady(thumbnailPath);
-    final previewWidth = globals.isPhone ? 140.0 : 200.0;
+        thumbnailPath.isNotEmpty && maxWidth >= 19;
+    final previewWidth =
+        (maxWidth - 18).clamp(1.0, globals.isPhone ? 140.0 : 200.0);
     final previewHeight = previewWidth * 9 / 16;
     final text =
         widget.formatDuration(_overlayTime ?? widget.videoState.position);
-    final textWidth = _measureTextWidth(text, context);
-    final bubbleWidth = hasPreview ? previewWidth + 16 : textWidth + 24;
+    final textSize = _measureTime(text, context);
+    final bubbleWidth = (textSize.width + 24)
+        .clamp(hasPreview ? previewWidth + 18 : 1.0, maxWidth);
+    final minCenter = insets.left + 8 + bubbleWidth / 2;
+    final center = anchor.dx.clamp(minCenter, minCenter + maxWidth - bubbleWidth);
+    final above = anchor.dy - insets.top - 8;
+    final belowTop = anchor.dy + sliderBox.size.height + 8;
+    final below = overlayBox.size.height - insets.bottom - belowTop;
+    final height = textSize.height + 18 + (hasPreview ? previewHeight + 8 : 0);
+    final showBelow = above < height && below > above;
 
-    // A preview is display-only. Its actual scaled height must remain above
-    // the track, and it must never trigger MouseRegion exit/enter feedback.
+    // Keep the bubble on screen near both edges and out of hit testing.
+    // Above is preferred unless a compact layout leaves more room below.
     return IgnorePointer(
       child: Material(
         type: MaterialType.transparency,
         child: Stack(
           children: [
             Positioned(
-              left: anchor.dx,
-              top: anchor.dy - 8,
+              left: center,
+              top: showBelow ? belowTop : anchor.dy - 8,
               child: FractionalTranslation(
-                translation: const Offset(-0.5, -1),
+                translation: Offset(-0.5, showBelow ? 0 : -1),
                 child: Builder(
                   builder: (context) {
                     final colors = PlayerMenuTheme.colorsOf(context);
@@ -302,9 +333,6 @@ class _VideoProgressBarState extends State<VideoProgressBar>
                 _localHoverTime = null;
               });
             }
-            _previewDebounceTimer?.cancel();
-            _hoverBucket = null;
-            _hoverThumbnailPath = null;
             _removeOverlay();
           }
         }
@@ -316,9 +344,6 @@ class _VideoProgressBarState extends State<VideoProgressBar>
           _localHoverTime = null;
           _hitChapterTickIndex = -1;
         });
-        _previewDebounceTimer?.cancel();
-        _hoverBucket = null;
-        _hoverThumbnailPath = null;
         _removeOverlay();
       },
       child: GestureDetector(
@@ -602,6 +627,7 @@ class _VideoProgressBarState extends State<VideoProgressBar>
   }
 
   void _beginThumbPress(Offset localPosition, {required double deformTarget}) {
+    _cancelPreview();
     widget.onDraggingStateChange(true);
     _lastDragLocalPosition = localPosition;
     _lastDragUpdateTime = DateTime.now();
@@ -773,60 +799,53 @@ class _VideoProgressBarState extends State<VideoProgressBar>
 
   void _handleHoverPreview(Duration time, double progress) {
     if (!mounted) return;
+    final state = widget.videoState;
+    final bucket = state.isTimelinePreviewAvailable
+        ? state.getTimelinePreviewBucket(time)
+        : null;
+    final revision = bucket == null ? null : state.timelinePreviewRevision;
+    if (bucket != _hoverBucket || revision != _hoverRevision) {
+      _cancelPreview();
+      _hoverBucket = bucket;
+      _hoverRevision = revision;
+    }
 
-    // 先展示时间气泡，避免等待缩略图时没有反馈
-    _showOverlay(
-      context,
-      progress,
-      displayTime: time,
-      thumbnailPath: widget.videoState.isTimelinePreviewAvailable
-          ? _hoverThumbnailPath
-          : null,
-    );
-
-    if (!widget.videoState.isTimelinePreviewAvailable) {
+    // Time and position follow every mouse event. Only the image is shared
+    // within a bucket, and an earlier frame must never move the tooltip.
+    _showOverlay(context, progress,
+        displayTime: time, thumbnailPath: _hoverThumbnailPath);
+    if (bucket == null ||
+        _hoverThumbnailPath != null ||
+        _previewDebounceTimer != null) {
       return;
     }
 
-    final bucket = widget.videoState.getTimelinePreviewBucket(time);
-    if (bucket == null) return;
-    if (_hoverBucket == bucket && _hoverThumbnailPath != null) {
-      return;
-    }
-    if (_hoverBucket != bucket) {
-      _hoverThumbnailPath = null;
-    }
-    _hoverBucket = bucket;
+    late final Timer pending;
+    bool current() =>
+        mounted &&
+        identical(pending, _previewDebounceTimer) &&
+        identical(state, widget.videoState) &&
+        state.timelinePreviewRevision == revision &&
+        state.getTimelinePreviewBucket(time) == bucket;
 
-    _previewDebounceTimer?.cancel();
-    _previewDebounceTimer = Timer(const Duration(milliseconds: 120), () async {
-      final resolvedBucket = widget.videoState.getTimelinePreviewBucket(time);
-      if (resolvedBucket == null || _hoverBucket != bucket) return;
-      final previewPath = await widget.videoState.getTimelinePreview(time);
-      if (!mounted) return;
-      if (_hoverBucket != bucket) return;
-      final readyPath = (previewPath != null && _isPreviewReady(previewPath))
-          ? previewPath
-          : null;
-      debugPrint(
-          'timeline preview resolved bucket=$bucket path=$previewPath ready=$readyPath');
-
-      if (_hoverThumbnailPath != readyPath) {
-        setState(() {
-          _hoverThumbnailPath = readyPath;
-        });
+    pending = Timer(const Duration(milliseconds: 120), () async {
+      try {
+        if (!current()) return;
+        final path = await state.getTimelinePreview(time);
+        if (!current() || path == null || path.isEmpty) return;
+        _hoverThumbnailPath = path;
+        _overlayThumbnailPath = path;
+        _overlayEntry?.markNeedsBuild();
+      } finally {
+        if (identical(pending, _previewDebounceTimer)) {
+          _previewDebounceTimer = null;
+        }
       }
-
-      _showOverlay(
-        context,
-        progress,
-        displayTime: time,
-        thumbnailPath: readyPath,
-      );
     });
+    _previewDebounceTimer = pending;
   }
 
-  double _measureTextWidth(String text, BuildContext context) {
+  Size _measureTime(String text, BuildContext context) {
     final painter = TextPainter(
       text: TextSpan(
         text: text,
@@ -840,16 +859,14 @@ class _VideoProgressBarState extends State<VideoProgressBar>
       textDirection: Directionality.of(context),
       maxLines: 1,
     )..layout(minWidth: 0, maxWidth: double.infinity);
-    return painter.width;
+    final size = painter.size;
+    painter.dispose();
+    return size;
   }
 
   Widget _buildPreviewImage(String path, double width, double height) {
-    final file = File(path);
-    if (!file.existsSync()) {
-      return _buildPreviewPlaceholder(width, height);
-    }
     return Image.file(
-      file,
+      File(path),
       width: width,
       height: height,
       fit: BoxFit.cover,
@@ -870,11 +887,6 @@ class _VideoProgressBarState extends State<VideoProgressBar>
         ),
       ),
     );
-  }
-
-  bool _isPreviewReady(String path) {
-    final file = File(path);
-    return file.existsSync();
   }
 }
 

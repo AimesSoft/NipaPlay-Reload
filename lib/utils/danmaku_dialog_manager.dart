@@ -1,136 +1,121 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:nipaplay/app/app_display_surface.dart';
+import 'package:nipaplay/app/app_display_surface_scope.dart';
 import 'package:nipaplay/themes/cupertino/widgets/cupertino_bottom_sheet.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/blur_dialog.dart';
-import 'package:nipaplay/themes/nipaplay/widgets/send_danmaku_dialog.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/hover_scale_text_button.dart';
+import 'package:nipaplay/themes/nipaplay/widgets/send_danmaku_dialog.dart';
 import 'package:nipaplay/utils/globals.dart' as globals;
 
-/// 弹幕对话框管理器，用于防止多个弹幕对话框堆叠
-class DanmakuDialogManager {
-  static final DanmakuDialogManager _instance =
-      DanmakuDialogManager._internal();
+/// Both the window and the sheet may live on a different Navigator from the
+/// player. Only the form's own route may be closed by its shortcut.
+class _SendDialog {
+  ModalRoute<dynamic>? route;
+  bool closeRequested = false;
 
-  // 单例模式
-  factory DanmakuDialogManager() {
-    return _instance;
+  void close() {
+    if (closeRequested) return;
+    final dialog = route;
+    if (dialog == null) {
+      // A second shortcut may arrive before the form's first build.
+      closeRequested = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        closeRequested = false;
+        if (route != null) close();
+      });
+    } else if (dialog.isCurrent) {
+      closeRequested = true;
+      dialog.navigator?.pop();
+    }
   }
+}
 
+class DanmakuDialogManager {
+  static final _instance = DanmakuDialogManager._internal();
+  factory DanmakuDialogManager() => _instance;
   DanmakuDialogManager._internal();
 
-  // 是否正在显示弹幕对话框
-  bool _isShowingDialog = false;
+  _SendDialog? _active;
 
-  // 当前对话框的上下文
-  BuildContext? _currentContext;
-
-  // 显示弹幕对话框
   Future<void> showSendDanmakuDialog({
     required BuildContext context,
     required int episodeId,
     required double currentTime,
-    required Function(Map<String, dynamic> danmaku) onDanmakuSent,
-    required Function() onDialogClosed,
-    required bool wasPlaying,
+    required ValueChanged<Map<String, dynamic>> onDanmakuSent,
+    VoidCallback? onDialogClosed,
+    bool Function()? isCurrentEpisode,
     bool disableBackgroundDismiss = false,
   }) async {
-    // 如果已经在显示弹幕对话框，则不再显示
-    if (_isShowingDialog) {
-      debugPrint('[DanmakuDialogManager] 已经在显示弹幕对话框，不再显示');
-      return;
-    }
-
-    _isShowingDialog = true;
-    _currentContext = context;
-
+    if (_active != null || !context.mounted) return;
+    final dialog = _active = _SendDialog();
+    final form = Builder(builder: (formContext) {
+      dialog.route = ModalRoute.of(formContext);
+      return SendDanmakuDialogContent(
+        episodeId: episodeId,
+        currentTime: currentTime,
+        isCurrentEpisode: isCurrentEpisode,
+        onDanmakuSent: onDanmakuSent,
+      );
+    });
     try {
-      final mediaQuery = MediaQuery.of(context);
-      final shortestSide = mediaQuery.size.shortestSide;
-      final bool isPhoneLike = globals.isPhone &&
-          (Platform.isIOS || Platform.isAndroid) &&
-          shortestSide < 600;
-
+      final isPhoneLike = AppDisplaySurfaceScope.of(context) ==
+              AppDisplaySurface.phone ||
+          (globals.isPhone && MediaQuery.sizeOf(context).shortestSide < 600);
       if (isPhoneLike) {
         await CupertinoBottomSheet.show(
           context: context,
           title: '发送弹幕',
           heightRatio: 0.9,
           barrierDismissible: !disableBackgroundDismiss,
+          onClose: dialog.close,
           child: CupertinoBottomSheetContentLayout(
             sliversBuilder: (sheetContext, topSpacing) => [
               SliverPadding(
-                padding: EdgeInsets.fromLTRB(16, topSpacing + 8, 16, 20),
-                sliver: SliverToBoxAdapter(
-                  child: SendDanmakuDialogContent(
-                    episodeId: episodeId,
-                    currentTime: currentTime,
-                    onDanmakuSent: onDanmakuSent,
-                  ),
+                padding: EdgeInsets.fromLTRB(
+                  16,
+                  topSpacing + 8,
+                  16,
+                  20 + MediaQuery.viewInsetsOf(sheetContext).bottom,
                 ),
+                sliver: SliverToBoxAdapter(child: form),
               ),
             ],
           ),
         );
       } else {
-        final List<Widget>? actions = disableBackgroundDismiss
-            ? [
-                HoverScaleTextButton(
-                  onPressed: () => Navigator.of(context).pop(),
-                  child: const Text('关闭'),
-                ),
-              ]
-            : [];
         await BlurDialog.show(
           context: context,
           title: '发送弹幕',
-          contentWidget: SendDanmakuDialogContent(
-            episodeId: episodeId,
-            currentTime: currentTime,
-            onDanmakuSent: onDanmakuSent,
-          ),
-          actions: actions,
+          contentWidget: form,
+          desktopMaxHeightFactor: 0.9,
+          actions: disableBackgroundDismiss
+              ? [
+                  HoverScaleTextButton(
+                    onPressed: dialog.close,
+                    child: const Text('关闭'),
+                  ),
+                ]
+              : null,
           barrierDismissible: !disableBackgroundDismiss,
         );
       }
-      _isShowingDialog = false;
-      _currentContext = null;
-      onDialogClosed();
-    } catch (e) {
-      debugPrint('[DanmakuDialogManager] 显示弹幕对话框出错: $e');
-      _isShowingDialog = false;
-      _currentContext = null;
+    } catch (error) {
+      debugPrint('[DanmakuDialogManager] 显示弹幕对话框出错: $error');
+    } finally {
+      _active = null;
+      onDialogClosed?.call();
     }
   }
 
-  // 关闭当前弹幕对话框
-  void closeCurrentDialog() {
-    if (_isShowingDialog && _currentContext != null) {
-      Navigator.of(_currentContext!).pop();
-      _isShowingDialog = false;
-      _currentContext = null;
-    }
-  }
+  void closeCurrentDialog() => _active?.close();
 
-  // 注册发送弹幕快捷键处理
   bool handleSendDanmakuHotkey() {
-    debugPrint(
-        '[DanmakuDialogManager] 处理发送弹幕快捷键，当前对话框状态: ${_isShowingDialog ? "显示中" : "未显示"}');
-
-    final focusedContext = FocusManager.instance.primaryFocus?.context;
-    final isEditingText = focusedContext?.widget is EditableText;
-    if (_isShowingDialog && isEditingText) {
-      debugPrint('[DanmakuDialogManager] 检测到输入焦点，忽略关闭弹幕对话框快捷键');
-      return true;
-    }
-
-    if (_isShowingDialog) {
-      // 如果已经在显示弹幕对话框，则关闭它
-      debugPrint('[DanmakuDialogManager] 关闭当前弹幕对话框');
+    if (_active == null) return false;
+    final focused = FocusManager.instance.primaryFocus?.context;
+    if (focused?.widget is! EditableText &&
+        focused?.findAncestorStateOfType<EditableTextState>() == null) {
       closeCurrentDialog();
-      return true; // 返回true表示已处理
     }
-
-    // 返回false表示未处理，需要显示新对话框
-    return false;
+    return true;
   }
 }

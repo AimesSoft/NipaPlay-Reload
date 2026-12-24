@@ -943,15 +943,7 @@ extension VideoPlayerStateNavigation on VideoPlayerState {
             // 内嵌字幕整块移动模式：节流轮询 sub-text（文本变化才通知）
             pollEmbeddedSubtitleOverlayText();
             // 同步当前章节索引（MKV 自带章节，参考 mpv playloop.c:607 get_current_chapter）
-            _updateCurrentChapterFromPosition(playerPosition);
-            final previousDurationMs = _duration.inMilliseconds;
-            final previousSubtitleDelay = subtitleDelaySeconds;
-            _duration = Duration(milliseconds: playerDuration);
-            if (previousDurationMs != playerDuration &&
-                (previousSubtitleDelay - subtitleDelaySeconds).abs() >=
-                    0.0001) {
-              unawaited(applySubtitleStylePreference());
-            }
+            _updatePlaybackDuration(playerDuration);
             // duration 为 0 时（iOS 流媒体 duration 延迟就绪/解析失败）避免除零
             // 产生 Infinity/NaN，否则会落库到 watchProgress 导致全量备份
             // JSON 编码失败（"Converting object to an encoding object failed: Infinity"）
