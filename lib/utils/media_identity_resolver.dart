@@ -18,7 +18,8 @@ class MediaIdentityResolver {
         rawPath: webDav.relativePath,
       );
     }
-    final unresolvedWebDav = MediaSourceUtils.parseWebDavPath(videoPath);
+    final unresolvedWebDav = MediaSourceUtils.parseWebDavPath(videoPath) ??
+        WebDAVService.parseProxyPath(videoPath);
     if (unresolvedWebDav != null) {
       return MediaIdentity.remotePathKey(
         source: 'webdav',

@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 const SUBTITLE_NOISE_TOKENS: &[&str] = &[
     "ass",
     "srt",
+    "vtt",
     "ssa",
     "sub",
     "sup",
@@ -182,6 +183,7 @@ pub fn subtitle_compute_match_score(
         ".ass" => 70,
         ".ssa" => 60,
         ".srt" => 50,
+        ".vtt" => 45,
         ".sub" => 35,
         ".sup" => 20,
         ".idx" => 20,
@@ -433,6 +435,21 @@ mod tests {
             Some("02".into()),
         );
         assert!(score >= 100);
+    }
+
+    #[test]
+    fn prefers_vtt_over_bitmap_and_preserves_srt_preference() {
+        let score = |extension: &str| {
+            subtitle_compute_match_score(
+                "Episode 02".into(),
+                "Episode 02".into(),
+                extension.into(),
+                vec!["02".into()],
+                Some("02".into()),
+            )
+        };
+        assert!(score(".srt") > score(".vtt"));
+        assert!(score(".VTT") > score(".sub"));
     }
 
     #[test]

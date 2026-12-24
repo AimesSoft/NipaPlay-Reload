@@ -135,4 +135,67 @@ void main() {
       isNull,
     );
   });
+
+  test('LAN and WAN history strips the matched root before switching routes',
+      () async {
+    const wan = 'https://fixture.invalid/public/series/';
+    SharedPreferences.setMockInitialValues({
+      'webdav_connections': jsonEncode([
+        {
+          'id': 'two-roots',
+          'name': legacyName,
+          'url': legacyUrl,
+          'wanUrl': wan,
+          'username': '',
+          'password': '',
+        }
+      ]),
+    });
+    final service = WebDAVService.forTesting();
+    await service.initialize();
+    const relative = 'Season%201/episode%2F03%23.mkv';
+    for (final preferWan in [false, true]) {
+      service.setPreferredAddress('two-roots', useWan: preferWan);
+      for (final source in [legacyUrl, wan]) {
+        final resolved = service.resolveFileUrl('$source$relative')!;
+        expect(resolved.relativePath, '/$relative');
+        expect(service.getFileUrl(resolved.connection, resolved.relativePath),
+            '${preferWan ? wan : legacyUrl}$relative');
+      }
+    }
+  });
+
+  test('a stable reference takes precedence over another library display name',
+      () async {
+    SharedPreferences.setMockInitialValues({
+      'webdav_connections': jsonEncode([
+        {'id': 'aaa', 'name': 'bbb', 'url': legacyUrl},
+        {'id': 'bbb', 'name': 'real', 'url': legacyUrl},
+      ]),
+    });
+    final service = WebDAVService.forTesting();
+    await service.initialize();
+    expect(
+        service.resolveMediaPath('webdav://bbb/a.mkv')?.connection.id, 'bbb');
+  });
+
+  test('a WAN-only derived ID is recoverable after the connection is recreated',
+      () async {
+    final record = <String, dynamic>{
+      'name': 'WAN',
+      'url': '',
+      'wanUrl': 'https://fixture.invalid/files/',
+      'username': 'member'
+    };
+    final previous = WebDAVConnection.fromJson(record).id;
+    SharedPreferences.setMockInitialValues({
+      'webdav_connections': jsonEncode([
+        {...record, 'id': 'recreated'}
+      ]),
+    });
+    final service = WebDAVService.forTesting();
+    await service.initialize();
+    expect(service.resolveMediaPath('webdav://$previous/01.mkv')?.connection.id,
+        'recreated');
+  });
 }

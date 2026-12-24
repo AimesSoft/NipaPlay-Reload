@@ -10,6 +10,7 @@ import 'package:shelf/shelf_io.dart' as shelf_io;
 import 'package:shelf_router/shelf_router.dart';
 
 import 'package:nipaplay/services/webdav_service.dart';
+import 'package:nipaplay/utils/http_byte_range.dart';
 import 'package:nipaplay/utils/webdav_http_auth.dart';
 
 /// WebDAV 本地认证代理。
@@ -177,9 +178,11 @@ class WebDAVProxyService {
   ///
   /// 无法识别路径或找不到连接时返回 null，交由调用方决定回退方式。
   Future<String?> buildStreamUrlForMediaPath(String mediaPath) async {
-    await initialize();
+    await WebDAVService.instance.initialize();
     final resolved = WebDAVService.instance.resolveMediaPath(mediaPath);
     if (resolved == null) return null;
+    await resolved.connection.resolvePassword();
+    await initialize();
     return buildStreamUrl(resolved.connection, resolved.relativePath);
   }
 
@@ -233,10 +236,25 @@ class WebDAVProxyService {
       return Response(HttpStatus.notFound, body: 'WebDAV connection not found');
     }
 
-    final directUrl = WebDAVService.instance.getFileUrl(connection, rawPath);
-    final directUri = Uri.parse(directUrl).replace(userInfo: '');
+    // Opening a playlist or sidecar can reload metadata between two byte
+    // ranges. Resolve the current connection, including its origin check,
+    // before constructing the upstream URL for each request.
+    final Uri directUri;
+    try {
+      await connection.resolvePassword();
+      final url = WebDAVService.instance.getFileUrl(connection, rawPath);
+      directUri = Uri.parse(url).replace(userInfo: '');
+    } on StateError {
+      _diagnostics.log('connection-unavailable');
+      return Response(HttpStatus.unauthorized,
+          body: 'WebDAV connection unavailable');
+    } catch (error) {
+      _diagnostics.log('connection-error ${error.runtimeType}');
+      return Response(HttpStatus.badGateway, body: 'WebDAV connection error');
+    }
     final rangeHeader = request.headers['range'];
-    final method = headOnly ? 'HEAD' : 'GET';
+    var method = headOnly ? 'HEAD' : 'GET';
+    var probingLength = false;
 
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 15)
@@ -270,8 +288,16 @@ class WebDAVProxyService {
         req.followRedirects = false;
         req.headers.set(HttpHeaders.userAgentHeader, _userAgent);
         req.headers.set(HttpHeaders.acceptHeader, '*/*');
-        if (rangeHeader != null) {
+        // Seek offsets refer to the original representation on disk.
+        req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+        if (probingLength) {
+          req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
+        } else if (rangeHeader != null) {
           req.headers.set(HttpHeaders.rangeHeader, rangeHeader);
+          final validator = request.headers[HttpHeaders.ifRangeHeader];
+          if (validator != null) {
+            req.headers.set(HttpHeaders.ifRangeHeader, validator);
+          }
         }
         if (authorization != null) {
           req.headers.set(HttpHeaders.authorizationHeader, authorization);
@@ -305,51 +331,89 @@ class WebDAVProxyService {
           }
         }
 
+        // Some WebDAV gateways support GET but disable HEAD. A one-byte
+        // probe can still supply the representation length to the player.
+        if (method == 'HEAD' &&
+            (resp.statusCode == HttpStatus.methodNotAllowed ||
+                resp.statusCode == HttpStatus.notImplemented)) {
+          await _drainAndAbort(resp, req);
+          method = 'GET';
+          probingLength = true;
+          continue;
+        }
+
         if (resp.statusCode >= HttpStatus.badRequest) {
           final status = resp.statusCode;
+          final range = status == HttpStatus.requestedRangeNotSatisfiable
+              ? resp.headers.value(HttpHeaders.contentRangeHeader)
+              : null;
           await _drainAndAbort(resp, req);
-          return Response(status, body: 'WebDAV upstream error (HTTP $status)');
+          if (probingLength && range == 'bytes */0') {
+            return Response.ok(null, headers: {'Content-Length': '0'});
+          }
+          return Response(status,
+              headers: {if (range != null) 'Content-Range': range},
+              body: 'WebDAV upstream error (HTTP $status)');
         }
 
         upstream = resp;
         break;
       }
 
-      final statusCode = upstream.statusCode;
-      final contentType =
-          upstream.headers.value(HttpHeaders.contentTypeHeader) ??
-              'application/octet-stream';
-      final contentRange =
-          upstream.headers.value(HttpHeaders.contentRangeHeader);
-      final contentEncoding =
-          upstream.headers.value(HttpHeaders.contentEncodingHeader);
-      final acceptRanges =
-          upstream.headers.value(HttpHeaders.acceptRangesHeader) ?? 'bytes';
-
+      final partial = upstream.statusCode == HttpStatus.partialContent;
+      final headers = upstream.headers;
+      final contentRange = headers.value(HttpHeaders.contentRangeHeader);
+      final range = partial
+          ? HttpByteRange.parse(contentRange,
+              contentLength: upstream.contentLength)
+          : null;
+      final advertised = headers.value(HttpHeaders.acceptRangesHeader);
       final passthroughHeaders = <String, String>{
-        'Content-Type': contentType,
-        'Accept-Ranges': acceptRanges,
-        if (contentRange != null) 'Content-Range': contentRange,
-        if (contentEncoding != null) 'Content-Encoding': contentEncoding,
+        'Content-Type': headers.value(HttpHeaders.contentTypeHeader) ??
+            'application/octet-stream',
         'Cache-Control': 'no-cache',
+        if (advertised != null || partial)
+          'Accept-Ranges': advertised ?? 'bytes',
+        if (contentRange != null && !probingLength)
+          'Content-Range': contentRange,
+        for (final key in [
+          HttpHeaders.contentEncodingHeader,
+          HttpHeaders.etagHeader,
+          HttpHeaders.lastModifiedHeader,
+          'content-disposition',
+        ])
+          if (headers.value(key) case final value?) key: value,
       };
 
-      // contentLength >= 0 时透传；-1（未知/chunked）交给 shelf 走 chunked。
-      if (upstream.contentLength >= 0) {
-        passthroughHeaders['Content-Length'] = '${upstream.contentLength}';
+      final int? length;
+      if (probingLength && partial) {
+        if (range == null || range.start != 0) {
+          await _drainAndAbort(upstream, null);
+          return Response(HttpStatus.badGateway,
+              body: 'Invalid WebDAV byte range');
+        }
+        length = range.total;
+      } else {
+        length = upstream.contentLength >= 0
+            ? upstream.contentLength
+            : range?.length;
       }
+      if (length != null) passthroughHeaders['Content-Length'] = '$length';
 
       if (headOnly) {
         await _drainAndAbort(upstream, null);
-        return Response(statusCode, headers: passthroughHeaders);
+        return Response(
+            probingLength && partial ? HttpStatus.ok : upstream.statusCode,
+            headers: passthroughHeaders);
       }
 
-      handedToStream = true;
-      return Response(
-        statusCode,
+      final response = Response(
+        upstream.statusCode,
         body: _bindClientToStream(upstream, client),
         headers: passthroughHeaders,
       );
+      handedToStream = true;
+      return response;
     } on TimeoutException {
       _diagnostics.log('upstream-timeout');
       return Response(
@@ -359,7 +423,7 @@ class WebDAVProxyService {
     } catch (e) {
       _diagnostics
           .log('upstream-error ${RemoteProxyDiagnostics.errorSummary(e)}');
-      return Response.internalServerError(body: 'WebDAV stream error: $e');
+      return Response(HttpStatus.badGateway, body: 'WebDAV stream error');
     } finally {
       if (!handedToStream) {
         try {
