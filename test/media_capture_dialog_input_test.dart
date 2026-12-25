@@ -75,6 +75,17 @@ class _TestVideoState extends ChangeNotifier implements VideoPlayerState {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+Finder _timeField(String range, int segment) =>
+    find.byKey(ValueKey('gif-time-$range-$segment'));
+
+Future<void> _enterTime(WidgetTester tester, String range, String minutes,
+    String seconds, String tenths) async {
+  await tester.enterText(_timeField(range, 0), minutes);
+  await tester.enterText(_timeField(range, 1), seconds);
+  await tester.enterText(_timeField(range, 2), tenths);
+  await tester.pump();
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -100,47 +111,31 @@ void main() {
       ));
       await tester.tap(find.text('GIF 截取'));
       await tester.pumpAndSettle();
-      final endField = find.byWidgetPredicate(
-          (w) => w is TextField && w.decoration?.labelText == '结束时间');
-      await tester.showKeyboard(endField);
+      final endSeconds = _timeField('end', 1);
+      final endTenths = _timeField('end', 2);
+      await tester.showKeyboard(endSeconds);
       await tester.pumpAndSettle();
-      final field = tester.widget<TextField>(endField);
       final preview = tester.widget(find.byKey(const ValueKey('gif-preview')));
       final slider = tester.widget(find.byType(Slider));
-      const value = TextEditingValue(
-        text: '00:09.5',
-        selection: TextSelection.collapsed(offset: 7),
-        composing: TextRange(start: 6, end: 7),
-      );
-      tester.testTextInput.updateEditingValue(value);
+      expect(tester.widget<TextField>(endSeconds).focusNode!.hasFocus, isTrue);
+      await tester.enterText(endSeconds, '09');
       await tester.pump();
-      expect(field.controller!.value, value);
-      expect(field.focusNode!.hasFocus, isTrue);
+      await tester.enterText(endTenths, '5');
+      await tester.pump();
       expect(find.text('共 7.5 秒'), findsOneWidget);
       expect(find.text('00:02.0 – 00:09.5'), findsOneWidget);
-      expect(tester.widget(endField), same(field));
       expect(tester.widget(find.byKey(const ValueKey('gif-preview'))),
           same(preview));
       expect(tester.widget(find.byType(Slider)), same(slider));
-      tester.testTextInput.updateEditingValue(value.copyWith(
-        selection: const TextSelection.collapsed(offset: 2),
-        composing: TextRange.empty,
-      ));
-      await tester.pump();
-      expect(field.controller!.selection.baseOffset, 2);
-      expect(tester.widget(find.byType(Slider)), same(slider));
-      await tester.enterText(endField, '00:');
-      await tester.pump();
-      expect(field.controller!.text, '00:');
-      expect(field.focusNode!.hasFocus, isTrue);
-      expect(videoState.player.requests, isEmpty);
-      await tester.enterText(endField, '00:01.0');
+      await tester.enterText(endSeconds, '01');
       await tester.pump();
       expect(find.text('时间范围无效'), findsOneWidget);
+      expect(videoState.player.requests, isEmpty);
       await tester.tap(find.text('填入当前时间'));
       await tester.pump();
       expect(find.text('共 0.5 秒'), findsOneWidget);
-      expect(field.controller!.text, '00:02.5');
+      expect(tester.widget<TextField>(endSeconds).controller!.text, '02');
+      expect(tester.widget<TextField>(endTenths).controller!.text, '5');
       expect(tester.widget(find.byType(Slider)), same(slider));
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
@@ -172,14 +167,9 @@ void main() {
       ));
       await tester.tap(find.text('GIF 截取'));
       await tester.pumpAndSettle();
-      final fieldFinder = find.byWidgetPredicate(
-          (w) => w is TextField && w.decoration?.labelText == '结束时间');
+      final fieldFinder = _timeField('end', 1);
       await tester.showKeyboard(fieldFinder);
-      const editing = TextEditingValue(
-          text: '00:09.5',
-          selection: TextSelection.collapsed(offset: 7),
-          composing: TextRange(start: 6, end: 7));
-      tester.testTextInput.updateEditingValue(editing);
+      await tester.enterText(fieldFinder, '09');
       await tester.pumpAndSettle();
       final field = tester.widget<TextField>(fieldFinder);
       final preview = tester.widget(find.byKey(const ValueKey('gif-preview')));
@@ -194,7 +184,7 @@ void main() {
             same(preview));
         expect(tester.widget(find.byType(SegmentedButton<GifExportQuality>)),
             same(quality));
-        expect(field.controller!.value, editing);
+        expect(field.controller!.text, '09');
         expect(field.focusNode!.hasFocus, isTrue);
       }
       final slider = tester.widget<Slider>(find.byType(Slider));
@@ -415,17 +405,24 @@ void main() {
       await tester.tap(find.text('GIF 截取'));
       await tester.pumpAndSettle();
 
-      for (final label in ['开始时间', '结束时间', '宽度', '高度']) {
-        final field = find.byWidgetPredicate(
-          (widget) =>
-              widget is TextField && widget.decoration?.labelText == label,
-        );
-        expect(field, findsOneWidget);
-        await tester.ensureVisible(field);
-        await tester.tap(field);
-        await tester.pump();
-        expect(tester.testTextInput.isVisible, isTrue, reason: label);
-        expect(tester.widget<TextField>(field).focusNode?.hasFocus, isTrue);
+      final fields = <String, Finder>{
+        for (final range in ['start', 'end'])
+          for (var segment = 0; segment < 3; segment++)
+            '$range-$segment': _timeField(range, segment),
+        '宽度': find.byWidgetPredicate(
+            (w) => w is TextField && w.decoration?.labelText == '宽度'),
+        '高度': find.byWidgetPredicate(
+            (w) => w is TextField && w.decoration?.labelText == '高度'),
+      };
+      for (final entry in fields.entries) {
+        await tester.ensureVisible(entry.value);
+        await tester.pumpAndSettle();
+        await tester.tap(entry.value);
+        await tester.pumpAndSettle();
+        expect(tester.testTextInput.isVisible, isTrue, reason: entry.key);
+        expect(
+            tester.widget<TextField>(entry.value).focusNode?.hasFocus, isTrue,
+            reason: entry.key);
       }
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 3));
@@ -498,9 +495,9 @@ void main() {
       ));
       await tester.tap(find.text('GIF 截取'));
       await tester.pumpAndSettle();
+      await _enterTime(tester, 'start', '00', '03', '2');
+      await _enterTime(tester, 'end', '00', '08', '5');
       for (final entry in {
-        '开始时间': '00:03.2',
-        '结束时间': '00:08.5',
         '宽度': '320',
         '高度': '180',
       }.entries) {
@@ -552,6 +549,127 @@ void main() {
       );
       PathProviderPlatform.instance = previousPathProvider;
       directory.deleteSync(recursive: true);
+      videoState.dispose();
+      await tester.binding.setSurfaceSize(null);
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  testWidgets('GIF time segment steppers appear on focus and adjust the range',
+      (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    await tester.binding.setSurfaceSize(const Size(1100, 900));
+    final videoState = _TestVideoState();
+    try {
+      await tester.pumpWidget(AppDisplaySurfaceScope(
+        surface: AppDisplaySurface.phone,
+        child: MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: MediaCaptureDialogContent(
+                videoState: videoState,
+                onCaptureImage: (_,
+                    {required includeDanmaku,
+                    required includeSubtitles}) async {},
+              ),
+            ),
+          ),
+        ),
+      ));
+      await tester.tap(find.text('GIF 截取'));
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.arrow_drop_up_rounded), findsNothing);
+      expect(find.byIcon(Icons.arrow_drop_down_rounded), findsNothing);
+
+      final startSeconds = _timeField('start', 1);
+      await tester.ensureVisible(startSeconds);
+      await tester.tap(startSeconds);
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.arrow_drop_up_rounded), findsOneWidget);
+      expect(find.byIcon(Icons.arrow_drop_down_rounded), findsOneWidget);
+      await tester.tap(find.byTooltip('增加秒'));
+      await tester.pump();
+      expect(tester.widget<TextField>(startSeconds).controller!.text, '03');
+      expect(find.text('共 4.0 秒'), findsOneWidget);
+      expect(
+          tester.widget<TextField>(startSeconds).focusNode!.hasFocus, isTrue);
+      await tester.tap(find.byTooltip('减少秒'));
+      await tester.pump();
+      expect(tester.widget<TextField>(startSeconds).controller!.text, '02');
+      expect(find.text('共 5.0 秒'), findsOneWidget);
+
+      final startTenths = _timeField('start', 2);
+      await tester.tap(startTenths);
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.arrow_drop_up_rounded), findsOneWidget);
+      await tester.tap(find.byTooltip('增加小数'));
+      await tester.pump();
+      expect(tester.widget<TextField>(startTenths).controller!.text, '1');
+      expect(find.text('共 4.9 秒'), findsOneWidget);
+      await tester.tap(find.byTooltip('减少小数'));
+      await tester.pump();
+      expect(tester.widget<TextField>(startTenths).controller!.text, '0');
+      expect(find.text('共 5.0 秒'), findsOneWidget);
+      expect(tester.widget<TextField>(startTenths).focusNode!.hasFocus, isTrue);
+
+      final width = find.byWidgetPredicate(
+          (w) => w is TextField && w.decoration?.labelText == '宽度');
+      await tester.ensureVisible(width);
+      await tester.tap(width);
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.arrow_drop_up_rounded), findsNothing);
+      expect(find.byIcon(Icons.arrow_drop_down_rounded), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 3));
+    } finally {
+      videoState.dispose();
+      await tester.binding.setSurfaceSize(null);
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  testWidgets('tablet image capture settings scroll to every action',
+      (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    await tester.binding.setSurfaceSize(const Size(1024, 768));
+    final videoState = _TestVideoState();
+    try {
+      await tester.pumpWidget(AppDisplaySurfaceScope(
+        surface: AppDisplaySurface.desktopTablet,
+        child: MaterialApp(
+          home: Scaffold(
+            body: MediaCaptureDialogContent(
+              videoState: videoState,
+              onCaptureImage: (_,
+                  {required includeDanmaku,
+                  required includeSubtitles}) async {},
+            ),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(find.text('图片截取设置'), findsOneWidget);
+      for (final label in ['刷新预览', '保存到相册', '保存到文件']) {
+        expect(find.text(label), findsOneWidget, reason: label);
+      }
+      final vertical = find.byWidgetPredicate(
+          (w) => w is Scrollable && w.axisDirection == AxisDirection.down);
+      expect(vertical, findsWidgets);
+      final settingsScroll = tester.state<ScrollableState>(vertical.first);
+      expect(settingsScroll.position.maxScrollExtent, greaterThan(0));
+      final beforeScroll = settingsScroll.position.pixels;
+      await tester.drag(find.text('图片截取设置'), const Offset(0, -400));
+      await tester.pumpAndSettle();
+      expect(settingsScroll.position.pixels, greaterThan(beforeScroll));
+      expect(find.text('图片截取设置'), findsOneWidget);
+      final saveRect = tester.getRect(find.text('保存到文件'));
+      expect(saveRect.top, greaterThanOrEqualTo(0));
+      expect(saveRect.bottom, lessThanOrEqualTo(768));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 3));
+    } finally {
       videoState.dispose();
       await tester.binding.setSurfaceSize(null);
       debugDefaultTargetPlatformOverride = null;

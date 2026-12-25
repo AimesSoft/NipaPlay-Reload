@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:adaptive_platform_ui/adaptive_platform_ui.dart' show PlatformInfo;
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -68,12 +69,13 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
   late final TabController _tabController;
   late final TextEditingController _widthController;
   late final TextEditingController _heightController;
-  late final TextEditingController _startTimeController;
-  late final TextEditingController _endTimeController;
+  late final List<TextEditingController> _startTimeControllers;
+  late final List<TextEditingController> _endTimeControllers;
   late final FocusNode _widthFocusNode;
   late final FocusNode _heightFocusNode;
-  late final FocusNode _startTimeFocusNode;
-  late final FocusNode _endTimeFocusNode;
+  late final List<FocusNode> _startTimeFocusNodes;
+  late final List<FocusNode> _endTimeFocusNodes;
+  final ScrollController _imageControlsScrollController = ScrollController();
   late double _startMillis;
   late double _endMillis;
   late double _maximumMillis;
@@ -103,11 +105,16 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
       _endMillis = _maximumMillis;
     }
     _timeRange = ValueNotifier((_startMillis, _endMillis));
-    _startTimeController =
-        TextEditingController(text: _formatTime(_startMillis));
-    _endTimeController = TextEditingController(text: _formatTime(_endMillis));
-    _startTimeFocusNode = FocusNode(debugLabel: 'gif-start-time');
-    _endTimeFocusNode = FocusNode(debugLabel: 'gif-end-time');
+    _startTimeControllers = _timeControllersFor(_startMillis);
+    _endTimeControllers = _timeControllersFor(_endMillis);
+    _startTimeFocusNodes = List<FocusNode>.generate(
+      3,
+      (index) => FocusNode(debugLabel: 'gif-start-time-$index'),
+    );
+    _endTimeFocusNodes = List<FocusNode>.generate(
+      3,
+      (index) => FocusNode(debugLabel: 'gif-end-time-$index'),
+    );
     _widthFocusNode = FocusNode(debugLabel: 'gif-width');
     _heightFocusNode = FocusNode(debugLabel: 'gif-height');
     final size = _recommendedSize();
@@ -138,12 +145,21 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
     _quality.dispose();
     _widthController.dispose();
     _heightController.dispose();
-    _startTimeController.dispose();
-    _endTimeController.dispose();
+    for (final controller in _startTimeControllers) {
+      controller.dispose();
+    }
+    for (final controller in _endTimeControllers) {
+      controller.dispose();
+    }
     _widthFocusNode.dispose();
     _heightFocusNode.dispose();
-    _startTimeFocusNode.dispose();
-    _endTimeFocusNode.dispose();
+    for (final focusNode in _startTimeFocusNodes) {
+      focusNode.dispose();
+    }
+    for (final focusNode in _endTimeFocusNodes) {
+      focusNode.dispose();
+    }
+    _imageControlsScrollController.dispose();
     final previewPath = _previewPath;
     if (previewPath != null) {
       unawaited(
@@ -182,36 +198,56 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
     _heightController.text = '${size.$2}';
   }
 
+  static const int _minuteMillis = 60 * 1000;
+  static const int _secondMillis = 1000;
+  static const int _tenthMillis = 100;
+
+  (int, int, int) _timeParts(double milliseconds) {
+    final totalTenths =
+        (milliseconds.clamp(0, double.infinity) / _tenthMillis).floor();
+    return (totalTenths ~/ 600, (totalTenths ~/ 10) % 60, totalTenths % 10);
+  }
+
+  List<TextEditingController> _timeControllersFor(double milliseconds) {
+    final (minutes, seconds, tenths) = _timeParts(milliseconds);
+    return [
+      TextEditingController(text: minutes.toString().padLeft(2, '0')),
+      TextEditingController(text: seconds.toString().padLeft(2, '0')),
+      TextEditingController(text: tenths.toString()),
+    ];
+  }
+
+  void _writeTimeControllers(bool start, double milliseconds) {
+    final clamped = milliseconds.clamp(0, _maximumMillis).toDouble();
+    final (minutes, seconds, tenths) = _timeParts(clamped);
+    final controllers = start ? _startTimeControllers : _endTimeControllers;
+    controllers[0].text = minutes.toString().padLeft(2, '0');
+    controllers[1].text = seconds.toString().padLeft(2, '0');
+    controllers[2].text = tenths.toString();
+  }
+
+  /// Reads the minutes / seconds / tenths boxes as one millisecond value.
+  double? _parseTimeParts(bool start) {
+    final controllers = start ? _startTimeControllers : _endTimeControllers;
+    final minutes = int.tryParse(controllers[0].text.trim());
+    final seconds = int.tryParse(controllers[1].text.trim());
+    final tenths = int.tryParse(controllers[2].text.trim());
+    if (minutes == null || seconds == null || tenths == null) return null;
+    if (minutes < 0 || seconds < 0 || tenths < 0) return null;
+    return (minutes * _minuteMillis +
+            seconds * _secondMillis +
+            tenths * _tenthMillis)
+        .toDouble();
+  }
+
   String _formatTime(double milliseconds) {
-    final duration = Duration(milliseconds: milliseconds.round());
-    final minutes = duration.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final seconds = duration.inSeconds.remainder(60).toString().padLeft(2, '0');
-    final tenths = (duration.inMilliseconds.remainder(1000) ~/ 100).toString();
-    final hours = duration.inHours;
-    return hours > 0
-        ? '${hours.toString().padLeft(2, '0')}:$minutes:$seconds.$tenths'
-        : '$minutes:$seconds.$tenths';
+    final (minutes, seconds, tenths) = _timeParts(milliseconds);
+    return '${minutes.toString().padLeft(2, '0')}:'
+        '${seconds.toString().padLeft(2, '0')}.$tenths';
   }
 
-  double? _parseTime(String text) {
-    final value = text.trim();
-    if (value.isEmpty) return null;
-    final parts = value.split(':');
-    if (parts.length > 3) return null;
-    var seconds = 0.0;
-    for (final part in parts) {
-      final parsed = double.tryParse(part);
-      if (parsed == null || parsed < 0) return null;
-      seconds = seconds * 60 + parsed;
-    }
-    if (!seconds.isFinite) return null;
-    return seconds * 1000;
-  }
-
-  void _handleTimeChanged({required bool start}) {
-    final parsed = _parseTime(
-      start ? _startTimeController.text : _endTimeController.text,
-    );
+  void _handleTimeFieldsChanged({required bool start}) {
+    final parsed = _parseTimeParts(start);
     if (parsed == null) return;
     if (start) {
       _startMillis = parsed;
@@ -220,6 +256,76 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
     }
     // Editing text only changes these two labels, not the preview or form tree.
     _timeRange.value = (_startMillis, _endMillis);
+  }
+
+  void _normalizeTimeFields({required bool start}) {
+    final stored = start ? _startMillis : _endMillis;
+    final parsed = _parseTimeParts(start);
+    final value = (parsed ?? stored).clamp(0, _maximumMillis).toDouble();
+    if (start) {
+      _startMillis = value;
+    } else {
+      _endMillis = value;
+    }
+    _writeTimeControllers(start, value);
+    _timeRange.value = (_startMillis, _endMillis);
+  }
+
+  void _stepTimeSegment({
+    required bool start,
+    required int segment,
+    required int delta,
+  }) {
+    final current =
+        _parseTimeParts(start) ?? (start ? _startMillis : _endMillis);
+    final step = switch (segment) {
+      0 => _minuteMillis,
+      1 => _secondMillis,
+      _ => _tenthMillis,
+    };
+    final next =
+        (current + delta * step).clamp(0, _maximumMillis).toDouble();
+    if (start) {
+      _startMillis = next;
+    } else {
+      _endMillis = next;
+    }
+    _writeTimeControllers(start, next);
+    _timeRange.value = (_startMillis, _endMillis);
+  }
+
+  TextInputType _numericFieldKeyboardType() {
+    // Flutter's numeric keyboard can fail to appear on iOS 26 / iPadOS 26.
+    // Use a text keyboard with digits-only formatters as a workaround
+    // (flutter/flutter#181474, #181993).
+    if (!kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.iOS &&
+        PlatformInfo.isIOS26OrHigher()) {
+      return TextInputType.text;
+    }
+    return TextInputType.number;
+  }
+
+  void _focusGifField(FocusNode focusNode) {
+    if (_isWorking) return;
+    focusNode.requestFocus();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !focusNode.hasFocus) return;
+      final fieldContext = focusNode.context;
+      if (fieldContext != null) {
+        unawaited(Scrollable.ensureVisible(
+          fieldContext,
+          duration: const Duration(milliseconds: 180),
+          alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+        ));
+      }
+      if (!kIsWeb &&
+          (defaultTargetPlatform == TargetPlatform.iOS ||
+              defaultTargetPlatform == TargetPlatform.android)) {
+        unawaited(
+            SystemChannels.textInput.invokeMethod<void>('TextInput.show'));
+      }
+    });
   }
 
   void _fillCurrentTime() {
@@ -233,8 +339,8 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
       _startMillis = (_maximumMillis - 500).clamp(0, _maximumMillis);
       _endMillis = _maximumMillis;
     }
-    _startTimeController.text = _formatTime(_startMillis);
-    _endTimeController.text = _formatTime(_endMillis);
+    _writeTimeControllers(true, _startMillis);
+    _writeTimeControllers(false, _endMillis);
     _timeRange.value = (_startMillis, _endMillis);
   }
 
@@ -246,8 +352,8 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
     if (source == null || source.trim().isEmpty) {
       return '没有可导出的媒体地址。';
     }
-    final start = _parseTime(_startTimeController.text);
-    final end = _parseTime(_endTimeController.text);
+    final start = _parseTimeParts(true);
+    final end = _parseTimeParts(false);
     if (start == null || end == null) return '请输入有效的开始和结束时间。';
     if (start < 0 || end > _maximumMillis) return '时间范围不能超出视频时长。';
     if (end <= start) return '结束时间必须晚于开始时间。';
@@ -268,8 +374,8 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
       return null;
     }
     final source = widget.videoState.currentResolvedMediaSource!;
-    final start = _parseTime(_startTimeController.text)!;
-    final end = _parseTime(_endTimeController.text)!;
+    final start = _parseTimeParts(true)!;
+    final end = _parseTimeParts(false)!;
     setState(() {
       _isWorking = true;
       _workingLabel = label;
@@ -596,7 +702,7 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
           label: const Text('刷新预览'),
         ),
         const SizedBox(height: 10),
-        if (!kIsWeb && Platform.isIOS) ...[
+        if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) ...[
           FilledButton.icon(
             onPressed: _isWorking
                 ? null
@@ -626,78 +732,88 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
             label: const Text('立即截取'),
           ),
       ];
+      final controlsContent = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            '图片截取设置',
+            style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            _supportsCompositedScreenshot
+                ? '预览与导出会按下方叠加内容设置生成。'
+                : 'Erika 当前输出视频原始帧，截图不包含字幕和弹幕。',
+            style: TextStyle(
+              color: colors.onSurface.withValues(alpha: 0.58),
+              fontSize: 12,
+              height: 1.4,
+            ),
+          ),
+          SizedBox(height: phoneLandscape ? 10 : 18),
+          if (phoneLandscape) ...[
+            ...actionButtons,
+            const SizedBox(height: 10),
+          ],
+          SwitchListTile.adaptive(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('包含弹幕'),
+            subtitle: const Text('将当前屏幕上的弹幕合成到截图'),
+            value: _includeDanmaku,
+            onChanged: !_supportsCompositedScreenshot || _isWorking
+                ? null
+                : (value) {
+                    setState(() => _includeDanmaku = value);
+                    unawaited(_refreshImagePreview());
+                  },
+          ),
+          SwitchListTile.adaptive(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('包含字幕'),
+            subtitle: const Text('将当前外挂字幕合成到截图'),
+            value: _includeSubtitles,
+            onChanged: !_supportsCompositedScreenshot || _isWorking
+                ? null
+                : (value) {
+                    setState(() => _includeSubtitles = value);
+                    unawaited(_refreshImagePreview());
+                  },
+          ),
+          SwitchListTile.adaptive(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('裁剪黑边'),
+            subtitle: const Text('截图不包含视频画面外的上下/左右黑边'),
+            value: widget.videoState.screenshotCropLetterbox,
+            onChanged: !_supportsCompositedScreenshot || _isWorking
+                ? null
+                : (value) {
+                    unawaited(
+                      widget.videoState.setScreenshotCropLetterbox(value),
+                    );
+                    unawaited(_refreshImagePreview());
+                  },
+          ),
+          if (!phoneLandscape) ...[
+            const SizedBox(height: 18),
+            ...actionButtons,
+          ],
+        ],
+      );
       final controls = _Panel(
         child: Padding(
           padding: const EdgeInsets.all(22),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                '图片截取设置',
-                style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w700,
-                    ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                _supportsCompositedScreenshot
-                    ? '预览与导出会按下方叠加内容设置生成。'
-                    : 'Erika 当前输出视频原始帧，截图不包含字幕和弹幕。',
-                style: TextStyle(
-                  color: colors.onSurface.withValues(alpha: 0.58),
-                  fontSize: 12,
-                  height: 1.4,
+          child: phoneLayout
+              ? controlsContent
+              : Scrollbar(
+                  controller: _imageControlsScrollController,
+                  thumbVisibility: true,
+                  child: SingleChildScrollView(
+                    controller: _imageControlsScrollController,
+                    child: controlsContent,
+                  ),
                 ),
-              ),
-              SizedBox(height: phoneLandscape ? 10 : 18),
-              if (phoneLandscape) ...[
-                ...actionButtons,
-                const SizedBox(height: 10),
-              ],
-              SwitchListTile.adaptive(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('包含弹幕'),
-                subtitle: const Text('将当前屏幕上的弹幕合成到截图'),
-                value: _includeDanmaku,
-                onChanged: !_supportsCompositedScreenshot || _isWorking
-                    ? null
-                    : (value) {
-                        setState(() => _includeDanmaku = value);
-                        unawaited(_refreshImagePreview());
-                      },
-              ),
-              SwitchListTile.adaptive(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('包含字幕'),
-                subtitle: const Text('将当前外挂字幕合成到截图'),
-                value: _includeSubtitles,
-                onChanged: !_supportsCompositedScreenshot || _isWorking
-                    ? null
-                    : (value) {
-                        setState(() => _includeSubtitles = value);
-                        unawaited(_refreshImagePreview());
-                      },
-              ),
-              SwitchListTile.adaptive(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('裁剪黑边'),
-                subtitle: const Text('截图不包含视频画面外的上下/左右黑边'),
-                value: widget.videoState.screenshotCropLetterbox,
-                onChanged: !_supportsCompositedScreenshot || _isWorking
-                    ? null
-                    : (value) {
-                        unawaited(
-                          widget.videoState.setScreenshotCropLetterbox(value),
-                        );
-                        unawaited(_refreshImagePreview());
-                      },
-              ),
-              if (!phoneLandscape) ...[
-                if (phoneLayout) const SizedBox(height: 18) else const Spacer(),
-                ...actionButtons,
-              ],
-            ],
-          ),
         ),
       );
       if (phoneLandscape) {
@@ -885,47 +1001,32 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
           actions,
         ],
         const SizedBox(height: 14),
-        _sectionLabel('时间范围'),
         Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
           children: [
-            Expanded(
-              child: _timeField(
-                controller: _startTimeController,
-                focusNode: _startTimeFocusNode,
-                label: '开始时间',
-                onChanged: (_) => _handleTimeChanged(start: true),
-              ),
-            ),
-            const SizedBox(width: 8),
+            Expanded(child: _sectionLabel('时间范围')),
             _smallAction('填入当前时间', _fillCurrentTime),
           ],
         ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            Expanded(
-              child: _timeField(
-                controller: _endTimeController,
-                focusNode: _endTimeFocusNode,
-                label: '结束时间',
-                onChanged: (_) => _handleTimeChanged(start: false),
+        _buildTimeRow(start: true, colors: colors),
+        const SizedBox(height: 10),
+        _buildTimeRow(start: false, colors: colors),
+        const SizedBox(height: 6),
+        Align(
+          alignment: Alignment.centerRight,
+          child: ValueListenableBuilder<(double, double)>(
+            valueListenable: _timeRange,
+            builder: (context, range, _) => Text(
+              range.$2 > range.$1
+                  ? '共 ${((range.$2 - range.$1) / 1000).toStringAsFixed(1)} 秒'
+                  : '时间范围无效',
+              style: TextStyle(
+                color: range.$2 > range.$1
+                    ? colors.onSurface.withValues(alpha: 0.68)
+                    : colors.error,
               ),
             ),
-            const SizedBox(width: 12),
-            ValueListenableBuilder<(double, double)>(
-              valueListenable: _timeRange,
-              builder: (context, range, _) => Text(
-                range.$2 > range.$1
-                    ? '共 ${((range.$2 - range.$1) / 1000).toStringAsFixed(1)} 秒'
-                    : '时间范围无效',
-                style: TextStyle(
-                  color: range.$2 > range.$1
-                      ? colors.onSurface.withValues(alpha: 0.68)
-                      : colors.error,
-                ),
-              ),
-            ),
-          ],
+          ),
         ),
         const SizedBox(height: 14),
         _sectionLabel('输出尺寸'),
@@ -1032,7 +1133,10 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
       controller: controller,
       focusNode: focusNode,
       enabled: !_isWorking,
-      keyboardType: TextInputType.number,
+      keyboardType: _numericFieldKeyboardType(),
+      textInputAction: TextInputAction.done,
+      onTap: () => _focusGifField(focusNode),
+      onTapOutside: (_) => FocusManager.instance.primaryFocus?.unfocus(),
       inputFormatters: [FilteringTextInputFormatter.digitsOnly],
       decoration: InputDecoration(
         labelText: label,
@@ -1042,26 +1146,200 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
     );
   }
 
-  Widget _timeField({
+  Widget _buildTimeRow({required bool start, required ColorScheme colors}) {
+    final controllers = start ? _startTimeControllers : _endTimeControllers;
+    final focusNodes = start ? _startTimeFocusNodes : _endTimeFocusNodes;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          start ? '开始时间' : '结束时间',
+          style: TextStyle(
+            fontSize: 12,
+            color: colors.onSurface.withValues(alpha: 0.7),
+          ),
+        ),
+        const SizedBox(height: 4),
+        Focus(
+          onFocusChange: (hasFocus) {
+            if (!hasFocus) _normalizeTimeFields(start: start);
+          },
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: _timeSegmentField(
+                  controller: controllers[0],
+                  focusNode: focusNodes[0],
+                  label: '分',
+                  hint: '00',
+                  maxLength: 4,
+                  start: start,
+                  segment: 0,
+                ),
+              ),
+              _timeSeparator(':', colors),
+              Expanded(
+                child: _timeSegmentField(
+                  controller: controllers[1],
+                  focusNode: focusNodes[1],
+                  label: '秒',
+                  hint: '00',
+                  maxLength: 2,
+                  start: start,
+                  segment: 1,
+                ),
+              ),
+              _timeSeparator('.', colors),
+              Expanded(
+                child: _timeSegmentField(
+                  controller: controllers[2],
+                  focusNode: focusNodes[2],
+                  label: '小数',
+                  hint: '0',
+                  maxLength: 1,
+                  start: start,
+                  segment: 2,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _timeSeparator(String symbol, ColorScheme colors) => SizedBox(
+        width: 12,
+        height: 44,
+        child: Center(
+          child: Text(
+            symbol,
+            style: TextStyle(
+              color: colors.onSurface.withValues(alpha: 0.8),
+              fontSize: 24,
+              fontWeight: FontWeight.w800,
+              height: 1,
+            ),
+          ),
+        ),
+      );
+
+  Widget _timeSegmentField({
     required TextEditingController controller,
     required FocusNode focusNode,
     required String label,
-    required ValueChanged<String> onChanged,
+    required String hint,
+    required int maxLength,
+    required bool start,
+    required int segment,
   }) {
-    return TextField(
-      controller: controller,
-      focusNode: focusNode,
-      enabled: !_isWorking,
-      keyboardType: const TextInputType.numberWithOptions(decimal: true),
-      inputFormatters: [
-        FilteringTextInputFormatter.allow(RegExp(r'[0-9:.]')),
-      ],
-      onChanged: onChanged,
-      decoration: InputDecoration(
-        labelText: label,
-        hintText: '00:00.0',
-        isDense: true,
-        border: const OutlineInputBorder(),
+    return ListenableBuilder(
+      listenable: focusNode,
+      builder: (context, _) {
+        final focused = focusNode.hasFocus;
+        return TextFieldTapRegion(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: TextField(
+                  key: ValueKey('gif-time-${start ? 'start' : 'end'}-$segment'),
+                  controller: controller,
+                  focusNode: focusNode,
+                  enabled: !_isWorking,
+                  keyboardType: _numericFieldKeyboardType(),
+                  textInputAction: TextInputAction.done,
+                  onTapOutside: (_) =>
+                      FocusManager.instance.primaryFocus?.unfocus(),
+                  textAlign: TextAlign.center,
+                  maxLength: maxLength,
+                  buildCounter: (
+                    BuildContext context, {
+                    required int currentLength,
+                    required bool isFocused,
+                    required int? maxLength,
+                  }) => null,
+                  inputFormatters: [
+                    FilteringTextInputFormatter.digitsOnly,
+                    LengthLimitingTextInputFormatter(maxLength),
+                  ],
+                  onTap: () => _focusGifField(focusNode),
+                  onChanged: (_) => _handleTimeFieldsChanged(start: start),
+                  onSubmitted: (_) => _normalizeTimeFields(start: start),
+                  decoration: InputDecoration(
+                    labelText: label,
+                    hintText: hint,
+                    isDense: true,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 10,
+                    ),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                ),
+              ),
+              SizedBox(
+                width: 24,
+                child: focused
+                    ? Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _timeStepButton(
+                            icon: Icons.arrow_drop_up_rounded,
+                            tooltip: '增加$label',
+                            onPressed: _isWorking
+                                ? null
+                                : () => _stepTimeSegment(
+                                    start: start,
+                                    segment: segment,
+                                    delta: 1,
+                                  ),
+                          ),
+                          _timeStepButton(
+                            icon: Icons.arrow_drop_down_rounded,
+                            tooltip: '减少$label',
+                            onPressed: _isWorking
+                                ? null
+                                : () => _stepTimeSegment(
+                                    start: start,
+                                    segment: segment,
+                                    delta: -1,
+                                  ),
+                          ),
+                        ],
+                      )
+                    : null,
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _timeStepButton({
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback? onPressed,
+  }) {
+    return Focus(
+      canRequestFocus: false,
+      descendantsAreFocusable: false,
+      child: Tooltip(
+        message: tooltip,
+        child: InkResponse(
+          onTap: onPressed,
+          radius: 18,
+          containedInkWell: true,
+          child: SizedBox(
+            width: 24,
+            height: 24,
+            child: Icon(icon, size: 24),
+          ),
+        ),
       ),
     );
   }
