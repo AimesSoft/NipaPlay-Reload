@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:adaptive_platform_ui/adaptive_platform_ui.dart' show PlatformInfo;
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -291,6 +292,18 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
     }
     _writeTimeControllers(start, next);
     _timeRange.value = (_startMillis, _endMillis);
+  }
+
+  TextInputType _numericFieldKeyboardType() {
+    // Flutter's numeric keyboard can fail to appear on iOS 26 / iPadOS 26.
+    // Use a text keyboard with digits-only formatters as a workaround
+    // (flutter/flutter#181474, #181993).
+    if (!kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.iOS &&
+        PlatformInfo.isIOS26OrHigher()) {
+      return TextInputType.text;
+    }
+    return TextInputType.number;
   }
 
   void _focusGifField(FocusNode focusNode) {
@@ -1120,9 +1133,10 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
       controller: controller,
       focusNode: focusNode,
       enabled: !_isWorking,
-      keyboardType: TextInputType.number,
+      keyboardType: _numericFieldKeyboardType(),
       textInputAction: TextInputAction.done,
       onTap: () => _focusGifField(focusNode),
+      onTapOutside: (_) => FocusManager.instance.primaryFocus?.unfocus(),
       inputFormatters: [FilteringTextInputFormatter.digitsOnly],
       decoration: InputDecoration(
         labelText: label,
@@ -1164,7 +1178,7 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
                   segment: 0,
                 ),
               ),
-              _timeColon(colors),
+              _timeSeparator(':', colors),
               Expanded(
                 child: _timeSegmentField(
                   controller: controllers[1],
@@ -1176,7 +1190,7 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
                   segment: 1,
                 ),
               ),
-              _timeColon(colors),
+              _timeSeparator('.', colors),
               Expanded(
                 child: _timeSegmentField(
                   controller: controllers[2],
@@ -1195,13 +1209,18 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
     );
   }
 
-  Widget _timeColon(ColorScheme colors) => Padding(
-        padding: const EdgeInsets.only(top: 14, left: 2, right: 2),
-        child: Text(
-          ':',
-          style: TextStyle(
-            color: colors.onSurface.withValues(alpha: 0.6),
-            fontWeight: FontWeight.w700,
+  Widget _timeSeparator(String symbol, ColorScheme colors) => SizedBox(
+        width: 12,
+        height: 44,
+        child: Center(
+          child: Text(
+            symbol,
+            style: TextStyle(
+              color: colors.onSurface.withValues(alpha: 0.8),
+              fontSize: 24,
+              fontWeight: FontWeight.w800,
+              height: 1,
+            ),
           ),
         ),
       );
@@ -1219,78 +1238,83 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
       listenable: focusNode,
       builder: (context, _) {
         final focused = focusNode.hasFocus;
-        return Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(
-              child: TextField(
-                key: ValueKey('gif-time-${start ? 'start' : 'end'}-$segment'),
-                controller: controller,
-                focusNode: focusNode,
-                enabled: !_isWorking,
-                keyboardType: TextInputType.number,
-                textInputAction: TextInputAction.done,
-                textAlign: TextAlign.center,
-                maxLength: maxLength,
-                buildCounter: (
-                  BuildContext context, {
-                  required int currentLength,
-                  required bool isFocused,
-                  required int? maxLength,
-                }) =>
-                    null,
-                inputFormatters: [
-                  FilteringTextInputFormatter.digitsOnly,
-                  LengthLimitingTextInputFormatter(maxLength),
-                ],
-                onTap: () => _focusGifField(focusNode),
-                onChanged: (_) => _handleTimeFieldsChanged(start: start),
-                onSubmitted: (_) => _normalizeTimeFields(start: start),
-                decoration: InputDecoration(
-                  labelText: label,
-                  hintText: hint,
-                  isDense: true,
-                  contentPadding:
-                      const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
+        return TextFieldTapRegion(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: TextField(
+                  key: ValueKey('gif-time-${start ? 'start' : 'end'}-$segment'),
+                  controller: controller,
+                  focusNode: focusNode,
+                  enabled: !_isWorking,
+                  keyboardType: _numericFieldKeyboardType(),
+                  textInputAction: TextInputAction.done,
+                  onTapOutside: (_) =>
+                      FocusManager.instance.primaryFocus?.unfocus(),
+                  textAlign: TextAlign.center,
+                  maxLength: maxLength,
+                  buildCounter: (
+                    BuildContext context, {
+                    required int currentLength,
+                    required bool isFocused,
+                    required int? maxLength,
+                  }) => null,
+                  inputFormatters: [
+                    FilteringTextInputFormatter.digitsOnly,
+                    LengthLimitingTextInputFormatter(maxLength),
+                  ],
+                  onTap: () => _focusGifField(focusNode),
+                  onChanged: (_) => _handleTimeFieldsChanged(start: start),
+                  onSubmitted: (_) => _normalizeTimeFields(start: start),
+                  decoration: InputDecoration(
+                    labelText: label,
+                    hintText: hint,
+                    isDense: true,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 10,
+                    ),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
                   ),
                 ),
               ),
-            ),
-            SizedBox(
-              width: 24,
-              child: focused
-                  ? Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _timeStepButton(
-                          icon: Icons.arrow_drop_up_rounded,
-                          tooltip: '增加$label',
-                          onPressed: _isWorking
-                              ? null
-                              : () => _stepTimeSegment(
+              SizedBox(
+                width: 24,
+                child: focused
+                    ? Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _timeStepButton(
+                            icon: Icons.arrow_drop_up_rounded,
+                            tooltip: '增加$label',
+                            onPressed: _isWorking
+                                ? null
+                                : () => _stepTimeSegment(
                                     start: start,
                                     segment: segment,
                                     delta: 1,
                                   ),
-                        ),
-                        _timeStepButton(
-                          icon: Icons.arrow_drop_down_rounded,
-                          tooltip: '减少$label',
-                          onPressed: _isWorking
-                              ? null
-                              : () => _stepTimeSegment(
+                          ),
+                          _timeStepButton(
+                            icon: Icons.arrow_drop_down_rounded,
+                            tooltip: '减少$label',
+                            onPressed: _isWorking
+                                ? null
+                                : () => _stepTimeSegment(
                                     start: start,
                                     segment: segment,
                                     delta: -1,
                                   ),
-                        ),
-                      ],
-                    )
-                  : null,
-            ),
-          ],
+                          ),
+                        ],
+                      )
+                    : null,
+              ),
+            ],
+          ),
         );
       },
     );
