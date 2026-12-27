@@ -84,20 +84,30 @@ class EpisodeHistory {
         item.animeName.trim().isNotEmpty &&
         item.filePath.trim().isNotEmpty &&
         (scope?.contains(item) ?? true));
+    final rows = matches.toList(growable: false);
     final available = await availableEpisodeFiles(
-      matches.toList(growable: false),
+      rows,
       isAvailable: isAvailable,
     );
     final byEpisode = <int, WatchHistoryItem>{};
     WatchHistoryItem? lastWatched;
+    bool played(WatchHistoryItem item) =>
+        item.lastPosition > 0 || item.watchProgress > 0;
     for (final item in available) {
       final id = item.episodeId!;
       final previous = byEpisode[id];
+      // A fresh scan of an alternate encode must not displace a resumable
+      // copy. Within each group, prefer the most recent record.
       if (previous == null ||
-          item.lastWatchTime.isAfter(previous.lastWatchTime)) {
+          (played(item) && !played(previous)) ||
+          (played(item) == played(previous) &&
+              item.lastWatchTime.isAfter(previous.lastWatchTime))) {
         byEpisode[id] = item;
       }
-      if ((item.lastPosition > 0 || item.watchProgress > 0) &&
+    }
+    // Progress survives deletion. Never use this cursor as a playback path.
+    for (final item in rows) {
+      if (played(item) &&
           (lastWatched == null ||
               item.lastWatchTime.isAfter(lastWatched.lastWatchTime))) {
         lastWatched = item;

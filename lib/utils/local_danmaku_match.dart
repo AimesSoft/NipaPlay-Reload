@@ -65,6 +65,13 @@ final _delimiter = RegExp(r'[\s._+\-()\[\]{}（）【】「」]');
 final _episodeSuffix = RegExp(
     r'^[\s._+\-()\[\]{}（）【】「」]*(?:s\d+e|ep?|第)?\d+(?:$|[\s._\-话話集)\]】])');
 
+// Only accept download decorations on a stem that already names an episode.
+// In particular, "Show (1)" must not attach to "Show".
+final _numberedTitle =
+    RegExp(r'(?:^|[ ._\-]|s\d+e|ep?|第)\d{1,3}(?:话|話|集)?$|[\[【]\d{1,3}[\]】]$');
+final _resolution = RegExp(r'(?:[ ._-]*\[?\d{3,4}p\]?)$');
+final _downloadSuffix = RegExp(r'^(?: \(\d{1,3}\)|_\d{8,})$');
+
 typedef _Candidate = ({String path, String name, int score});
 
 int _matchScore(String stem, String base) {
@@ -82,7 +89,10 @@ int _matchScore(String stem, String base) {
         (suffix.isEmpty ||
             _delimiter.hasMatch(suffix[0]) ||
             _keywords.any(suffix.startsWith)) &&
-        !_episodeSuffix.hasMatch(suffix)) {
+        (!_episodeSuffix.hasMatch(suffix) ||
+            (at == 0 &&
+                _numberedTitle.hasMatch(base.replaceFirst(_resolution, '')) &&
+                _downloadSuffix.hasMatch(suffix)))) {
       return at == 0 ? 80 : 60;
     }
     at = stem.indexOf(base, at + 1);

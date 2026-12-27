@@ -26,6 +26,7 @@ class _Native extends Fake implements mdk.Player {
 
   final sources = <String>[];
   final seeks = <int>[];
+  Completer<int>? firstSeek;
   final prepared = Completer<int>();
   int releases = 0;
 
@@ -38,6 +39,7 @@ class _Native extends Fake implements mdk.Player {
   @override
   Future<int> seek({required int position, mdk.SeekFlag? flags}) async {
     seeks.add(position);
+    if (seeks.length == 1 && firstSeek != null) return firstSeek!.future;
     return position;
   }
 
@@ -158,6 +160,27 @@ void main() {
     adapter.setMedia('', PlayerMediaType.audio);
     expect(main.sources.last, isEmpty);
     expect(adapter.mediaInfo.audio ?? [], isEmpty);
+  });
+
+  test('恢复时对齐外挂音轨不会覆盖仍在排队的最后一次跳转', () async {
+    main.mediaInfo.audio = [_track('eng', '英语')];
+    probe.prepared.complete(0);
+    await adapter.attachExternalAudio('episode.mka');
+    await adapter.pauseDirectly();
+    adapter.activeAudioTracks = [1];
+    final gate = main.firstSeek = Completer<int>();
+    final first = adapter.seekAndWait(position: 8000);
+    adapter.seek(position: 15000);
+    await adapter.playDirectly();
+    expect(main.seeks, [8000]);
+    gate.complete(8000);
+    await first;
+    await Future<void>.delayed(Duration.zero);
+    expect(main.seeks, [8000, 15000]);
+    main.position = 19000;
+    adapter.activeAudioTracks = [0];
+    await Future<void>.delayed(Duration.zero);
+    expect(main.seeks.last, 19000);
   });
 
   test('暂停时只记录最后选择，恢复时才切换音源并对齐新进度', () async {

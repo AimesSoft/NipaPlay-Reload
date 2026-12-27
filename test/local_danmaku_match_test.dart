@@ -38,6 +38,39 @@ void main() {
     expect(await lookup('EP10.mkv'), ['EP10.xml', 'EP10-comment.json']);
   });
 
+  test('download decorations require a numbered video and respect exact owners',
+      () async {
+    await add([
+      'Show.mkv',
+      'Show (1).xml',
+      'Show 01.mkv',
+      'Show 01 (1).xml',
+      'Show 01_12345678.xml',
+      'Show 01-02.xml',
+      'Show 01_02.xml'
+    ]);
+    const expected = ['Show 01 (1).xml', 'Show 01_12345678.xml'];
+    expect(await lookup('Show.mkv'), isEmpty);
+    expect(await lookup('Show 01.mkv'), unorderedEquals(expected));
+    final indexed =
+        await LocalDanmakuIndex().forVideo(p.join(root.path, 'Show 01.mkv'));
+    expect(indexed.map(p.basename), unorderedEquals(expected));
+    await add(['Show 01 (1).mkv']);
+    expect(await lookup('Show 01.mkv'), ['Show 01_12345678.xml']);
+  });
+
+  test('bare and bracketed numbered copies match', () async {
+    for (final base in [
+      '01',
+      '[组] 番名 [01]',
+      'Show - 01 [1080p]',
+      'S01E01.1080p'
+    ]) {
+      await add(['$base.mkv', '$base (1).xml']);
+      expect(await lookup('$base.mkv'), ['$base (1).xml']);
+    }
+  });
+
   test('short numbers and names cannot match inside another name', () async {
     await add([
       '1.mp4',

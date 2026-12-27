@@ -56,7 +56,7 @@ void main() {
 
     final missing = await EpisodeHistory.load(10, scope: local);
     expect(missing.byEpisode, isEmpty);
-    expect(missing.lastWatched, isNull);
+    expect(missing.lastWatched?.lastPosition, 5000);
     expect(await db.getHistoryByAnimeId(10), hasLength(2));
     await file.create();
     final restored = await EpisodeHistory.load(10, scope: local);
@@ -128,7 +128,37 @@ void main() {
     expect(checked,
         unorderedEquals(['/offline.mkv', '/v1.mkv', '/v2.mkv', '/scan.mkv']));
     expect(result.byEpisode, {1: second, 2: scanned});
-    expect(result.lastWatched, same(second));
+    expect(result.lastWatched?.filePath, '/offline.mkv');
+  });
+
+  test('a newer scan does not displace an available half-watched version',
+      () async {
+    final watched = _item('/v1.mkv', time: 1);
+    final scanned = _item('/v2.mkv', time: 2, watched: false);
+    for (final order in [
+      [watched, scanned],
+      [scanned, watched]
+    ]) {
+      final history = await EpisodeHistory.load(10,
+          loadItems: (_) async => order, isAvailable: (_) async => true);
+      expect(history.lastWatched, same(watched));
+      expect(history.byEpisode[1], same(watched));
+    }
+  });
+
+  test('a missing finished episode remains the cursor, never a target',
+      () async {
+    final finished = _item('/2.mkv', episode: 2, time: 2)
+        .copyWith(lastPosition: 10000, watchProgress: 1);
+    final history = await EpisodeHistory.load(10,
+        loadItems: (_) async => [
+              _item('/1.mkv'),
+              finished,
+              _item('/3.mkv', episode: 3, watched: false),
+            ],
+        isAvailable: (path) async => path != '/2.mkv');
+    expect(history.lastWatched, same(finished));
+    expect(history.byEpisode.keys, [1, 3]);
   });
 
   test('a long series bounds concurrent checks and preserves preference order',

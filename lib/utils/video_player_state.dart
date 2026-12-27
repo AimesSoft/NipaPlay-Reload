@@ -649,6 +649,8 @@ int _exactEndStreak = 0;
   int _danmakuListVersion = 0;
   int _remoteDanmakuRevision = 0;
   int _danmakuReadyGeneration = -1;
+  // Only a requested but not yet installed track needs retry on handoff.
+  ({int generation, double? offset})? _missingRemoteDanmaku;
   int _manualDanmakuDialog = 0;
   final _matchHistoryWrites = <String, Future<void>>{};
   int _locallySentDanmakuRevision = 0;

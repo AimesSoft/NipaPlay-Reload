@@ -1193,7 +1193,9 @@ extension VideoPlayerStatePlayerSetup on VideoPlayerState {
         // there is still a mismatch after the original grace period.
         unawaited(Future<void>.delayed(const Duration(milliseconds: 300), () {
           if (awaitingStart() && !player.buffering.value) {
-            _setStatus(PlayerStatus.paused, message: '已暂停 (播放失败后同步)');
+            // Serialize a real pause behind any delayed native play event.
+            // Updating only the UI leaves a late start playing invisibly.
+            pause();
           }
         }));
       }

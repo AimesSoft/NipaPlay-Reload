@@ -38,6 +38,7 @@ extension VideoPlayerStateMetadata on VideoPlayerState {
       if (_animeId != null && _animeId! < 0) {
         _danmakuList = [];
         _danmakuListVersion++;
+        _missingRemoteDanmaku = null;
         _danmakuTracks.clear();
         _danmakuTrackEnabled.clear();
         _setStatus(PlayerStatus.recognizing, message: '自定义媒体，跳过弹幕匹配');
@@ -214,14 +215,11 @@ extension VideoPlayerStateMetadata on VideoPlayerState {
     // Supersede any automatic recognition or previous selection before the
     // first history await. Commit the IDs and both titles as a single update.
     final revision = ++_remoteDanmakuRevision;
-    final changed = _episodeId != episode || _animeId != anime;
-    _episodeId = episode;
-    _animeId = anime;
     final title = result['animeTitle']?.toString().trim() ?? '';
     final episodeTitle = result['episodeTitle']?.toString().trim() ?? '';
     if (title.isNotEmpty) _animeTitle = title;
     if (episodeTitle.isNotEmpty) _episodeTitle = episodeTitle;
-    if (changed) clearSkipSegments();
+    _selectDanmakuEpisode(episode, anime);
     if (!current() || revision != _remoteDanmakuRevision) return false;
     await _updateWatchHistoryWithVideoInfo(path, {
       'animeTitle': _animeTitle,
@@ -233,8 +231,16 @@ extension VideoPlayerStateMetadata on VideoPlayerState {
     if (!current() || revision != _remoteDanmakuRevision) return false;
     feedback?.call('已开始加载弹幕');
     if (!current() || revision != _remoteDanmakuRevision) return false;
-    await loadDanmaku(episode.toString(), anime.toString());
-    return current() && _episodeId == episode && _animeId == anime;
+    final loading = loadDanmaku(episode.toString(), anime.toString());
+    final request = _remoteDanmakuRevision;
+    await loading;
+    if (!current() || _episodeId != episode || _animeId != anime) return false;
+    if (request == _remoteDanmakuRevision &&
+        _danmakuTracks['dandanplay']?['platformVideoId'] != episode.toString()) {
+      feedback?.call('已更新匹配，弹幕加载失败，请重试');
+    }
+    // This return value tells the automatic matcher the choice was handled.
+    return true;
   }
 
   Future<bool> _tryManualMatchDanmaku(

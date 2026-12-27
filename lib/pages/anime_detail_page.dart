@@ -2754,34 +2754,44 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
     }
 
     final isFinished = lastWatched.watchProgress >= _kFinishedWatchThreshold;
-    if (!isFinished) {
+    final playable = _episodeHasPlayableResource(episodes[lastIndex]);
+    final target = _history.byEpisode[episodes[lastIndex].id] ??
+        _historyForEpisode(episodes[lastIndex]);
+    if (!isFinished &&
+        playable &&
+        target != null &&
+        target.watchProgress < _kFinishedWatchThreshold &&
+        (target.lastPosition > 0 || target.watchProgress > 0)) {
       // 历史记录的 lastPosition/duration 单位为毫秒，格式化前换算为秒。
-      final detail = _hasReliableLocalDuration(lastWatched)
-          ? '${lastWatched.episodeTitle ?? '上次观看'}  ${_formatPlaybackTime(lastWatched.lastPosition ~/ 1000)} / ${_formatPlaybackTime(lastWatched.duration ~/ 1000)}'
-          : lastWatched.episodeTitle ?? '上次观看';
+      final detail = _hasReliableLocalDuration(target)
+          ? '${target.episodeTitle ?? '上次观看'}  ${_formatPlaybackTime(target.lastPosition ~/ 1000)} / ${_formatPlaybackTime(target.duration ~/ 1000)}'
+          : target.episodeTitle ?? '上次观看';
       return (
         index: lastIndex,
         label: '继续观看',
         detail: detail,
-        knownHistory: lastWatched,
+        knownHistory: target,
       );
     }
 
     final nextIndex = lastIndex + 1;
-    if (nextIndex < episodes.length &&
+    // Offer the adjacent file explicitly. Never present a different episode
+    // as a resume action or skip over another unavailable episode.
+    if ((isFinished || !playable) &&
+        nextIndex < episodes.length &&
         _episodeHasPlayableResource(episodes[nextIndex])) {
       return (
         index: nextIndex,
         label: '观看第 ${nextIndex + 1} 话',
-        detail: null,
+        detail: isFinished ? null : '第 ${lastIndex + 1} 话未看完，文件缺失',
         knownHistory: null,
       );
     }
     return (
       index: lastIndex,
-      label: '观看第 ${lastIndex + 1} 话',
+      label: playable ? '观看第 ${lastIndex + 1} 话' : '第 ${lastIndex + 1} 话文件缺失',
       detail: null,
-      knownHistory: lastWatched,
+      knownHistory: target,
     );
   }
 

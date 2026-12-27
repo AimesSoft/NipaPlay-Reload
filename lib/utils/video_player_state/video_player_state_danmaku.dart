@@ -23,6 +23,10 @@ final class DanmakuPlaybackSnapshot {
       : _path = state._currentVideoPath,
         _mediaKey = state._currentMediaKey,
         _episode = state._episodeId,
+        _retryRemote = state._missingRemoteDanmaku?.generation ==
+                state._playbackGeneration
+            ? state._missingRemoteDanmaku
+            : null,
         _anime = state._animeId,
         _tracks = {
           for (final track in state._danmakuTracks.entries)
@@ -36,6 +40,7 @@ final class DanmakuPlaybackSnapshot {
 
   final String? _path, _mediaKey, _spoilerHash;
   final int? _episode, _anime;
+  final ({int generation, double? offset})? _retryRemote;
   final Map<String, Map<String, dynamic>> _tracks;
   final Map<String, bool> _enabled;
   final double _automaticOffset;
@@ -80,6 +85,12 @@ extension VideoPlayerStateDanmaku on VideoPlayerState {
     _danmakuReadyGeneration = _playbackGeneration;
     _syncNativeDanmakuGlobalOffset();
     _updateMergedDanmakuList();
+    if (snapshot._retryRemote != null && snapshot._episode != null &&
+        snapshot._anime != null && _episodeId == snapshot._episode &&
+        _animeId == snapshot._anime && _currentVideoPath == snapshot._path) {
+      unawaited(loadDanmaku('${snapshot._episode}', '${snapshot._anime}',
+          autoOffset: snapshot._retryRemote.offset));
+    }
     return true;
   }
 
@@ -193,6 +204,7 @@ extension VideoPlayerStateDanmaku on VideoPlayerState {
     _remoteDanmakuRevision++;
     _danmakuList = [];
     _danmakuListVersion++;
+    _missingRemoteDanmaku = null;
     _danmakuTracks.clear();
     _danmakuTrackEnabled.clear();
     danmakuController?.clearDanmaku();
@@ -264,6 +276,28 @@ extension VideoPlayerStateDanmaku on VideoPlayerState {
     return '$candidate ($index)';
   }
 
+  // A match is valid even when the comment provider is offline. Remove
+  // only the old remote track, keeping local tracks and same-episode retries.
+  void _selectDanmakuEpisode(int episode, int anime, {double? autoOffset}) {
+    final changed = _episodeId != episode || _animeId != anime;
+    _episodeId = episode;
+    _animeId = anime;
+    final track = _danmakuTracks['dandanplay'];
+    final needsTrack = track?['platformVideoId'] != episode.toString();
+    _missingRemoteDanmaku = needsTrack
+        ? (generation: _playbackGeneration, offset: autoOffset)
+        : null;
+    if (track != null && needsTrack) {
+      _danmakuTracks.remove('dandanplay');
+      _danmakuTrackEnabled.remove('dandanplay');
+      _updateMergedDanmakuList();
+    }
+    if (changed) {
+      clearSkipSegments();
+      _setAutoDanmakuOffset(0);
+    }
+  }
+
   Future<void> loadDanmaku(
     String episodeId,
     String animeIdStr, {
@@ -283,6 +317,9 @@ extension VideoPlayerStateDanmaku on VideoPlayerState {
         _remoteDanmakuRevision == request;
 
     try {
+      _selectDanmakuEpisode(episode, anime, autoOffset: autoOffset);
+      if (!canContinue()) return;
+      unawaited(fetchAniSkipSegments());
       // Loading a track is independent of transport state. In particular a
       // manual match on a paused video must not mark it as playing.
       _addStatusMessage('正在加载弹幕...');
@@ -304,10 +341,6 @@ extension VideoPlayerStateDanmaku on VideoPlayerState {
       final previous = _danmakuTracks['dandanplay'];
       final sameEpisode = previous?['platformVideoId'] == episodeId;
       final enabled = !sameEpisode || (_danmakuTrackEnabled['dandanplay'] ?? true);
-      final selectionChanged = _episodeId != episode || _animeId != anime;
-      _episodeId = episode;
-      _animeId = anime;
-      if (selectionChanged) clearSkipSegments();
       if (autoOffset != null || !sameEpisode) {
         _setAutoDanmakuOffset(autoOffset?.isFinite == true ? autoOffset! : 0);
       }
@@ -334,6 +367,7 @@ extension VideoPlayerStateDanmaku on VideoPlayerState {
         },
         enabled,
       );
+      _missingRemoteDanmaku = null;
       _notifyPluginDanmakuLoaded(parsed);
       if (!canContinue()) return;
       final modified = _pluginService?.pendingDanmakuData;
@@ -348,7 +382,6 @@ extension VideoPlayerStateDanmaku on VideoPlayerState {
       _updateMergedDanmakuList();
       if (!canContinue()) return;
       unawaited(detectIntroSkipFromDanmaku(_danmakuList));
-      unawaited(fetchAniSkipSegments());
       await _prebuildGPUDanmakuCharsetIfNeeded();
       if (!canContinue()) return;
       final label = data['fromCache'] == true ? '从缓存加载弹幕完成' : '弹幕加载完成';

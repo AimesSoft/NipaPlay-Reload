@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 import 'package:erika_flutter/erika_flutter.dart';
 import 'package:flutter/foundation.dart';
@@ -122,7 +124,8 @@ void main() {
     await Future<void>.delayed(Duration.zero);
   }
 
-  test('open waits for the initial track event, even when it arrives later', () async {
+  test('open waits for the initial track event, even when it arrives later',
+      () async {
     final player = Player.withDelegate(ErikaPlayerAdapter())..media = 'a.mkv';
     addTearDown(player.disposeAsync);
     await player.prepare();
@@ -136,7 +139,8 @@ void main() {
     expect(player.activeSubtitleTracks, [0]);
   });
 
-  test('a different file retires the previous tracks and pending seek', () async {
+  test('a different file retires the previous tracks and pending seek',
+      () async {
     final player = Player.withDelegate(ErikaPlayerAdapter())..media = 'a.mkv';
     addTearDown(player.disposeAsync);
     await player.prepare();
@@ -304,8 +308,8 @@ void main() {
     }
   });
 
-  Future<({VideoPlayerState state, File a, File b})>
-      createPlaybackFixture() async {
+  Future<({VideoPlayerState state, File a, File b})> createPlaybackFixture(
+      {bool mockDanmaku = false}) async {
     final directory = await Directory.systemTemp.createTemp('erika_exit_');
     const paths = MethodChannel('plugins.flutter.io/path_provider');
     messenger.setMockMethodCallHandler(paths, (_) async => directory.path);
@@ -313,6 +317,8 @@ void main() {
     databaseFactory = databaseFactoryFfi;
     SharedPreferences.setMockInitialValues({
       'player_kernel_type': PlayerKernelType.erika.index,
+      if (mockDanmaku) 'dandanplay_server_mode': 'custom',
+      if (mockDanmaku) 'dandanplay_server_url': 'https://fixture.test',
     });
     await PlayerFactory.initialize();
     final state = VideoPlayerState();
@@ -355,7 +361,9 @@ void main() {
       state.togglePlayPause();
       holdPlayback!.complete();
       await Future<void>.delayed(Duration.zero);
-      final actions = calls.skip(previous).map((call) => call.method)
+      final actions = calls
+          .skip(previous)
+          .map((call) => call.method)
           .where((m) => m == 'play' || m == 'pause');
       expect(actions, [method, method == 'play' ? 'pause' : 'play']);
       expect(state.status,
@@ -597,6 +605,78 @@ void main() {
     }
   });
 
+  for (final pending in [false, true]) {
+    test('a kernel handoff retries a missing remote track (pending=$pending)',
+        () async {
+      final fixture = await createPlaybackFixture(mockDanmaku: true);
+      final state = fixture.state;
+      await state.setIntroSkipEnabled(false);
+      await state.toggleTimelineDanmaku(false);
+      await state.initializePlayer(fixture.a.path,
+          startPaused: true, manualMatchHandled: true, mediaKey: 'file:a');
+      await state.loadDanmakuFromLocal({
+        'comments': [
+          {'content': 'local', 'time': 1.0}
+        ]
+      }, trackName: 'local');
+      final episode = pending ? 8800101 : 8800102;
+      final requested = Completer<void>();
+      final release = Completer<void>();
+      await http.runWithClient(() async {
+        final first = state.loadDanmaku('$episode', '88', autoOffset: 1.25);
+        await requested.future.timeout(const Duration(seconds: 3));
+        if (!pending) await first;
+        final snapshot = state.captureDanmakuForKernelSwap();
+        expect(snapshot, isNotNull);
+        try {
+          await state.initializePlayer(fixture.a.path,
+              startPaused: true,
+              mediaKey: 'file:a',
+              manualMatchHandled: true,
+              episodeFileSelectionHandled: true,
+              historyItem: WatchHistoryItem(
+                  filePath: fixture.a.path,
+                  animeName: 'Example',
+                  animeId: 88,
+                  episodeId: episode,
+                  watchProgress: 0,
+                  lastPosition: 0,
+                  duration: 12000,
+                  lastWatchTime: DateTime(2026)),
+              danmakuSnapshot: snapshot);
+          // In-flight requests are coalesced by the comment service.
+          release.complete();
+          for (var i = 0;
+              i < 150 && !state.danmakuTracks.containsKey('dandanplay');
+              i++) {
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
+          expect(state.danmakuTracks['dandanplay']?['platformVideoId'],
+              '$episode');
+          expect(state.danmakuTracks.containsKey('local'), isTrue);
+          expect(state.episodeId, episode);
+          expect(state.autoDanmakuOffset, 1.25);
+        } finally {
+          if (!release.isCompleted) release.complete();
+          await first;
+        }
+      },
+          () => MockClient((request) async {
+                if (request.url.path.endsWith('/$episode')) {
+                  if (!requested.isCompleted) {
+                    requested.complete();
+                    if (!pending) return http.Response('offline', 404);
+                    await release.future;
+                  }
+                  return http.Response(
+                      '{"comments":[{"p":"2,1,16777215,0","m":"remote"}]}', 200,
+                      headers: {'content-type': 'application/json'});
+                }
+                return http.Response('offline', 404);
+              }));
+    });
+  }
+
   test('a kernel handoff preserves selected tracks on this media only',
       () async {
     final fixture = await createPlaybackFixture();
@@ -752,18 +832,26 @@ void main() {
       await tester.pumpWidget(first.buildPlatformVideoSurface());
       await tester.pump();
       final original = tester.element(find.byType(SizedBox).first);
-      expect(calls.where((call) => call.method == 'attachOverlay'), hasLength(1));
+      expect(
+          calls.where((call) => call.method == 'attachOverlay'), hasLength(1));
       await tester.pumpWidget(second.buildPlatformVideoSurface());
       await tester.pump();
       expect(tester.element(find.byType(SizedBox).first), same(original));
-      expect(calls.where((call) => call.method == 'attachOverlay')
-          .map((call) => call.arguments['playerId']), [1, 2]);
-      expect(calls.where((call) => call.method == 'detachOverlay')
-          .map((call) => call.arguments['playerId']), [1]);
+      expect(
+          calls
+              .where((call) => call.method == 'attachOverlay')
+              .map((call) => call.arguments['playerId']),
+          [1, 2]);
+      expect(
+          calls
+              .where((call) => call.method == 'detachOverlay')
+              .map((call) => call.arguments['playerId']),
+          [1]);
       attach.complete();
       await tester.pump();
       await tester.pump();
-      expect(calls.where((call) => call.method == 'attachOverlay'), hasLength(2));
+      expect(
+          calls.where((call) => call.method == 'attachOverlay'), hasLength(2));
     } finally {
       if (!attach.isCompleted) attach.complete();
       await tester.pumpWidget(const SizedBox.shrink());

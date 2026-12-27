@@ -457,6 +457,77 @@ void main() {
           }, () => MockClient(respond)));
 
   test(
+      'a failed comment request keeps the newly recognized episode',
+      () => http.runWithClient(() async {
+            await load('101');
+            expect(video.episodeId, 101);
+            expect(video.animeId, 10);
+            expect(video.danmakuList, isEmpty);
+          }, () => MockClient((_) async => http.Response('offline', 404))));
+
+  testWidgets('choosing the same episode twice only reports the live request',
+      (tester) async {
+    await attach(tester);
+    final messages = <String>[];
+    await tester.runAsync(() async {
+      final started = Completer<void>();
+      final release = Completer<void>();
+      await http.runWithClient(() async {
+        Future<bool> select() =>
+            video.matchDanmakuManually((_) async => match(192),
+                feedback: messages.add);
+        final first = select();
+        await started.future.timeout(const Duration(seconds: 3));
+        final second = select();
+        for (var i = 0;
+            i < 300 && messages.where((m) => m == '已开始加载弹幕').length < 2;
+            i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+        }
+        release.complete();
+        await Future.wait([first, second]);
+        expect(messages.where((m) => m == '已开始加载弹幕'), hasLength(2));
+      },
+          () => MockClient((request) async {
+                if (!started.isCompleted) started.complete();
+                await release.future;
+                return respond(request);
+              }));
+    });
+    expect(messages.where((m) => m.contains('加载失败')), isEmpty);
+    expect(video.danmakuTracks['dandanplay']?['platformVideoId'], '192');
+  });
+
+  testWidgets('a failed rematch drops only the previous remote track',
+      (tester) async {
+    final history = await attach(tester);
+    final messages = <String>[];
+    await tester.runAsync(() => http.runWithClient(() async {
+          await load('100');
+          await video.loadDanmakuFromLocal({
+            'comments': [
+              {'time': 1, 'content': 'local'}
+            ]
+          }, trackName: '本地');
+          expect(
+              await video.matchDanmakuManually((_) async => match(101),
+                  feedback: messages.add),
+              isTrue);
+        },
+            () => MockClient((request) async {
+                  if (request.url.path.endsWith('/101')) {
+                    return http.Response('offline', 404);
+                  }
+                  return respond(request);
+                })));
+    expect(history.saved.last.episodeId, 101);
+    expect(video.episodeId, 101);
+    expect(video.danmakuTracks, isNot(contains('dandanplay')));
+    expect(video.danmakuList.single['content'], 'local');
+    expect(messages.last, contains('弹幕加载失败'));
+  });
+
+  test(
       'invalid IDs do not interrupt an existing track',
       () => http.runWithClient(() async {
             await load('100');

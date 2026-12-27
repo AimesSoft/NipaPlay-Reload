@@ -206,6 +206,7 @@ class MdkPlayerAdapter
   // Bumped by every seek, so a resume seek stops asking again once anything
   // has asked for another position.
   int _seekGeneration = 0;
+  int? _pendingUserSeekMs;
   Completer<void>? _seekDone;
   int _transportRevision = 0;
   int? _steppedVideoMs;
@@ -484,14 +485,16 @@ class MdkPlayerAdapter
       }
       return;
     }
-    final position = _mdkPlayer.position;
+    // Native position can lag behind the last scrub still in the queue.
+    final position = _pendingUserSeekMs ?? _mdkPlayer.position;
     _mdkPlayer.setMedia(file ?? '', mdk.MediaType.audio);
     _mdkPlayer.activeAudioTracks = tracks;
     _playingAudioFile = file;
     // The new source otherwise starts at zero and drags the playback clock
     // back. Seeking through the adapter also respects a later user seek.
     if (position > 0) {
-      unawaited(seekAndWait(position: position).catchError((Object error) {
+      unawaited(_seek(timeMs: position, audioAlignment: true)
+          .then<void>((_) {}, onError: (Object error) {
         debugPrint('MDK: 无法对齐外挂音轨 (${error.runtimeType})');
       }));
     }
@@ -679,10 +682,17 @@ class MdkPlayerAdapter
   // can cancel the pending callback (-2) AND reject the new time seek (-10).
   // Wait for the native operation. Only the latest time seek survives, with
   // any frame steps requested *after* it kept in order.
-  Future<int?> _seek({int? timeMs, bool forward = false}) async {
+  Future<int?> _seek({
+    int? timeMs,
+    bool forward = false,
+    bool audioAlignment = false,
+  }) async {
     if (_released('seek')) return null;
     final frame = timeMs == null;
     final generation = frame ? _seekGeneration : ++_seekGeneration;
+    // An alignment inherits a pending user target but never pins its own
+    // clock snapshot across successive track changes.
+    if (!frame && !audioAlignment) _pendingUserSeekMs = timeMs;
     final transport = _transportRevision;
     bool current() => !_isDisposed &&
         generation == _seekGeneration &&
@@ -720,6 +730,7 @@ class MdkPlayerAdapter
       }
       return null;
     } finally {
+      if (!frame && generation == _seekGeneration) _pendingUserSeekMs = null;
       if (identical(_seekDone, done)) _seekDone = null;
       done.complete();
     }
@@ -735,6 +746,7 @@ class MdkPlayerAdapter
   }
 
   void _cancelPendingSeek() {
+    _pendingUserSeekMs = null;
     _seekDone = null;
     _steppedVideoMs = null;
     _seekGeneration++;

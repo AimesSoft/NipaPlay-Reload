@@ -40,11 +40,30 @@ void main() {
       EpisodeData(id: 2, title: 'Present'),
     ],
   );
+  BangumiAnime series(int id, int offset) => BangumiAnime(
+        id: id,
+        name: 'Resume',
+        nameCn: 'Resume',
+        imageUrl: '',
+        language: 'zh',
+        tags: ['fixture'],
+        episodeList: [
+          for (var i = 1; i <= 3; i++)
+            EpisodeData(id: offset + i, title: 'Episode $i'),
+        ],
+      );
+  final completed = series(94102, 10);
+  final partial = series(94103, 20);
   late Directory root;
   setUpAll(() async {
     SharedPreferences.setMockInitialValues({
       NetworkSettings.autoRegionKey: NetworkSettings.autoRegionOverseas,
       NetworkSettings.autoRegionAtKey: DateTime.now().millisecondsSinceEpoch,
+      for (final resume in [completed, partial])
+        'bangumi_detail_${resume.id}': jsonEncode({
+          'timestamp': DateTime.now().millisecondsSinceEpoch,
+          'animeDetail': resume.toJson(),
+        }),
       'bangumi_detail_${anime.id}': jsonEncode({
         'timestamp': DateTime.now().millisecondsSinceEpoch,
         'animeDetail': anime.toJson(),
@@ -69,6 +88,44 @@ void main() {
         isFromScan: true,
       ));
       if (episode.id == 1) await file.delete();
+    }
+    // Episode 2 also had a different copy that was watched and removed.
+    // The remaining unplayed file must not advertise the old progress.
+    await database.insertOrUpdateWatchHistory(WatchHistoryItem(
+      filePath: '${root.path}/removed-version.mkv',
+      animeName: anime.name,
+      animeId: anime.id,
+      episodeId: 2,
+      episodeTitle: 'Removed version',
+      lastWatchTime: DateTime.now().add(const Duration(seconds: 10)),
+      lastPosition: 5000,
+      duration: 10000,
+      watchProgress: 0.5,
+      isFromScan: false,
+    ));
+    for (final resume in [completed, partial]) {
+      for (final episode in resume.episodeList!) {
+        final file = await File('${root.path}/${episode.id}.mkv').create();
+        final played = episode.id % 10 != 3;
+        final progress = !played
+            ? 0.0
+            : episode.id == 22
+                ? 0.93
+                : 1.0;
+        await database.insertOrUpdateWatchHistory(WatchHistoryItem(
+          filePath: file.path,
+          animeName: resume.name,
+          animeId: resume.id,
+          episodeId: episode.id,
+          episodeTitle: episode.title,
+          lastWatchTime: DateTime(2025, 1, episode.id),
+          lastPosition: (progress * 10000).round(),
+          duration: 10000,
+          watchProgress: progress,
+          isFromScan: !played,
+        ));
+        if (episode.id % 10 == 2) await file.delete();
+      }
     }
     await WatchHistoryManager.initialize();
   });
@@ -132,6 +189,25 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     expect(tester.takeException(), isNull);
   });
+
+  for (final resume in [completed, partial]) {
+    testWidgets(
+        'offer only the adjacent file after deletion (completed=${resume == completed})',
+        (tester) async {
+      await mount(
+          tester,
+          AnimeDetailPage(animeId: resume.id, mediaLibraryScope: local),
+          find.byType(ImmersiveEpisodeUnavailableBadge));
+      expect(find.text('观看第 3 话'), findsOneWidget);
+      expect(find.text('观看第 1 话'), findsNothing);
+      expect(find.text('继续观看'), findsNothing);
+      if (resume == partial) {
+        expect(find.text('第 2 话未看完，文件缺失'), findsOneWidget);
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets('secondary click targets its episode without starting playback',
       (tester) async {

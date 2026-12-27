@@ -265,6 +265,7 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
       _episodeTitle = null; // 清除集数标题
       _danmakuList = []; // 清除弹幕列表
       _danmakuListVersion++;
+      _missingRemoteDanmaku = null;
       _danmakuTracks.clear();
       _danmakuTrackEnabled.clear();
       _isSpoilerDanmakuAnalyzing = false;
@@ -958,6 +959,7 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
     _danmakuList.clear();
     _danmakuListVersion++;
     clearSkipSegments();
+    _missingRemoteDanmaku = null;
     _danmakuTracks.clear();
     _danmakuTrackEnabled.clear();
     _isSpoilerDanmakuAnalyzing = false;
@@ -1048,6 +1050,7 @@ extension VideoPlayerStatePlaybackControls on VideoPlayerState {
     _danmakuList.clear();
     _danmakuListVersion++;
     clearSkipSegments();
+    _missingRemoteDanmaku = null;
     _danmakuTracks.clear();
     _danmakuTrackEnabled.clear();
     _isSpoilerDanmakuAnalyzing = false;
