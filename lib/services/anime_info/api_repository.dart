@@ -30,6 +30,7 @@ class _APIRepository {
       fileHash: arg.fileHash,
       fileSize: arg.fileSize,
     );
+    if (decoded['isMatched'] != true) return end(null, '没有确定匹配');
     final matches = decoded['matches'];
     if (matches is! List) return end(null, '响应格式无效');
 
@@ -48,7 +49,7 @@ class _APIRepository {
         final result = DandanplayFileMatchResult(
           dandanplayAnimeId: animeId,
           dandanplayEpisodeId: episodeId,
-          danmakuOffset: (match['shift'] as num?)?.toDouble() ?? 0,
+          danmakuOffset: AnimeInfoParse.toDouble(match['shift']) ?? 0,
         );
         return end(result, '匹配成功');
       }

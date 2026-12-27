@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/cupertino.dart' as cupertino;
 import 'package:flutter/material.dart';
 import 'package:nipaplay/media_library/pick_local_media_directory.dart';
+import 'package:nipaplay/pages/media_sources/media_sources_page.dart';
 import 'package:nipaplay/services/harmony_local_media_service.dart';
 import 'package:nipaplay/utils/platform_identity.dart' as platformIdentity;
 import 'dart:io' as io;
@@ -1907,6 +1908,14 @@ class _LibraryManagementTabState extends State<LibraryManagementTab> {
             tooltip: '添加本地文件夹',
             onPressed: isScanning ? null : _pickAndScanDirectory,
           ),
+          // The v3 index uses desktop SQLite FFI and native directory paths.
+          if (!kIsWeb && (io.Platform.isWindows || io.Platform.isLinux || io.Platform.isMacOS))
+            _buildActionIcon(
+              icon: Icons.folder_copy_outlined,
+              tooltip: '本地媒体源索引',
+              onPressed: () => Navigator.push<void>(context,
+                  MaterialPageRoute(builder: (_) => const MediaSourcesPage())),
+            ),
           if (io.Platform.isAndroid)
             _buildActionIcon(
               icon: Icons.settings_backup_restore,

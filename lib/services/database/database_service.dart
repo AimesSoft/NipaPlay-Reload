@@ -5,11 +5,13 @@
 import 'package:flutter/foundation.dart';
 import 'package:nipaplay/models/database/anime_episode_relation.dart';
 import 'package:nipaplay/models/database/asset_record.dart';
+import 'package:nipaplay/models/database/asset_path_record.dart';
 import 'package:nipaplay/services/database/sql.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 part 'database_anime_episode_repository.dart';
 part 'database_asset_repository.dart';
+part 'database_asset_path_repository.dart';
 part 'database_debug.dart';
 part 'database_repository_support.dart';
 
@@ -75,6 +77,20 @@ class DatabaseService {
 
   // 数据库操作方法
   // ======================================================================== //
+  static Future<void> synchronizeAssetPathRecords(
+    int sourceId, Map<AssetPathInSource, AssetFileStat> files, {
+    bool Function(AssetPathInSource)? preserveMissing,
+  }) => _withDb((db) => _AssetPathRepository(db).synchronize(sourceId, files, preserveMissing));
+
+  static Future<Map<AssetPathInSource, String?>> getAssetPathRecordsNoHash(
+    int sourceId,
+  ) => _withDb((db) => _AssetPathRepository(db).pending(sourceId));
+
+  static Future<bool> registerAssetAtPath(
+    int sourceId, AssetPathInSource path, String? modified, DbAssetRecord asset,
+  ) => _withDb((db) => _AssetPathRepository(db).register(
+      sourceId, path, modified, asset));
+
   static Future<void> upsertSourceAnimeEpisodeRelation(AniEpiRltType type, AniEpiRlt relation)  => _withDb((db) => _AnimeEpisodeRepository(db).upsert(relation, type));
   static Future<void> upsertAssetRecord               (DbAssetRecord asset)                     => _withDb((db) => _AssetRepository(db)       .upsert(asset));
 

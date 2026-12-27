@@ -5,50 +5,52 @@ class _AssetRepository {
 
   final Database database;
 
-  Future<void> upsert(DbAssetRecord asset) async {
+  Future<void> upsert(DbAssetRecord asset) =>
+      database.transaction((txn) => upsertInTransaction(txn, asset));
+
+  Future<void> upsertInTransaction(Transaction txn, DbAssetRecord asset) async {
 
     final size = asset.size;
     if (size != null && size < 0) throw ArgumentError.value(size, 'asset.size', '不能小于 0');
     final hash = _validateHash(asset.hashPre16MiBMd5, 16);
     final sha256 = asset.hashSha256 == null ? null : _validateHash(asset.hashSha256!, 32);
 
-    await database.transaction((txn) async {
-      final values = <String, Object?>{
-        if (size != null) 'asset_size': size,
-        if (asset.codec != null) 'asset_codec': asset.codec,
-        if (sha256 != null) 'asset_sha256': sha256,
-      };
-      final exists = await _hasRow(txn, 'asset', 'asset_pre16mib_md5', hash);
-      if (exists && values.isNotEmpty) {
-        await txn.update(
-          'asset',
-          values,
-          where: 'asset_pre16mib_md5 = ?',
-          whereArgs: <Object?>[hash],
-        );
-      }
-      if (!exists) {
-        await txn.insert(
-          'asset',
-          <String, Object?>{'asset_pre16mib_md5': hash, ...values},
-        );
-      }
-      if (!await _hasRow(
-        txn,
+    final values = <String, Object?>{
+      if (size != null) 'asset_size': size,
+      if (asset.codec != null) 'asset_codec': asset.codec,
+      if (sha256 != null) 'asset_sha256': sha256,
+    };
+    final exists = await _hasRow(txn, 'asset', 'asset_pre16mib_md5', hash);
+    if (exists && values.isNotEmpty) {
+      await txn.update(
+        'asset',
+        values,
+        where: 'asset_pre16mib_md5 = ?',
+        whereArgs: <Object?>[hash],
+      );
+    }
+    if (!exists) {
+      await txn.insert(
+        'asset',
+        <String, Object?>{'asset_pre16mib_md5': hash, ...values},
+      );
+    }
+    if (!await _hasRow(
+      txn,
+      'asset_episode',
+      'asset_pre16mib_md5',
+      hash,
+    )) {
+      final episodeId = await _createEpisode(txn, await _createAnime(txn));
+      await txn.insert(
         'asset_episode',
-        'asset_pre16mib_md5',
-        hash,
-      )) {
-        final episodeId = await _createEpisode(txn, await _createAnime(txn));
-        await txn.insert(
-          'asset_episode',
-          <String, Object?>{
-            'asset_pre16mib_md5': hash,
-            'episode_id': episodeId,
-          },
-        );
-      }
-    });
+        <String, Object?>{
+          'asset_pre16mib_md5': hash,
+          'episode_id': episodeId,
+        },
+      );
+    }
+
   }
 
   Future<DbAssetRecord?> find(Uint8List assetHash) async {
