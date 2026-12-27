@@ -5,7 +5,8 @@ import 'package:nipaplay/utils/video_player_state.dart';
 import 'base_settings_menu.dart';
 import 'player_menu_theme.dart';
 import 'dart:async';
-import 'dart:io';
+import 'dart:math' as math;
+import 'package:nipaplay/services/subtitle_service.dart';
 import 'package:nipaplay/utils/subtitle_parser.dart';
 import 'package:nipaplay/utils/globals.dart' as globals;
 
@@ -64,12 +65,7 @@ class _SubtitleListMenuState extends State<SubtitleListMenu> {
   void initState() {
     super.initState();
 
-    // 延迟一点加载，确保VideoPlayerState已完全初始化
-    Future.delayed(const Duration(milliseconds: 500), () {
-      // 添加调试日志（移到延迟执行中，避免build过程中触发状态更新）
-      debugPrint('SubtitleListMenu: initState - 开始加载字幕');
-      _loadSubtitles();
-    });
+    unawaited(_loadSubtitles());
 
     // 设置定时刷新，跟踪当前播放位置相关的字幕
     _refreshTimer = Timer.periodic(const Duration(milliseconds: 500), (timer) {
@@ -97,7 +93,6 @@ class _SubtitleListMenuState extends State<SubtitleListMenu> {
 
     // 计算当前滚动位置对应的索引
     final scrollPosition = _scrollController.position.pixels;
-    final estimatedIndex = (scrollPosition / _estimatedItemHeight).floor();
 
     // 计算滚动到底部或顶部的阈值
     final isNearTop = scrollPosition < 500; // 接近顶部
@@ -127,11 +122,6 @@ class _SubtitleListMenuState extends State<SubtitleListMenu> {
 
   // 加载字幕内容
   Future<void> _loadSubtitles() async {
-    setState(() {
-      _isLoading = true;
-      _errorMessage = '';
-    });
-
     try {
       final videoState = Provider.of<VideoPlayerState>(context, listen: false);
       _currentTimeMs = videoState.position.inMilliseconds;
@@ -150,87 +140,35 @@ class _SubtitleListMenuState extends State<SubtitleListMenu> {
         return;
       }
 
-      // 获取字幕文件路径
       String? subtitlePath = activeExternalSubtitlePath;
-
-      // 打印详细调试信息
-      debugPrint('SubtitleListMenu: 字幕路径: $subtitlePath');
-      debugPrint(
-          'SubtitleListMenu: 活跃轨道: ${videoState.player.activeSubtitleTracks}');
-      //debugPrint('SubtitleListMenu: 字幕轨道信息: ${videoState.danmakuTrackInfo}');
-
-      // 如果字幕文件存在，尝试直接从文件系统查找匹配的字幕文件
-      if (subtitlePath == null || subtitlePath.isEmpty) {
-        // 尝试查找视频对应的默认字幕文件
-        if (videoState.currentVideoPath != null) {
-          final videoFile = File(videoState.currentVideoPath!);
-          if (videoFile.existsSync()) {
-            final videoDir = videoFile.parent.path;
-            final videoName = videoFile.path.split('/').last.split('.').first;
-
-            // 常见字幕文件扩展名
-            final subtitleExts = ['.srt', '.ass', '.ssa', '.sub', '.sup'];
-
-            // 尝试查找同名字幕文件
-            for (final ext in subtitleExts) {
-              final potentialPath = '$videoDir/$videoName$ext';
-              debugPrint('SubtitleListMenu: 尝试查找字幕文件: $potentialPath');
-              if (File(potentialPath).existsSync()) {
-                subtitlePath = potentialPath;
-                debugPrint('SubtitleListMenu: 找到匹配的字幕文件: $subtitlePath');
-                break;
-              }
-            }
-          }
-        }
+      final videoPath = videoState.currentVideoPath;
+      if ((subtitlePath == null || subtitlePath.isEmpty) && videoPath != null) {
+        subtitlePath =
+            await SubtitleService().findDefaultSubtitleFile(videoPath);
+        if (!mounted) return;
       }
 
       if (subtitlePath != null && subtitlePath.isNotEmpty) {
-        debugPrint('SubtitleListMenu: 正在加载外部字幕文件: $subtitlePath');
-
-        // 检查文件是否存在
-        final subtitleFile = File(subtitlePath);
-        if (!subtitleFile.existsSync()) {
-          debugPrint('SubtitleListMenu: 字幕文件不存在: $subtitlePath');
+        final extension = subtitlePath.toLowerCase();
+        if (extension.endsWith('.sup') || extension.endsWith('.idx')) {
           setState(() {
             _isLoading = false;
-            _errorMessage = '字幕文件不存在或无法访问: $subtitlePath';
+            _errorMessage = '图像字幕暂不支持内容预览';
           });
           return;
         }
-
-        // 尝试直接解析文件，不使用缓存
-        debugPrint('SubtitleListMenu: 开始解析字幕文件...');
-        final parseResult =
-            await SubtitleParser.parseSubtitleFile(subtitlePath);
-        final entries = parseResult.entries;
-        debugPrint('SubtitleListMenu: 解析完成，共 ${entries.length} 条字幕');
-        debugPrint(
-            'SubtitleListMenu: 字幕编码: ${parseResult.encoding}, 格式: ${parseResult.format}');
-        _debugPrintSubtitleSample(entries);
-
-        if (mounted) {
-          setState(() {
-            _allSubtitleEntries = entries;
-            _isLoading = false;
-
-            if (entries.isEmpty) {
-              _errorMessage = '字幕文件解析后没有内容，可能格式不兼容';
-              return;
-            }
-
-            // 找到当前时间最接近的字幕索引
-            final nearestIndex = _findNearestSubtitleIndex(_currentTimeMs);
-
-            // 初始化可见窗口，以当前时间最接近的字幕为中心
-            _initializeVisibleWindow(nearestIndex);
-
-            // 将解析结果缓存到VideoPlayerState中
-            if (subtitlePath != null) {
-              videoState.preloadSubtitleFile(subtitlePath);
-            }
-          });
-        }
+        final entries =
+            await videoState.subtitleManager.loadSubtitleEntries(subtitlePath);
+        if (!mounted) return;
+        setState(() {
+          _isLoading = false;
+          if (entries == null || entries.isEmpty) {
+            _errorMessage = entries == null ? '字幕文件不存在或无法访问' : '字幕文件为空或解析失败';
+            return;
+          }
+          _allSubtitleEntries = entries;
+          _initializeVisibleWindow(_findNearestSubtitleIndex(_currentTimeMs));
+        });
       } else {
         // 处理内嵌字幕
         debugPrint('SubtitleListMenu: 没有找到外部字幕文件，尝试处理内嵌字幕');
@@ -274,23 +212,13 @@ class _SubtitleListMenuState extends State<SubtitleListMenu> {
 
   // 初始化可见窗口
   void _initializeVisibleWindow(int centerIndex) {
-    // 计算窗口起始索引，确保不超出边界
-    _windowStartIndex = (centerIndex - _windowSize ~/ 2)
-        .clamp(0, _allSubtitleEntries.length - _windowSize);
-    if (_windowStartIndex < 0) _windowStartIndex = 0;
-
-    // 计算窗口结束索引，确保不超出边界
-    int windowEndIndex = _windowStartIndex + _windowSize;
-    if (windowEndIndex > _allSubtitleEntries.length) {
-      windowEndIndex = _allSubtitleEntries.length;
-      // 如果总条目不足一个窗口，调整起始索引
-      _windowStartIndex =
-          (windowEndIndex - _windowSize).clamp(0, windowEndIndex);
-    }
-
-    // 更新可见条目
-    _visibleEntries =
-        _allSubtitleEntries.sublist(_windowStartIndex, windowEndIndex);
+    final length = _allSubtitleEntries.length;
+    final count = math.min(length, _windowSize);
+    _windowStartIndex = (centerIndex - count ~/ 2).clamp(0, length - count);
+    _visibleEntries = _allSubtitleEntries.sublist(
+      _windowStartIndex,
+      _windowStartIndex + count,
+    );
 
     // 设置初始高亮局部索引（否则首次打开无高亮；cupertino 版同此）
     _currentSubtitleIndex = centerIndex - _windowStartIndex;
@@ -354,8 +282,9 @@ class _SubtitleListMenuState extends State<SubtitleListMenu> {
           _scrollProgrammatic(() => Scrollable.ensureVisible(
                 ctx,
                 alignment: 0.3,
-                duration:
-                    animated ? const Duration(milliseconds: 250) : Duration.zero,
+                duration: animated
+                    ? const Duration(milliseconds: 250)
+                    : Duration.zero,
                 curve: Curves.easeInOut,
               ));
         } else {
@@ -447,8 +376,7 @@ class _SubtitleListMenuState extends State<SubtitleListMenu> {
 
     setState(() {
       _windowStartIndex = newStartIndex;
-      _visibleEntries =
-          _allSubtitleEntries.sublist(newStartIndex, newEndIndex);
+      _visibleEntries = _allSubtitleEntries.sublist(newStartIndex, newEndIndex);
       _isLoadingWindow = false;
       _currentSubtitleIndex = _currentTimeMs == 0
           ? -1
@@ -560,452 +488,118 @@ class _SubtitleListMenuState extends State<SubtitleListMenu> {
     videoState.seekTo(Duration(milliseconds: timeMs));
   }
 
-  // 获取全局索引对应的显示文本（用于调试）
-  String _getIndexLabel(int index) {
-    return '${_windowStartIndex + index}/${_allSubtitleEntries.length}';
-  }
-
-  void _debugPrintSubtitleSample(List<SubtitleEntry> entries) {
-    if (entries.isEmpty) return;
-    final sampleCount = entries.length < 3 ? entries.length : 3;
-    for (int i = 0; i < sampleCount; i++) {
-      final entry = entries[i];
-      final text = entry.content.replaceAll('\n', ' ').trim();
-      final preview = text.length > 80 ? '${text.substring(0, 80)}...' : text;
-      debugPrint(
-          'SubtitleListMenu: sample[$i] ${entry.formattedStartTime}-${entry.formattedEndTime} $preview');
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
-    return Consumer<VideoPlayerState>(
-      builder: (context, videoState, child) {
-        final menuColors = PlayerMenuTheme.colorsOf(context);
-        // 当前是否有字幕轨道激活
-        final subtitlePath = videoState.getActiveExternalSubtitlePath();
-        final hasActiveSubtitles =
-            videoState.player.activeSubtitleTracks.isNotEmpty ||
-                (subtitlePath != null && subtitlePath.isNotEmpty);
+    final hasActiveSubtitles = context.select<VideoPlayerState, bool>(
+      (state) =>
+          state.player.activeSubtitleTracks.isNotEmpty ||
+          (state.getActiveExternalSubtitlePath()?.isNotEmpty ?? false),
+    );
+    final colors = PlayerMenuTheme.colorsOf(context);
+    final Widget content;
+    if (_isLoading) {
+      content = Padding(
+        padding: const EdgeInsets.symmetric(vertical: 20),
+        child: Center(
+          child:
+              CircularProgressIndicator(color: colors.accent, strokeWidth: 2),
+        ),
+      );
+    } else if (!hasActiveSubtitles || _allSubtitleEntries.isEmpty) {
+      content = Padding(
+        padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
+        child: Center(
+          child: Text(
+            !hasActiveSubtitles
+                ? '没有激活的字幕轨道\n请在字幕轨道设置中激活字幕'
+                : _errorMessage.isEmpty
+                    ? '当前字幕轨道没有可显示的字幕内容'
+                    : _errorMessage,
+            style: TextStyle(color: colors.secondaryForeground),
+            textAlign: TextAlign.center,
+          ),
+        ),
+      );
+    } else {
+      final list = ListView.builder(
+        controller: _scrollController,
+        padding: const EdgeInsets.only(top: 8, bottom: 16),
+        itemCount: _visibleEntries.length,
+        itemBuilder: (context, index) => _buildEntry(index, colors),
+      );
+      content = SizedBox(
+        height: math.max(
+          0.0,
+          MediaQuery.sizeOf(context).height - (globals.isPhone ? 150 : 250),
+        ),
+        child: globals.isPhone
+            ? list
+            : Scrollbar(
+                controller: _scrollController,
+                thumbVisibility: true,
+                child: list,
+              ),
+      );
+    }
+    return BaseSettingsMenu(
+      title: _allSubtitleEntries.isEmpty
+          ? '字幕列表'
+          : '字幕列表 (${_allSubtitleEntries.length}条)',
+      onClose: widget.onClose,
+      onHoverChanged: widget.onHoverChanged,
+      content: content,
+    );
+  }
 
-        // 计算字幕列表的适当高度
-        final screenHeight = MediaQuery.of(context).size.height;
-        final listHeight = globals.isPhone
-            ? screenHeight - 150 // 手机屏幕减去标题栏等高度
-            : screenHeight - 250; // 桌面屏幕减去标题栏等高度
-
-        // 估计总滚动高度（用于提供滚动条的正确比例）
-        final estimatedTotalHeight =
-            _allSubtitleEntries.length * _estimatedItemHeight;
-        final visibleHeight = _visibleEntries.length * _estimatedItemHeight;
-
-        return BaseSettingsMenu(
-          title:
-              '字幕列表 ${_allSubtitleEntries.isNotEmpty ? "(${_allSubtitleEntries.length}条)" : ""}',
-          onClose: widget.onClose,
-          onHoverChanged: widget.onHoverChanged,
-          content: _isLoading
-              ? Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 20),
-                  child: Center(
-                    child: CircularProgressIndicator(
-                      valueColor: AlwaysStoppedAnimation<Color>(
-                        menuColors.accent,
-                      ),
-                      strokeWidth: 2,
-                    ),
+  Widget _buildEntry(int index, PlayerMenuColors colors) {
+    final entry = _visibleEntries[index];
+    final current = index == _currentSubtitleIndex;
+    final timestampStyle = TextStyle(
+      color: colors.secondaryForeground,
+      fontSize: 12,
+      fontWeight:
+          current && globals.isPhone ? FontWeight.bold : FontWeight.normal,
+    );
+    return Material(
+      key: current ? _currentItemKey : null,
+      color: current ? colors.selectedBackground : Colors.transparent,
+      child: InkWell(
+        onTap: () => _seekToTime(entry.startTimeMs),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+          decoration: BoxDecoration(
+            border:
+                Border(bottom: BorderSide(color: colors.divider, width: 0.5)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Wrap(
+                spacing: 10,
+                children: [
+                  Text(entry.formattedStartTime, style: timestampStyle),
+                  Text(entry.formattedEndTime, style: timestampStyle),
+                ],
+              ),
+              const SizedBox(height: 4),
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 20),
+                child: Text(
+                  entry.content,
+                  locale: const Locale('zh-Hans', 'zh'),
+                  style: TextStyle(
+                    color:
+                        current ? colors.selectedForeground : colors.foreground,
+                    fontSize: 14,
+                    fontWeight: current ? FontWeight.bold : FontWeight.normal,
                   ),
-                )
-              : !hasActiveSubtitles
-                  ? Padding(
-                      padding: const EdgeInsets.symmetric(
-                        vertical: 20,
-                        horizontal: 16,
-                      ),
-                      child: Center(
-                        child: Text(
-                          '没有激活的字幕轨道\n请在字幕轨道设置中激活字幕',
-                          locale: Locale("zh-Hans", "zh"),
-                          style: TextStyle(
-                            color: menuColors.secondaryForeground,
-                          ),
-                          textAlign: TextAlign.center,
-                        ),
-                      ),
-                    )
-                  : _allSubtitleEntries.isEmpty
-                      ? Padding(
-                          padding: const EdgeInsets.symmetric(
-                              vertical: 20, horizontal: 16),
-                          child: Center(
-                            child: Text(
-                              '当前字幕轨道没有可显示的字幕内容',
-                              locale: Locale("zh-Hans", "zh"),
-                              style: TextStyle(
-                                color: menuColors.secondaryForeground,
-                              ),
-                              textAlign: TextAlign.center,
-                            ),
-                          ),
-                        )
-                      : Stack(
-                          children: [
-                            SizedBox(
-                              height: listHeight,
-                              child: globals.isPhone
-                                  ? ListView.builder(
-                                      controller: _scrollController,
-                                      padding: const EdgeInsets.only(
-                                          top: 8, bottom: 16),
-                                      itemCount: _visibleEntries.length,
-                                      itemBuilder: (context, index) {
-                                        final entry = _visibleEntries[index];
-                                        final isCurrentSubtitle =
-                                            index == _currentSubtitleIndex;
-
-                                        // 添加在顶部和底部时显示加载更多的逻辑
-                                        if (index == 0 &&
-                                            _windowStartIndex > 0) {
-                                          WidgetsBinding.instance
-                                              .addPostFrameCallback((_) {
-                                            // 当显示第一项时，考虑加载更上方的内容
-                                            if (_scrollController
-                                                        .position.pixels <
-                                                    100 &&
-                                                !_isLoadingWindow) {
-                                              _updateVisibleWindow(
-                                                  _windowStartIndex -
-                                                      _bufferSize);
-                                            }
-                                          });
-                                        } else if (index ==
-                                                _visibleEntries.length - 1 &&
-                                            _windowStartIndex +
-                                                    _visibleEntries.length <
-                                                _allSubtitleEntries.length) {
-                                          WidgetsBinding.instance
-                                              .addPostFrameCallback((_) {
-                                            // 当显示最后一项时，考虑加载更下方的内容
-                                            if (_scrollController
-                                                        .position.pixels >
-                                                    _scrollController.position
-                                                            .maxScrollExtent -
-                                                        100 &&
-                                                !_isLoadingWindow) {
-                                              _updateVisibleWindow(
-                                                  _windowStartIndex);
-                                            }
-                                          });
-                                        }
-
-                                        return Material(
-                                          key: isCurrentSubtitle
-                                              ? _currentItemKey
-                                              : null,
-                                          color: isCurrentSubtitle
-                                              ? menuColors.selectedBackground
-                                              : Colors.transparent,
-                                          child: InkWell(
-                                            onTap: () =>
-                                                _seekToTime(entry.startTimeMs),
-                                            child: Container(
-                                              padding:
-                                                  const EdgeInsets.symmetric(
-                                                      horizontal: 16,
-                                                      vertical: 10),
-                                              decoration: BoxDecoration(
-                                                border: Border(
-                                                  bottom: BorderSide(
-                                                    color: menuColors.divider,
-                                                    width: 0.5,
-                                                  ),
-                                                ),
-                                              ),
-                                              child: Column(
-                                                crossAxisAlignment:
-                                                    CrossAxisAlignment.start,
-                                                mainAxisSize: MainAxisSize.min,
-                                                children: [
-                                                  // 时间戳
-                                                  Row(
-                                                    children: [
-                                                      Text(
-                                                        entry
-                                                            .formattedStartTime,
-                                                        locale: Locale(
-                                                            "zh-Hans", "zh"),
-                                                        style: TextStyle(
-                                                          color: Colors
-                                                              .grey.shade400,
-                                                          fontSize: 12,
-                                                          fontWeight:
-                                                              isCurrentSubtitle
-                                                                  ? FontWeight
-                                                                      .bold
-                                                                  : FontWeight
-                                                                      .normal,
-                                                        ),
-                                                      ),
-                                                      const Text(
-                                                        '  ',
-                                                        locale: Locale(
-                                                            "zh-Hans", "zh"),
-                                                        style: TextStyle(
-                                                          color: Colors.grey,
-                                                          fontSize: 12,
-                                                        ),
-                                                      ),
-                                                      Text(
-                                                        entry.formattedEndTime,
-                                                        locale: Locale(
-                                                            "zh-Hans", "zh"),
-                                                        style: TextStyle(
-                                                          color: Colors
-                                                              .grey.shade400,
-                                                          fontSize: 12,
-                                                          fontWeight:
-                                                              isCurrentSubtitle
-                                                                  ? FontWeight
-                                                                      .bold
-                                                                  : FontWeight
-                                                                      .normal,
-                                                        ),
-                                                      ),
-                                                      const Spacer(),
-                                                    ],
-                                                  ),
-                                                  const SizedBox(height: 4),
-                                                  // 字幕内容
-                                                  Container(
-                                                    constraints: BoxConstraints(
-                                                      minHeight: 20,
-                                                      maxWidth:
-                                                          MediaQuery.of(context)
-                                                                  .size
-                                                                  .width -
-                                                              50,
-                                                    ),
-                                                    child: Text(
-                                                      entry.content,
-                                                      locale: Locale(
-                                                          "zh-Hans", "zh"),
-                                                      style: TextStyle(
-                                                        color: isCurrentSubtitle
-                                                            ? menuColors
-                                                                .selectedForeground
-                                                            : menuColors
-                                                                .foreground,
-                                                        fontSize: 14,
-                                                        fontWeight:
-                                                            isCurrentSubtitle
-                                                                ? FontWeight
-                                                                    .bold
-                                                                : FontWeight
-                                                                    .normal,
-                                                      ),
-                                                      softWrap: true,
-                                                      overflow:
-                                                          TextOverflow.visible,
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                            ),
-                                          ),
-                                        );
-                                      },
-                                    )
-                                  : Scrollbar(
-                                      controller: _scrollController,
-                                      thumbVisibility: true,
-                                      child: ListView.builder(
-                                        controller: _scrollController,
-                                        padding: const EdgeInsets.only(
-                                            top: 8, bottom: 16),
-                                        itemCount: _visibleEntries.length,
-                                        itemBuilder: (context, index) {
-                                          final entry = _visibleEntries[index];
-                                          final isCurrentSubtitle =
-                                              index == _currentSubtitleIndex;
-
-                                          // 添加在顶部和底部时显示加载更多的逻辑
-                                          if (index == 0 &&
-                                              _windowStartIndex > 0) {
-                                            WidgetsBinding.instance
-                                                .addPostFrameCallback((_) {
-                                              // 当显示第一项时，考虑加载更上方的内容
-                                              if (_scrollController
-                                                          .position.pixels <
-                                                      100 &&
-                                                  !_isLoadingWindow) {
-                                                _updateVisibleWindow(
-                                                    _windowStartIndex -
-                                                        _bufferSize);
-                                              }
-                                            });
-                                          } else if (index ==
-                                                  _visibleEntries.length - 1 &&
-                                              _windowStartIndex +
-                                                      _visibleEntries.length <
-                                                  _allSubtitleEntries.length) {
-                                            WidgetsBinding.instance
-                                                .addPostFrameCallback((_) {
-                                              // 当显示最后一项时，考虑加载更下方的内容
-                                              if (_scrollController
-                                                          .position.pixels >
-                                                      _scrollController.position
-                                                              .maxScrollExtent -
-                                                          100 &&
-                                                  !_isLoadingWindow) {
-                                                _updateVisibleWindow(
-                                                    _windowStartIndex);
-                                              }
-                                            });
-                                          }
-
-                                          return Material(
-                                            key: isCurrentSubtitle
-                                                ? _currentItemKey
-                                                : null,
-                                            color: isCurrentSubtitle
-                                                ? menuColors.selectedBackground
-                                                : Colors.transparent,
-                                            child: InkWell(
-                                              onTap: () => _seekToTime(
-                                                  entry.startTimeMs),
-                                              child: Container(
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                        horizontal: 16,
-                                                        vertical: 10),
-                                                decoration: BoxDecoration(
-                                                  border: Border(
-                                                    bottom: BorderSide(
-                                                      color: menuColors.divider,
-                                                      width: 0.5,
-                                                    ),
-                                                  ),
-                                                ),
-                                                child: Column(
-                                                  crossAxisAlignment:
-                                                      CrossAxisAlignment.start,
-                                                  mainAxisSize:
-                                                      MainAxisSize.min,
-                                                  children: [
-                                                    // 时间戳
-                                                    Row(
-                                                      children: [
-                                                        Text(
-                                                          entry
-                                                              .formattedStartTime,
-                                                          locale: Locale(
-                                                              "zh-Hans", "zh"),
-                                                          style: TextStyle(
-                                                            color: Colors
-                                                                .grey.shade400,
-                                                            fontSize: 12,
-                                                            fontWeight:
-                                                                FontWeight
-                                                                    .normal,
-                                                          ),
-                                                        ),
-                                                        Text(
-                                                          '  ',
-                                                          locale: Locale(
-                                                              "zh-Hans", "zh"),
-                                                          style: TextStyle(
-                                                            color: Colors
-                                                                .grey.shade400,
-                                                            fontSize: 12,
-                                                          ),
-                                                        ),
-                                                        Text(
-                                                          entry
-                                                              .formattedEndTime,
-                                                          locale: Locale(
-                                                              "zh-Hans", "zh"),
-                                                          style: TextStyle(
-                                                            color: Colors
-                                                                .grey.shade400,
-                                                            fontSize: 12,
-                                                            fontWeight:
-                                                                FontWeight
-                                                                    .normal,
-                                                          ),
-                                                        ),
-                                                        const Spacer(),
-                                                      ],
-                                                    ),
-                                                    const SizedBox(height: 4),
-                                                    // 字幕内容
-                                                    Container(
-                                                      constraints:
-                                                          BoxConstraints(
-                                                        minHeight: 20,
-                                                        maxWidth: MediaQuery.of(
-                                                                    context)
-                                                                .size
-                                                                .width -
-                                                            50,
-                                                      ),
-                                                      child: Text(
-                                                        entry.content,
-                                                        locale: Locale(
-                                                            "zh-Hans", "zh"),
-                                                        style: TextStyle(
-                                                          color: isCurrentSubtitle
-                                                              ? menuColors
-                                                                  .selectedForeground
-                                                              : menuColors
-                                                                  .foreground,
-                                                          fontSize: 14,
-                                                          fontWeight:
-                                                              isCurrentSubtitle
-                                                                  ? FontWeight
-                                                                      .bold
-                                                                  : FontWeight
-                                                                      .normal,
-                                                        ),
-                                                        softWrap: true,
-                                                        overflow: TextOverflow
-                                                            .visible,
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
-                                              ),
-                                            ),
-                                          );
-                                        },
-                                      ),
-                                    ),
-                            ),
-                            if (_isLoadingWindow)
-                              Positioned(
-                                top: 10,
-                                right: 10,
-                                child: Container(
-                                  padding: const EdgeInsets.all(8),
-                                  decoration: BoxDecoration(
-                                    color: Colors.black.withOpacity(0.7),
-                                    borderRadius: BorderRadius.circular(8),
-                                  ),
-                                  child: SizedBox(
-                                    width: 20,
-                                    height: 20,
-                                    child: CircularProgressIndicator(
-                                      valueColor: AlwaysStoppedAnimation<Color>(
-                                        menuColors.accent,
-                                      ),
-                                      strokeWidth: 2,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-        );
-      },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

@@ -1,7 +1,6 @@
-import 'dart:io';
 import 'package:nipa_harness/nipa_harness.dart';
 import 'package:path/path.dart' as p;
-import '../../utils/subtitle_file_utils.dart';
+import '../../utils/local_subtitle_candidates.dart';
 import '../ui_data/service.dart';
 import '../media/identity_store.dart';
 
@@ -20,14 +19,8 @@ Future<List<JsonMap>> subtitleCompanions(
         'selectionBasis': (facts['selection'] as Map?)?['basis']
       }
   ];
-  await for (final entry in File(path).parent.list()) {
-    if (entry is! File ||
-        !{...supportedSubtitleExtensions, '.vtt'}
-            .contains(p.extension(entry.path).toLowerCase()) ||
-        !subtitleMatchesVideo(p.basenameWithoutExtension(path),
-            p.basenameWithoutExtension(entry.path)) ||
-        !isVobSubPairComplete(entry.path)) continue;
-    final canonical = canonicalSubtitlePath(entry.path);
+  for (final candidate in await localSubtitleCandidates(path)) {
+    final canonical = candidate.path;
     if (!tracks.any((t) => t['path'] == canonical))
       tracks.add({
         'id': canonical,

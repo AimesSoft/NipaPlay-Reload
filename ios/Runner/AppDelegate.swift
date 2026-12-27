@@ -98,6 +98,7 @@ private final class NipaNetworkPathMonitor {
     _ = NipaNetworkPathMonitor(messenger: messenger)
     NipaKeychain.register(with: messenger)
     NipaMeshBonjour.register(with: messenger)
+    FontFolderPicker.register(with: messenger) { Self.flutterViewController }
 
     #if DEBUG || NIPAPLAY_NEXT_PROFILE
     let nextDevChannel = FlutterMethodChannel(

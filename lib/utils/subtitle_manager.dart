@@ -13,8 +13,22 @@ import 'package:nipaplay/services/remote_subtitle_service.dart';
 import 'package:nipaplay/services/subtitle_service.dart';
 import 'package:nipaplay/services/emby_track_application.dart' as emby_tracks;
 import 'package:nipaplay/utils/media_source_utils.dart';
+import 'package:nipaplay/constants/settings_keys.dart';
+import 'package:nipaplay/l10n/app_locale_utils.dart';
+import 'package:nipaplay/utils/local_subtitle_candidates.dart';
 import 'package:nipaplay/utils/subtitle_file_utils.dart';
 import 'package:nipaplay/utils/subtitle_language_utils.dart';
+
+class _CachedSubtitle {
+  _CachedSubtitle(this.stat, this.entries);
+
+  final FileStat stat;
+  final List<SubtitleEntry> entries;
+  late final timeline = SubtitleTimelineIndex(entries);
+
+  bool matches(FileStat other) =>
+      stat.size == other.size && stat.modified == other.modified;
+}
 
 /// 字幕管理器类，负责处理与字幕相关的所有功能
 class SubtitleManager extends ChangeNotifier {
@@ -37,14 +51,25 @@ class SubtitleManager extends ChangeNotifier {
   String? _currentVideoPath;
   String? _currentExternalSubtitlePath;
   final Map<String, Map<String, dynamic>> _subtitleTrackInfo = {};
-  final Map<String, List<dynamic>> _subtitleCache = {};
-  final Expando<SubtitleTimelineIndex> _subtitleIndexes = Expando();
-
-  /// 缓存指纹：path -> "size:mtime"，用于检测字幕文件内容变化
-  final Map<String, String> _subtitleCacheFingerprint = {};
+  static const _maxCachedSubtitles = 8;
+  final _subtitleCache = <String, _CachedSubtitle>{};
+  final _subtitlePreloads = <String, Future<void>>{};
+  bool _disposed = false;
   int _subtitleLoadToken = 0;
   Future<void> _pendingExternalSubtitleLoad = Future<void>.value();
   Future<void>? _pendingNativeSubtitleDetach;
+  Future<void> _pendingSubtitleCandidates = Future<void>.value();
+  Future<void> _pendingRemoteFonts = Future<void>.value();
+  final _externalTracksRevision = ValueNotifier<int>(0);
+
+  /// Menus subscribe without replacing the player's activation callback.
+  Listenable get externalTracksChanged => _externalTracksRevision;
+
+  @visibleForTesting
+  Future<void> get pendingSubtitleCandidates => _pendingSubtitleCandidates;
+
+  @visibleForTesting
+  Future<void> get pendingRemoteFonts => _pendingRemoteFonts;
 
   // 视频-字幕路径映射的持久化存储键
   static const String _videoSubtitleMapKey = 'video_subtitle_map';
@@ -65,8 +90,16 @@ class SubtitleManager extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    _subtitlePreloads.clear();
+    _subtitleCache.clear();
     ++_subtitleLoadToken;
     _pendingNativeSubtitleDetach = null;
+    _currentVideoPath = null;
+    onExternalSubtitleAutoLoaded = null;
+    onExternalSubtitleActivationChanged = null;
+    nextSubtitleLoader = null;
+    _externalTracksRevision.dispose();
     super.dispose();
   }
 
@@ -85,8 +118,10 @@ class SubtitleManager extends ChangeNotifier {
 
   // 设置当前视频路径
   void setCurrentVideoPath(String? path) {
-    if (_currentVideoPath != path) ++_subtitleLoadToken;
+    if (_disposed || _currentVideoPath == path) return;
+    ++_subtitleLoadToken;
     _currentVideoPath = path;
+    _externalTracksRevision.value++;
   }
 
   // 更新字幕轨道信息
@@ -291,48 +326,56 @@ class SubtitleManager extends ChangeNotifier {
   }
 
   // 获取已缓存的字幕内容
-  List<dynamic>? getCachedSubtitle(String path) {
-    return _subtitleCache[path];
+  Future<List<SubtitleEntry>?> loadSubtitleEntries(String path) async {
+    await preloadSubtitleFile(path);
+    return getCachedSubtitle(path);
+  }
+
+  List<SubtitleEntry>? getCachedSubtitle(String path) {
+    return _subtitleCache[path]?.entries;
   }
 
   // 保存视频与字幕路径的映射
-  Future<void> saveVideoSubtitleMapping(
+  Future<void> saveVideoSubtitleMapping(String videoPath, String subtitlePath) =>
+      _updateVideoSubtitleMapping(videoPath, subtitlePath);
+
+  Future<void> _updateVideoSubtitleMapping(
     String videoPath,
-    String subtitlePath,
-  ) async {
+    String? subtitlePath, {
+    String? onlyIfSelected,
+  }) async {
     try {
+      final key = RemoteSubtitleService.instance.videoPreferenceKey(videoPath);
       final prefs = await SharedPreferences.getInstance();
-      final mappingJson = prefs.getString(_videoSubtitleMapKey) ?? '{}';
-      final Map<String, dynamic> mappingMap = Map<String, dynamic>.from(
-        json.decode(mappingJson),
-      );
-      mappingMap[videoPath] = subtitlePath;
-      await prefs.setString(_videoSubtitleMapKey, json.encode(mappingMap));
-      debugPrint(
-        'SubtitleManager: 保存视频字幕映射 - 视频: $videoPath, 字幕: $subtitlePath',
-      );
+      final raw = prefs.getString(_videoSubtitleMapKey) ?? '{}';
+      final mappings = jsonDecode(raw) as Map<String, dynamic>;
+      final previous = mappings[key];
+      if (onlyIfSelected != null && previous != onlyIfSelected) return;
+      if (previous == subtitlePath) return;
+      if (subtitlePath == null) {
+        mappings.remove(key);
+      } else {
+        mappings[key] = subtitlePath;
+      }
+      await prefs.setString(_videoSubtitleMapKey, jsonEncode(mappings));
     } catch (e) {
-      debugPrint('SubtitleManager: 保存视频字幕映射失败: $e');
+      debugPrint('SubtitleManager: 保存视频字幕映射失败: ${e.runtimeType}');
     }
   }
 
   // 获取视频对应的字幕路径
   Future<String?> getVideoSubtitlePath(String videoPath) async {
     try {
+      final key = RemoteSubtitleService.instance.videoPreferenceKey(videoPath);
       final prefs = await SharedPreferences.getInstance();
       final mappingJson = prefs.getString(_videoSubtitleMapKey) ?? '{}';
-      final Map<String, dynamic> mappingMap = Map<String, dynamic>.from(
-        json.decode(mappingJson),
-      );
-      final subtitlePath = mappingMap[videoPath] as String?;
-      debugPrint(
-        'SubtitleManager: 获取视频对应的字幕路径 - 视频: $videoPath, 字幕: $subtitlePath',
-      );
+      final mappings = jsonDecode(mappingJson) as Map<String, dynamic>;
+      final subtitlePath = mappings[key] as String?;
 
       // 检查字幕文件是否仍然存在
       if (subtitlePath != null && subtitlePath.isNotEmpty) {
         final subtitleFile = File(subtitlePath);
-        if (!subtitleFile.existsSync()) {
+        if (!await subtitleFile.exists()) {
           debugPrint('SubtitleManager: 记录的字幕文件不存在: $subtitlePath');
           return null;
         }
@@ -340,7 +383,7 @@ class SubtitleManager extends ChangeNotifier {
 
       return subtitlePath;
     } catch (e) {
-      debugPrint('SubtitleManager: 获取视频字幕映射失败: $e');
+      debugPrint('SubtitleManager: 获取视频字幕映射失败: ${e.runtimeType}');
       return null;
     }
   }
@@ -380,64 +423,73 @@ class SubtitleManager extends ChangeNotifier {
     }
   }
 
-  // 异步预加载字幕文件
-  Future<void> preloadSubtitleFile(String path) async {
+  // 选轨、字幕叠层和字幕列表可能同时请求同一条字幕，共用一次读盘和解析。
+  Future<void> preloadSubtitleFile(String path) {
+    if (_disposed || path.isEmpty) return Future<void>.value();
+    return _subtitlePreloads.putIfAbsent(
+      path,
+      () => _loadSubtitleFile(path).whenComplete(() {
+        _subtitlePreloads.remove(path);
+      }),
+    );
+  }
+
+  Future<void> _loadSubtitleFile(String path) async {
     try {
+      final extension = p.extension(path).toLowerCase();
+      if (!const {'.ass', '.ssa', '.srt', '.vtt', '.sub'}.contains(extension)) {
+        return;
+      }
       final file = File(path);
-      if (!await file.exists()) return;
-      // 缓存指纹：文件大小+修改时间，字幕文件变化后强制重新解析
       final stat = await file.stat();
-      final fingerprint =
-          '${stat.size}:${stat.modified.millisecondsSinceEpoch}';
-      if (_subtitleCache.containsKey(path)) {
-        if (_subtitleCacheFingerprint[path] == fingerprint) {
-          return;
-        }
-        _subtitleCache.remove(path);
-        debugPrint('SubtitleManager: 字幕文件已变化($path)，强制重新解析');
+      if (_disposed) return;
+      final cached = _subtitleCache.remove(path);
+      if (stat.type != FileSystemEntityType.file) return;
+      if (cached != null && cached.matches(stat)) {
+        _subtitleCache[path] = cached;
+        return;
       }
-      {
-        // 仅对文本字幕进行预解析，图像字幕(.sup)与 VobSub 二进制(.sub 头部
-        // 为 MPEG-PS)直接交给播放器，不做文本级解析
-        final extension = p.extension(path).toLowerCase();
-        if (extension == '.ass' || extension == '.srt' || extension == '.ssa') {
-          final result = await SubtitleParser.parseSubtitleFile(
-            path,
-            allowUnknownFormat: true,
-          );
-          _subtitleCache[path] = result.entries;
-          _subtitleCacheFingerprint[path] = fingerprint;
-          notifyListeners();
-        } else if (extension == '.sup' || extension == '.idx') {
-          debugPrint('SubtitleManager: 检测到sup字幕，跳过文本解析');
-        } else if (extension == '.sub') {
-          // .sub 可能是 VobSub 二进制或 MicroDVD 文本：只读前 4 字节嗅探
-          // MPEG-PS 头，避免把 12MB 位图流整段读进 Dart 堆（恢复/切换
-          // 字幕时会重复调用，全量读取会让内存翻倍）。二进制结果也写入
-          // 缓存指纹，防止重复嗅探。
-          final raf = await file.open();
-          try {
-            final header = await raf.read(4);
-            if (SubtitleParser.hasMpegPsPackHeader(header)) {
-              _subtitleCache[path] = const [];
-              _subtitleCacheFingerprint[path] = fingerprint;
-              debugPrint('SubtitleManager: 检测到VobSub二进制字幕，跳过文本解析');
-              return;
-            }
-          } finally {
-            await raf.close();
+
+      // VobSub 和 MicroDVD 都使用 .sub。位图只探测文件头，避免读取整个视频流。
+      if (extension == '.sub') {
+        final raf = await file.open();
+        try {
+          if (SubtitleParser.hasMpegPsPackHeader(await raf.read(4))) {
+            _cacheSubtitle(path, _CachedSubtitle(stat, const []));
+            return;
           }
-          final result = await SubtitleParser.parseSubtitleFile(
-            path,
-            allowUnknownFormat: true,
-          );
-          _subtitleCache[path] = result.entries;
-          _subtitleCacheFingerprint[path] = fingerprint;
-          notifyListeners();
+        } finally {
+          await raf.close();
         }
       }
+      if (_disposed) return;
+      final result = await SubtitleParser.parseSubtitleFile(
+        path,
+        allowUnknownFormat: true,
+      );
+      if (_disposed) return;
+      _cacheSubtitle(path, _CachedSubtitle(stat, result.entries));
+      notifyListeners();
     } catch (e) {
       debugPrint('预加载字幕文件失败: $e');
+    }
+  }
+
+  void _cacheSubtitle(String path, _CachedSubtitle subtitle) {
+    if (_disposed) return;
+    _subtitleCache[path] = subtitle;
+    // 连播时释放较早的字幕和时轴索引。多字幕叠层正在使用的轨道不能被逐出。
+    if (_subtitleCache.length <= _maxCachedSubtitles) return;
+    final active = getActiveExternalSubtitlePath();
+    while (_subtitleCache.length > _maxCachedSubtitles) {
+      final oldest = _subtitleCache.keys
+          .where((key) =>
+              key != path &&
+              key != active &&
+              !_activeExternalSubtitlePaths.contains(key))
+          .firstOrNull;
+      if (oldest == null) break;
+      _subtitleCache.remove(oldest);
     }
   }
 
@@ -461,16 +513,6 @@ class SubtitleManager extends ChangeNotifier {
     debugPrint('SubtitleManager: 设置当前外部字幕路径: $path');
   }
 
-  String _getVideoHashKey(String videoPath) {
-    final file = File(videoPath);
-    if (file.existsSync()) {
-      final size = file.lengthSync();
-      final name = p.basename(videoPath);
-      return '$name-$size';
-    }
-    return sha1.convert(utf8.encode(videoPath)).toString();
-  }
-
   Future<void> _subtitlePersistence = Future<void>.value();
 
   Future<void> _persistExternalSubtitleSelection({
@@ -480,147 +522,59 @@ class SubtitleManager extends ChangeNotifier {
     String? displayName,
     bool registerOnly = false,
   }) {
-    final activePaths = Set<String>.from(_activeExternalSubtitlePaths);
-    final primaryPath = _currentExternalSubtitlePath;
-    return _subtitlePersistence = _subtitlePersistence.then((_) =>
-        _writeExternalSubtitleSelection(
-            videoPath: videoPath,
-            subtitlePath: subtitlePath,
-            isActive: isActive,
-            displayName: displayName,
-            registerOnly: registerOnly,
-            activePaths: activePaths,
-            primaryPath: primaryPath));
+    final row = <String, dynamic>{
+      'path': subtitlePath,
+      if (displayName != null) 'name': displayName,
+      'type': p.extension(subtitlePath).toLowerCase().replaceFirst('.', ''),
+      'addTime': DateTime.now().millisecondsSinceEpoch,
+      'isActive': isActive,
+    };
+    return _persistSubtitleRows(videoPath, [row], registerOnly: registerOnly);
   }
 
-  Future<void> _writeExternalSubtitleSelection({
-    required String videoPath,
-    required String subtitlePath,
-    required bool isActive,
+  Future<void> _persistSubtitleRows(
+    String videoPath,
+    List<Map<String, dynamic>> rows, {
     required bool registerOnly,
-    required Set<String> activePaths,
-    required String? primaryPath,
-    String? displayName,
-  }) async {
-    try {
-      if (subtitlePath.isEmpty) return;
-      if (!File(subtitlePath).existsSync()) return;
-
-      final prefs = await SharedPreferences.getInstance();
-      final videoHashKey = _getVideoHashKey(videoPath);
-      final subtitlesKey = 'external_subtitles_$videoHashKey';
-
-      final existingJson = prefs.getString(subtitlesKey);
-      final List<Map<String, dynamic>> subtitles = [];
-      if (existingJson != null && existingJson.isNotEmpty) {
-        try {
-          final decoded = json.decode(existingJson);
-          if (decoded is List) {
-            for (final item in decoded) {
-              if (item is Map) {
-                subtitles.add(Map<String, dynamic>.from(item));
-              }
-            }
-          }
-        } catch (_) {
-          // 忽略解析错误，回退为空列表
-        }
+  }) {
+    final active = registerOnly ? null : _activeExternalSubtitlePaths.toSet();
+    final primary = _currentExternalSubtitlePath;
+    return _subtitlePersistence = _subtitlePersistence.then((_) async {
+      final available = [
+        for (final row in rows)
+          if (File(row['path'] as String).existsSync()) row,
+      ];
+      if (available.isEmpty) return;
+      final saved = await SubtitleService().mergeExternalSubtitles(
+        videoPath,
+        available,
+        activePaths: active,
+        primaryPath: primary,
+        registerOnly: registerOnly,
+      );
+      if (saved && !_disposed && _currentVideoPath == videoPath) {
+        _externalTracksRevision.value++;
       }
-
-      final existingIndex =
-          subtitles.indexWhere((s) => s['path'] == subtitlePath);
-      final existing = existingIndex < 0
-          ? <String, dynamic>{}
-          : subtitles.removeAt(existingIndex);
-
-      // 旧版本持久化过的条目可能存的是哈希文件名（远程缓存路径），
-      // 用下载时登记的持久化注册表修正显示名（不依赖本次会话内存注册，
-      // iOS/Windows 冷启动首次读取也能归正）。
-      for (final s in subtitles) {
-        final entryPath = s['path']?.toString() ?? '';
-        if (entryPath.isEmpty) continue;
-        final entryName = s['name']?.toString() ?? '';
-        final isHashNamed = entryName.isEmpty ||
-            (entryName == p.basename(entryPath) &&
-                entryPath.contains('remote_subtitles'));
-        if (!isHashNamed) continue;
-        final registered = _pathDisplayNames[entryPath] ??
-            await RemoteSubtitleService.instance.lookupDisplayName(entryPath);
-        if (registered != null && registered.isNotEmpty) {
-          s['name'] = registered;
-        }
-      }
-
-      final entry = <String, dynamic>{
-        ...existing,
-        'path': subtitlePath,
-        'name': displayName ?? existing['name'] ?? p.basename(subtitlePath),
-        'type': p.extension(subtitlePath).toLowerCase().replaceFirst('.', ''),
-        'addTime': existing['addTime'] ?? DateTime.now().millisecondsSinceEpoch,
-        'isActive': registerOnly ? (existing['isActive'] ?? false) : isActive,
-      };
-      // Keep indices stable: menus may already be displaying this list.
-      if (existingIndex < 0) {
-        subtitles.add(entry);
-      } else {
-        subtitles.insert(existingIndex, entry);
-      }
-      if (!registerOnly) {
-        for (final item in subtitles) {
-          item['isActive'] = activePaths.contains(item['path']);
-        }
-      }
-      await prefs.setString(subtitlesKey, json.encode(subtitles));
-      final lastActiveKey = 'last_active_subtitle_$videoHashKey';
-      var activeIndex = subtitles
-          .indexWhere((s) => s['path'] == primaryPath && s['isActive'] == true);
-      if (activeIndex < 0)
-        activeIndex = subtitles.indexWhere((s) => s['isActive'] == true);
-      if (activeIndex >= 0) {
-        await prefs.setInt(lastActiveKey, activeIndex);
-      } else {
-        await prefs.remove(lastActiveKey);
-      }
-      // 此处直写 prefs 绕过了 SubtitleService 的内存缓存（Cupertino 面板
-      // 经缓存读取），失效它避免面板看到陈旧列表、按索引删错条目。
-      SubtitleService().clearCache(videoPath);
-    } catch (e) {
-      debugPrint('SubtitleManager: 持久化外部字幕选择失败: $e');
-    }
+    });
   }
 
-  /// 读取持久化 external_subtitles 列表中某条字幕的显示名。
-  /// 远程缓存落盘文件名是哈希，界面展示必须用当初登记的原文件名。
   Future<String?> _lookupPersistedDisplayName({
     required String videoPath,
     required String subtitlePath,
   }) async {
+    final registered =
+        await RemoteSubtitleService.instance.lookupDisplayName(subtitlePath);
+    if (registered != null) return registered;
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final videoHashKey = _getVideoHashKey(videoPath);
-      final raw = prefs.getString('external_subtitles_$videoHashKey');
-      if (raw != null && raw.isNotEmpty) {
-        final decoded = json.decode(raw);
-        if (decoded is List) {
-          for (final item in decoded) {
-            if (item is Map && item['path'] == subtitlePath) {
-              final name = item['name']?.toString();
-              if (name != null && name.isNotEmpty) return name;
-            }
-          }
-        }
-      }
+      final saved =
+          await SubtitleService().readExternalSubtitlePreferences(videoPath);
+      return saved.subtitles
+          .where((row) => row['path'] == subtitlePath)
+          .firstOrNull?['name'] as String?;
     } catch (e) {
       debugPrint('SubtitleManager: 读取字幕显示名失败: $e');
+      return null;
     }
-    // external_subtitles 里没有（或仍是哈希名）：查远程字幕下载时登记的
-    // 持久化注册表（跨进程/跨平台可用，不依赖本次会话的内存注册）。
-    try {
-      final registered =
-          await RemoteSubtitleService.instance.lookupDisplayName(subtitlePath);
-      if (registered != null) return registered;
-    } catch (_) {}
-    return null;
   }
 
   bool get hasActiveNativeExternalSubtitle {
@@ -726,7 +680,6 @@ class SubtitleManager extends ChangeNotifier {
       // 如果字幕文件存在
       if (path.isNotEmpty && File(path).existsSync()) {
         final shouldRenderInApp = _shouldRenderExternalSubtitleInApp(path);
-        final shouldFixEncoding = _shouldFixExternalSubtitleEncoding();
         if (shouldRenderInApp &&
             !preserveStack &&
             hasActiveNativeExternalSubtitle) {
@@ -736,25 +689,10 @@ class SubtitleManager extends ChangeNotifier {
         _currentExternalSubtitlePath = path;
         if (shouldRenderInApp) {
           _activateAppRenderedExternalSubtitle(path);
-        } else if (!shouldFixEncoding) {
-          // 设置外部字幕文件
-          _loadExternalSubtitleIntoPlayer(
-            path,
-            loadToken,
-            previousSubtitleTrackSignatures: previousSubtitleTrackSignatures,
-          );
         } else {
-          // 对 MDK / Media Kit 预处理字幕编码，避免 UTF-16 直接喂给内核导致崩溃
-          unawaited(
-            _pendingExternalSubtitleLoad = _loadExternalSubtitleWithEncodingFix(
-              path,
-              loadToken,
-              previousSubtitleTrackSignatures: previousSubtitleTrackSignatures,
-            ),
-          );
+          _attachNativeSubtitle(path, loadToken, previousSubtitleTrackSignatures);
         }
 
-        // 字体预取后的 ASS 重载不应丢掉已叠加的 SRT/VTT。
         if (!preserveStack) _activeExternalSubtitlePaths.clear();
         if (!shouldRenderInApp) {
           _activeExternalSubtitlePaths.removeWhere((other) =>
@@ -773,8 +711,7 @@ class SubtitleManager extends ChangeNotifier {
           'isManualSet': isManualSetting, // 添加是否手动设置的标记
         });
 
-        // 预加载字幕文件
-        preloadSubtitleFile(path);
+        if (!shouldRenderInApp) unawaited(preloadSubtitleFile(path));
 
         // 如果是手动设置的或者是视频首次使用外部字幕，保存映射关系
         if (isManualSetting && _currentVideoPath != null) {
@@ -875,8 +812,15 @@ class SubtitleManager extends ChangeNotifier {
     });
     final videoPath = _currentVideoPath;
     if (videoPath != null) {
-      unawaited(_persistExternalSubtitleSelection(
-          videoPath: videoPath, subtitlePath: path, isActive: false));
+      _subtitlePersistence = _persistExternalSubtitleSelection(
+        videoPath: videoPath,
+        subtitlePath: path,
+        isActive: false,
+      ).then((_) => _updateVideoSubtitleMapping(
+            videoPath,
+            primary,
+            onlyIfSelected: path,
+          ));
     }
     onSubtitleTrackChanged();
     notifyListeners();
@@ -928,14 +872,17 @@ class SubtitleManager extends ChangeNotifier {
         'isActive': true,
         'isManualSet': true,
       });
-      if (_currentVideoPath != null) {
+      final video = _currentVideoPath;
+      if (video != null) {
         await _persistExternalSubtitleSelection(
-            videoPath: _currentVideoPath!,
+            videoPath: video,
             subtitlePath: path,
             isActive: true,
             displayName: displayName ?? displayNameForPath(path));
-        await saveVideoSubtitleMapping(_currentVideoPath!, primary);
+        if (loadToken != _subtitleLoadToken || _currentVideoPath != video) return;
+        await saveVideoSubtitleMapping(video, primary);
       }
+      if (loadToken != _subtitleLoadToken || _disposed) return;
       onSubtitleTrackChanged();
       notifyListeners();
     } else {
@@ -1026,7 +973,7 @@ class SubtitleManager extends ChangeNotifier {
   }
 
   void _activateAppRenderedExternalSubtitle(String path) {
-    unawaited(preloadSubtitleFile(path));
+    _pendingExternalSubtitleLoad = preloadSubtitleFile(path);
     debugPrint('SubtitleManager: 使用应用内叠层渲染外挂字幕: $path');
   }
 
@@ -1069,7 +1016,13 @@ class SubtitleManager extends ChangeNotifier {
         _subtitlePersistence = _subtitlePersistence.then((_) async {
           final service = SubtitleService();
           await service.setExternalSubtitleActive(videoPath, -1, false);
-          await service.saveLastActiveSubtitleIndex(videoPath, -1);
+          if (current != null) {
+            await _updateVideoSubtitleMapping(
+              videoPath,
+              null,
+              onlyIfSelected: current,
+            );
+          }
         });
       }
     } else {
@@ -1140,15 +1093,13 @@ class SubtitleManager extends ChangeNotifier {
   String _textAtPath(String path, int positionMs) {
     if (!_shouldRenderExternalSubtitleInApp(path)) return '';
 
-    final cachedEntries = _subtitleCache[path];
-    if (cachedEntries == null) {
+    final cached = _subtitleCache[path];
+    if (cached == null) {
       unawaited(preloadSubtitleFile(path));
       return '';
     }
 
-    final index = _subtitleIndexes[cachedEntries] ??=
-        SubtitleTimelineIndex(cachedEntries.whereType<SubtitleEntry>());
-    return index.textAt(positionMs);
+    return cached.timeline.textAt(positionMs);
   }
 
   List<String> _snapshotCurrentSubtitleTrackSignatures() {
@@ -1169,6 +1120,28 @@ class SubtitleManager extends ChangeNotifier {
     final title = track.title?.trim() ?? '';
     final language = track.language?.trim() ?? '';
     return '$title|$language';
+  }
+
+  void _attachNativeSubtitle(
+    String path,
+    int loadToken,
+    List<String>? previousTrackSignatures,
+  ) {
+    // MDK / Media Kit cannot reliably consume UTF-16 subtitles directly.
+    if (_shouldFixExternalSubtitleEncoding()) {
+      _pendingExternalSubtitleLoad = _loadExternalSubtitleWithEncodingFix(
+        path,
+        loadToken,
+        previousSubtitleTrackSignatures: previousTrackSignatures,
+      );
+    } else {
+      _pendingExternalSubtitleLoad = Future<void>.value();
+      _loadExternalSubtitleIntoPlayer(
+        path,
+        loadToken,
+        previousSubtitleTrackSignatures: previousTrackSignatures,
+      );
+    }
   }
 
   void _loadExternalSubtitleIntoPlayer(
@@ -1434,6 +1407,7 @@ class SubtitleManager extends ChangeNotifier {
   ) {
     if (format == SubtitleFormat.ass) return '.ass';
     if (format == SubtitleFormat.srt) return '.srt';
+    if (format == SubtitleFormat.vtt) return '.vtt';
     if (format == SubtitleFormat.subViewer) return '.sub';
     if (format == SubtitleFormat.microdvd) return '.sub';
     if (originalExtension.isNotEmpty) return originalExtension;
@@ -1483,7 +1457,19 @@ class SubtitleManager extends ChangeNotifier {
   }
 
   // 自动检测并加载同名字幕文件
-  Future<void> autoDetectAndLoadSubtitle(String videoPath) async {
+  // Text overlays have a real completion signal. The native ASS and bitmap
+  // paths still need to allow the decoder to attach and publish its tracks.
+  Future<void> _awaitAutoLoad(String path) =>
+      _shouldRenderExternalSubtitleInApp(path)
+          ? _pendingExternalSubtitleLoad
+          : Future<void>.delayed(_autoLoadStateSettleDelay);
+
+  /// Playback only needs the selected track to be ready. Explicit refreshes
+  /// may also wait for all matching alternatives to appear in the menu.
+  Future<void> autoDetectAndLoadSubtitle(
+    String videoPath, {
+    bool waitForCandidates = true,
+  }) async {
     if (kIsWeb) {
       debugPrint('SubtitleManager: Web平台跳过自动检测字幕文件');
       return;
@@ -1497,8 +1483,36 @@ class SubtitleManager extends ChangeNotifier {
     if (!isCurrent()) return;
     final nextLoader = nextSubtitleLoader;
     if (nextLoader != null && await nextLoader(videoPath)) return;
+    if (!isCurrent()) return;
+
+    final remote =
+        RemoteSubtitleService.instance.isPotentialRemoteVideoPath(videoPath);
+    late final SubtitleLanguagePreference language;
+    Future<List<LocalSubtitleCandidate>> nearby() async {
+      if (remote || !await File(videoPath).exists() || !isCurrent()) {
+        return const [];
+      }
+      try {
+        return await localSubtitleCandidates(videoPath);
+      } on FileSystemException catch (e) {
+        debugPrint('SubtitleManager: 目录搜索错误: $e');
+        return const [];
+      }
+    }
+
+    // A saved bitmap can need a replacement and menu entries from the
+    // same listing. Defer the lookup until after loading a saved text track.
+    Future<List<LocalSubtitleCandidate>>? pending;
+    Future<List<LocalSubtitleCandidate>> local() => pending ??= nearby();
+
     try {
       debugPrint('SubtitleManager: 自动检测字幕文件...');
+      final prefs = await SharedPreferences.getInstance();
+      final mode = prefs.get(SettingsKeys.appLanguageMode);
+      language = SubtitleLanguagePreference(
+        traditional: AppLocaleUtils.prefersTraditionalChinese(
+            mode is String ? mode : 'auto'),
+      );
 
       // 首先检查是否有保存的字幕路径
       String? savedSubtitlePath = await getVideoSubtitlePath(videoPath);
@@ -1512,14 +1526,13 @@ class SubtitleManager extends ChangeNotifier {
 
         // 用户要求：VobSub（.sub/.idx）不作为自动恢复的主字幕——位图字幕
         // 内存重、日文为主。保存的映射是 sub/idx 时改选候选中的文本字幕
-        // （SC/简中优先，TC 次选），sub/idx 转为叠挂候选。
+        // 优先选择与界面简繁偏好一致的文字字幕，保留位图字幕供手动选择。
         final savedExt = p.extension(savedSubtitlePath).toLowerCase();
         if (isVobSubBinaryFile(savedSubtitlePath) || savedExt == '.idx') {
           debugPrint('SubtitleManager: 保存的字幕是 VobSub($savedExt)，改选文本字幕为主');
-          final replacement = _pickTextSubtitleReplacement(
-            videoPath: videoPath,
-            excludePath: savedSubtitlePath,
-          );
+          final candidates = await local();
+          if (!isCurrent()) return;
+          final replacement = _preferredLocalText(candidates, language)?.path;
           if (replacement != null) {
             debugPrint('SubtitleManager: VobSub 主字幕替换为: $replacement');
             saveVideoSubtitleMapping(videoPath, replacement);
@@ -1531,12 +1544,14 @@ class SubtitleManager extends ChangeNotifier {
 
         // 检查字幕文件是否存在
         final subtitleFile = File(savedSubtitlePath);
-        if (subtitleFile.existsSync() &&
+        if (await subtitleFile.exists() &&
             isVobSubPairComplete(savedSubtitlePath)) {
           debugPrint('SubtitleManager: 加载上次使用的外部字幕: $savedSubtitlePath');
 
           // 等待一段时间确保播放器准备好
-          await Future.delayed(_autoLoadPlayerReadyDelay);
+          if (!_shouldRenderExternalSubtitleInApp(savedSubtitlePath)) {
+            await Future<void>.delayed(_autoLoadPlayerReadyDelay);
+          }
 
           if (!isCurrent()) return;
           // 设置外部字幕（标记为手动设置，因为这是用户曾经手动选择过的）
@@ -1545,19 +1560,33 @@ class SubtitleManager extends ChangeNotifier {
           detectionToken = _subtitleLoadToken;
 
           // Restore the menu choices without activating additional subtitles.
-          await _registerRemainingSubtitlesAfterRestore(
-            videoPath: videoPath,
-            savedSubtitlePath: savedSubtitlePath,
-          );
+          if (remote) {
+            final alternatives = _pendingSubtitleCandidates =
+                _registerRemoteCandidates(videoPath, savedSubtitlePath);
+            if (waitForCandidates) await alternatives;
+          } else {
+            final candidates = await local();
+            if (!isCurrent()) return;
+            await _registerLocalCandidates(candidates, savedSubtitlePath);
+          }
 
           // 设置完成后强制刷新状态
-          await Future.delayed(_autoLoadStateSettleDelay);
+          if (!isCurrent()) return;
+          await _awaitAutoLoad(savedSubtitlePath);
+          await _subtitlePersistence;
 
           if (!isCurrent()) return;
           // 触发自动加载字幕回调
           if (onExternalSubtitleAutoLoaded != null) {
             final fileName = p.basename(savedSubtitlePath);
             onExternalSubtitleAutoLoaded!(savedSubtitlePath, fileName);
+          }
+
+          if (remote && p.basename(p.dirname(savedSubtitlePath)) == 'remote_subtitles' &&
+              isCurrent()) {
+            _pendingRemoteFonts = _applyRemoteSubtitleFonts(
+              videoPath, savedSubtitlePath, _pendingSubtitleCandidates,
+            );
           }
 
           return;
@@ -1567,19 +1596,10 @@ class SubtitleManager extends ChangeNotifier {
       }
 
       // 远程媒体库字幕（含弹弹play远程流）
-      if (!kIsWeb &&
-          RemoteSubtitleService.instance.isPotentialRemoteVideoPath(
-            videoPath,
-          )) {
+      if (remote) {
         try {
-          if (kDebugMode)
-            debugPrint(
-                '[FONT_DEBUG] autoDetectAndLoadSubtitle: 检测到远程视频路径: $videoPath');
           final candidates = await RemoteSubtitleService.instance
               .listCandidatesForVideo(videoPath);
-          if (kDebugMode)
-            debugPrint(
-                '[FONT_DEBUG] listCandidatesForVideo 返回 ${candidates.length} 个字幕候选');
           if (candidates.isNotEmpty) {
             final resolvedMatchPath = RemoteSubtitleService.instance
                 .resolveVideoPathForMatching(videoPath);
@@ -1590,62 +1610,40 @@ class SubtitleManager extends ChangeNotifier {
                 .where((c) => _remoteCandidateMatchesVideo(matchPath, c))
                 .toList();
             if (matching.isEmpty) return;
-            final selected = _pickRemoteSubtitleCandidate(matching, matchPath);
-            if (kDebugMode)
-              debugPrint(
-                  '[FONT_DEBUG] 选中字幕: ${selected.name}, extension=${selected.extension}');
+            final selected =
+                _pickRemoteSubtitleCandidate(matching, matchPath, language);
             final cachedPath =
                 await RemoteSubtitleService.instance.ensureSubtitleCached(
               selected,
               allCandidates: candidates,
             );
-            if (kDebugMode) debugPrint('[FONT_DEBUG] 字幕已缓存: $cachedPath');
-
-            // 渐进式加载：先立即加载字幕（可能使用备用字体），再后台下载远程字体
-            // 字体下载完成后重新加载字幕，使 libass 使用正确字体渲染
-            if (kDebugMode) debugPrint('[FONT_DEBUG] 立即加载字幕，后台预取远程字体...');
-
-            // 等待一段时间确保播放器准备好
-            await Future.delayed(_autoLoadPlayerReadyDelay);
+            if (!_shouldRenderExternalSubtitleInApp(cachedPath)) {
+              await Future<void>.delayed(_autoLoadPlayerReadyDelay);
+            }
 
             // 设置外部字幕（不标记为手动设置，因为是自动检测的）
             if (!isCurrent()) return;
             setExternalSubtitle(cachedPath,
                 isManualSetting: false, displayName: selected.name);
             detectionToken = _subtitleLoadToken;
-            await _persistExternalSubtitleSelection(
-              videoPath: videoPath,
-              subtitlePath: cachedPath,
-              isActive: true,
-              displayName: selected.name,
+            await Future.wait([
+              _subtitlePersistence,
+              saveVideoSubtitleMapping(videoPath, cachedPath),
+            ]);
+            if (!isCurrent()) return;
+
+            final alternatives = _pendingSubtitleCandidates =
+                _registerRemoteCandidates(
+              videoPath,
+              cachedPath,
+              known: candidates,
+              selected: selected,
             );
-
-            // 保存这个自动找到的字幕路径，下次可以直接使用
-            saveVideoSubtitleMapping(videoPath, cachedPath);
-
-            // Register same-video alternatives without changing playback.
-            final registeredPaths = <String>{cachedPath};
-            for (final other in matching) {
-              if (!isCurrent()) return;
-              if (identical(other, selected)) continue;
-              try {
-                final otherPath =
-                    await RemoteSubtitleService.instance.ensureSubtitleCached(
-                  other,
-                  allCandidates: candidates,
-                );
-                if (!isCurrent()) return;
-                if (!registeredPaths.add(otherPath)) continue;
-                await registerExternalSubtitleCandidate(otherPath,
-                    displayName: other.name);
-                debugPrint('SubtitleManager: 登记候选字幕 ${other.name}');
-              } catch (e) {
-                debugPrint('SubtitleManager: 登记候选字幕 ${other.name} 失败: $e');
-              }
-            }
+            if (waitForCandidates) await alternatives;
 
             // 设置完成后强制刷新状态
-            await Future.delayed(_autoLoadStateSettleDelay);
+            if (!isCurrent()) return;
+            await _awaitAutoLoad(cachedPath);
 
             if (!isCurrent()) return;
             // 触发自动加载字幕回调
@@ -1653,36 +1651,11 @@ class SubtitleManager extends ChangeNotifier {
               onExternalSubtitleAutoLoaded!(cachedPath, selected.name);
             }
 
-            // 后台下载远程字体，完成后重新加载字幕使字体生效
-            _prefetchRemoteFontsForSubtitle(videoPath, cachedPath).then((_) {
-              // 只有 ASS/SSA 需要重新交给内核加载字体。异步完成时视频或
-              // 字幕选择可能已变，不能恢复旧字幕，也不能清除已叠加的字幕。
-              final extension = p.extension(cachedPath).toLowerCase();
-              if (extension != '.ass' && extension != '.ssa') {
-                return;
-              }
-              if (_currentVideoPath != videoPath ||
-                  _shouldRenderExternalSubtitleInApp(cachedPath) ||
-                  !_activeExternalSubtitlePaths.contains(cachedPath) ||
-                  _activeExternalSubtitlePaths.any((path) =>
-                      path != cachedPath &&
-                      !_shouldRenderExternalSubtitleInApp(path))) {
-                return;
-              }
-              if (kDebugMode) {
-                debugPrint('[FONT_DEBUG] 远程字体预取完成，重新加载字幕以应用字体');
-              }
-              setExternalSubtitle(
-                cachedPath,
-                isManualSetting: false,
-                displayName: selected.name,
-                preserveStack: true,
+            if (isCurrent()) {
+              _pendingRemoteFonts = _applyRemoteSubtitleFonts(
+                videoPath, cachedPath, alternatives,
               );
-            }).catchError((e) {
-              if (kDebugMode) {
-                debugPrint('[FONT_DEBUG] 远程字体预取失败（字幕仍可用备用字体）: $e');
-              }
-            });
+            }
 
             return;
           } else {
@@ -1706,335 +1679,142 @@ class SubtitleManager extends ChangeNotifier {
       // 需求：即使存在内嵌字幕，也应优先尝试自动加载外挂字幕。
 
       if (!isCurrent()) return;
-      // 检查视频文件是否存在
-      final videoFile = File(videoPath);
-      if (!videoFile.existsSync()) {
-        debugPrint('SubtitleManager: 视频文件不存在，无法检测字幕');
-        return;
-      }
-
-      // 以下是正常的字幕检测和加载过程
-
-      // 获取视频文件目录和文件名（不含扩展名）
-      final videoDir = videoFile.parent.path;
-      final videoName = p.basenameWithoutExtension(videoPath);
-
-      // 从视频文件名中提取数字（可能的集数）
-      final videoNumberMatch = RegExp(r'(\d+)').allMatches(videoName).toList();
-      List<String> videoNumbers = [];
-      if (videoNumberMatch.isNotEmpty) {
-        videoNumbers =
-            videoNumberMatch.map((match) => match.group(0)!).toList();
-        debugPrint('SubtitleManager: 从视频文件名中提取的数字: $videoNumbers');
-      }
-
-      // 提取最可能是集数的数字
-      String? episodeNumber;
-      if (videoNumbers.isNotEmpty) {
-        episodeNumber = pickLikelyEpisodeNumber(videoNumbers);
-        debugPrint('SubtitleManager: 提取的可能集数: $episodeNumber');
-      }
-
-      // 常见字幕文件扩展名按优先级排序
-      final subtitleExts = subtitleExtensionMatchScore.keys.toList();
-
-      // 扫描所有同集候选，统一选主字幕并登记其余选项。
-      // 收集目录内候选，再根据视频名称与集数过滤。
-      final videoDirectory = Directory(videoDir);
-      if (videoDirectory.existsSync()) {
-        try {
-          final files = videoDirectory.listSync();
-
-          // 收集所有字幕文件
-          List<File> subtitleFiles = [];
-          for (final file in files) {
-            if (file is File) {
-              final ext = p.extension(file.path).toLowerCase();
-              if (subtitleExts.contains(ext) &&
-                  isVobSubPairComplete(file.path)) {
-                subtitleFiles.add(file);
-              }
-            }
-          }
-
-          if (subtitleFiles.isEmpty) {
-            debugPrint('SubtitleManager: 目录中没有找到任何字幕文件');
-            return;
-          }
-
-          await _autoLoadLocalSubtitleGroup(
-            videoPath: videoPath,
-            subtitleFiles: subtitleFiles,
-            videoName: videoName,
-            videoNumbers: videoNumbers,
-            episodeNumber: episodeNumber,
-            requireReliableMatch: true,
-          );
-          return;
-        } catch (e) {
-          debugPrint('SubtitleManager: 目录搜索错误: $e');
-        }
-      }
-
-      debugPrint('SubtitleManager: 未找到匹配的字幕文件');
+      final candidates = await local();
+      if (!isCurrent() || candidates.isEmpty) return;
+      await _autoLoadLocalSubtitleGroup(videoPath, candidates, language);
     } catch (e) {
       debugPrint('SubtitleManager: 自动检测字幕文件失败: $e');
     }
   }
 
+  LocalSubtitleCandidate? _preferredLocalText(
+    List<LocalSubtitleCandidate> candidates,
+    SubtitleLanguagePreference preference,
+  ) {
+    LocalSubtitleCandidate? best;
+    int? high;
+    for (final item in candidates) {
+      if (item.score < minReliableLocalSubtitleMatchScore) continue;
+      final extension = p.extension(item.path).toLowerCase();
+      if (extension == '.idx' || extension == '.sup') continue;
+      final language = subtitleLanguage(p.basename(item.path));
+      final score = item.score + preference.score(language);
+      if (high == null || score > high) {
+        best = item;
+        high = score;
+      }
+    }
+    return best;
+  }
+
   /// 本地自动加载最佳一条，其余匹配候选保存在菜单中供手动选择。
-  Future<void> _autoLoadLocalSubtitleGroup({
-    required String videoPath,
-    required List<File> subtitleFiles,
-    required String videoName,
-    required List<String> videoNumbers,
-    String? episodeNumber,
-    bool requireReliableMatch = false,
-  }) async {
+  Future<void> _autoLoadLocalSubtitleGroup(
+    String videoPath,
+    List<LocalSubtitleCandidate> scored,
+    SubtitleLanguagePreference language,
+  ) async {
     final detectionToken = _subtitleLoadToken;
     bool isCurrent() =>
         _currentVideoPath == videoPath && detectionToken == _subtitleLoadToken;
-    subtitleFiles = subtitleFiles
-        .where((file) => subtitleMatchesVideo(
-            videoName, p.basenameWithoutExtension(file.path)))
-        .map((file) => canonicalSubtitlePath(file.path))
-        .toSet()
-        .map(File.new)
-        .toList();
-    if (subtitleFiles.isEmpty || !isCurrent()) return;
-    final scored = subtitleFiles.map((file) {
-      final subtitleName = p.basenameWithoutExtension(file.path);
-      final extension = p.extension(file.path).toLowerCase();
-      final score = computeLocalSubtitleMatchScore(
-        videoName: videoName,
-        subtitleName: subtitleName,
-        extension: extension,
-        videoNumbers: videoNumbers,
-        episodeNumber: episodeNumber,
-      );
-      return (file: file, score: score);
-    }).toList()
-      ..sort((a, b) {
-        final scoreCompare = b.score.compareTo(a.score);
-        if (scoreCompare != 0) return scoreCompare;
-        return a.file.path.compareTo(b.file.path);
-      });
-
-    for (final candidate in scored) {
-      debugPrint(
-        'SubtitleManager: 本地字幕候选 ${candidate.file.path} 得分: ${candidate.score}',
-      );
-    }
-
-    var best = scored.first;
-    if (requireReliableMatch &&
-        best.score < minReliableLocalSubtitleMatchScore) {
+    final best = _preferredLocalText(scored, language) ?? scored.first;
+    if (best.score < minReliableLocalSubtitleMatchScore) {
       debugPrint('SubtitleManager: 没有找到足够可靠的本地字幕匹配结果');
       return;
     }
 
     // 等待一段时间确保播放器准备好
-    await Future.delayed(_autoLoadPlayerReadyDelay);
+    if (!_shouldRenderExternalSubtitleInApp(best.path)) {
+      await Future<void>.delayed(_autoLoadPlayerReadyDelay);
+    }
 
     if (!isCurrent()) return;
     // 设置外部字幕（不标记为手动设置，因为是自动检测的）
-    setExternalSubtitle(best.file.path, isManualSetting: false);
+    setExternalSubtitle(best.path, isManualSetting: false);
     final activeToken = _subtitleLoadToken;
 
-    // 保存这个自动找到的字幕路径，下次可以直接使用
-    saveVideoSubtitleMapping(videoPath, best.file.path);
+    // setExternalSubtitle has already queued the active track selection.
+    await Future.wait([
+      _subtitlePersistence,
+      saveVideoSubtitleMapping(videoPath, best.path),
+    ]);
 
-    // 写入 external_subtitles 列表，让字幕轨道菜单能看到
-    await _persistExternalSubtitleSelection(
-      videoPath: videoPath,
-      subtitlePath: best.file.path,
-      isActive: true,
-    );
-
-    // Available candidates never enter the active display stack automatically.
-    for (final candidate in scored.skip(1)) {
-      try {
-        if (_currentVideoPath != videoPath || activeToken != _subtitleLoadToken)
-          return;
-        await registerExternalSubtitleCandidate(candidate.file.path,
-            displayName: p.basename(candidate.file.path));
-        debugPrint(
-            'SubtitleManager: 登记候选字幕 ${p.basename(candidate.file.path)}');
-      } catch (e) {
-        debugPrint(
-            'SubtitleManager: 登记候选字幕 ${p.basename(candidate.file.path)} 失败: $e');
-      }
+    if (_currentVideoPath != videoPath || activeToken != _subtitleLoadToken) {
+      return;
     }
+    await _registerLocalCandidates(scored, best.path);
 
     // 设置完成后强制刷新状态
-    await Future.delayed(_autoLoadStateSettleDelay);
+    if (_currentVideoPath != videoPath || activeToken != _subtitleLoadToken) {
+      return;
+    }
+    await _awaitAutoLoad(best.path);
 
     if (_currentVideoPath != videoPath || activeToken != _subtitleLoadToken)
       return;
     // 触发自动加载字幕回调
     if (onExternalSubtitleAutoLoaded != null) {
-      final fileName = p.basename(best.file.path);
-      onExternalSubtitleAutoLoaded!(best.file.path, fileName);
+      final fileName = p.basename(best.path);
+      onExternalSubtitleAutoLoaded!(best.path, fileName);
     }
   }
 
-  /// 保存的映射是 VobSub（.sub/.idx）时的主字幕替换：在视频目录中按现有
-  /// 评分挑一条文本字幕（SC/简中优先，TC 次选），排除 VobSub 自身。
-  String? _pickTextSubtitleReplacement({
-    required String videoPath,
-    required String excludePath,
-  }) {
-    if (kIsWeb) return null;
-    try {
-      final videoFile = File(videoPath);
-      if (!videoFile.existsSync()) return null;
-      final videoDir = videoFile.parent.path;
-      final videoName = p.basenameWithoutExtension(videoPath);
-      final subtitleExts = subtitleExtensionMatchScore.keys
-          .toList()
-          .where((ext) => ext != '.sup' && ext != '.idx')
-          .toList();
-
-      final files = <File>{};
-      // 同名精确匹配优先入集
-      for (final ext in subtitleExts) {
-        final potentialPath = p.join(videoDir, '$videoName$ext');
-        if (File(potentialPath).existsSync()) {
-          files.add(File(potentialPath));
-        }
-      }
-      // 目录模糊匹配
-      for (final entity in Directory(videoDir).listSync()) {
-        if (entity is! File) continue;
-        final ext = p.extension(entity.path).toLowerCase();
-        if (subtitleExts.contains(ext)) {
-          files.add(entity);
-        }
-      }
-      if (files.isEmpty) return null;
-
-      final videoNumberMatch = RegExp(r'(\d+)').allMatches(videoName).toList();
-      final videoNumbers =
-          videoNumberMatch.map((match) => match.group(0)!).toList();
-      final episodeNumber = videoNumbers.isNotEmpty
-          ? pickLikelyEpisodeNumber(videoNumbers)
-          : null;
-
-      String? bestPath;
-      int bestScore = -0x7fffffff;
-      for (final file in files) {
-        if (p.normalize(file.path) == p.normalize(excludePath)) continue;
-        if (isVobSubBinaryFile(file.path) ||
-            !subtitleMatchesVideo(
-                videoName, p.basenameWithoutExtension(file.path))) continue;
-        final score = computeLocalSubtitleMatchScore(
-          videoName: videoName,
-          subtitleName: p.basenameWithoutExtension(file.path),
-          extension: p.extension(file.path).toLowerCase(),
-          videoNumbers: videoNumbers,
-          episodeNumber: episodeNumber,
-        );
-        if (score > bestScore) {
-          bestScore = score;
-          bestPath = file.path;
-        }
-      }
-      return bestPath;
-    } catch (e) {
-      debugPrint('SubtitleManager: 挑选 VobSub 替换主字幕失败: $e');
-      return null;
+  Future<void> _registerLocalCandidates(
+    List<LocalSubtitleCandidate> candidates,
+    String active,
+  ) async {
+    final video = _currentVideoPath;
+    if (_disposed || video == null) return;
+    final rows = <Map<String, dynamic>>[];
+    for (final candidate in candidates) {
+      final path = candidate.path;
+      if (path == active || _activeExternalSubtitlePaths.contains(path)) continue;
+      // The directory index already validated and canonicalized VobSub pairs.
+      final name = p.basename(path);
+      registerPathDisplayName(path, name);
+      rows.add({
+        'path': path,
+        'name': name,
+        'type': p.extension(path).substring(1).toLowerCase(),
+        'addTime': DateTime.now().millisecondsSinceEpoch,
+        'isActive': false,
+      });
+    }
+    if (rows.isNotEmpty) {
+      await _persistSubtitleRows(video, rows, registerOnly: true);
     }
   }
 
-  /// Restore matching candidates to the menu while keeping the saved selection.
-  Future<void> _registerRemainingSubtitlesAfterRestore({
-    required String videoPath,
-    required String savedSubtitlePath,
+  Future<void> _registerRemoteCandidates(
+    String videoPath,
+    String active, {
+    List<RemoteSubtitleCandidate>? known,
+    RemoteSubtitleCandidate? selected,
   }) async {
-    if (kIsWeb) return;
     final token = _subtitleLoadToken;
     bool isCurrent() =>
         _currentVideoPath == videoPath && token == _subtitleLoadToken;
-    final candidates = <_StackCandidate>[];
-
+    final service = RemoteSubtitleService.instance;
     try {
-      if (RemoteSubtitleService.instance
-          .isPotentialRemoteVideoPath(videoPath)) {
-        final remote = await RemoteSubtitleService.instance
-            .listCandidatesForVideo(videoPath);
-        for (final other in remote) {
-          candidates.add(_StackCandidate(
-            path: null,
-            name: other.name,
-            remote: other,
-          ));
-        }
-      } else {
-        final videoFile = File(videoPath);
-        if (!videoFile.existsSync()) return;
-        final videoDir = videoFile.parent.path;
-        final subtitleExts = subtitleExtensionMatchScore.keys.toList();
-        final seen = <String>{};
-        for (final ext in subtitleExts) {
-          final potentialPath =
-              p.join(videoDir, '${p.basenameWithoutExtension(videoPath)}$ext');
-          if (File(potentialPath).existsSync() &&
-              isVobSubPairComplete(potentialPath) &&
-              seen.add(potentialPath.toLowerCase())) {
-            candidates.add(_StackCandidate(
-              path: potentialPath,
-              name: p.basename(potentialPath),
-            ));
-          }
-        }
-        final dirFiles = Directory(videoDir).listSync();
-        for (final entity in dirFiles) {
-          if (entity is! File) continue;
-          final ext = p.extension(entity.path).toLowerCase();
-          if (!subtitleExts.contains(ext)) continue;
-          if (!isVobSubPairComplete(entity.path)) continue;
-          if (seen.add(entity.path.toLowerCase())) {
-            candidates.add(_StackCandidate(
-              path: entity.path,
-              name: p.basename(entity.path),
-            ));
-          }
+      final candidates = known ?? await service.listCandidatesForVideo(videoPath);
+      final registered = {active, ..._activeExternalSubtitlePaths};
+      for (final candidate in candidates) {
+        if (!isCurrent()) return;
+        if (identical(candidate, selected) ||
+            !_remoteCandidateMatchesVideo(videoPath, candidate)) continue;
+        try {
+          final path = await service.ensureSubtitleCached(
+            candidate,
+            allCandidates: candidates,
+          );
+          if (!isCurrent()) return;
+          if (!registered.add(path)) continue;
+          await registerExternalSubtitleCandidate(path, displayName: candidate.name);
+        } catch (e) {
+          debugPrint('SubtitleManager: 恢复候选字幕 ${candidate.name} 失败: $e');
         }
       }
     } catch (e) {
       debugPrint('SubtitleManager: 恢复时收集字幕候选失败: $e');
-      return;
-    }
-
-    for (final candidate in candidates) {
-      try {
-        if (!isCurrent()) return;
-        if (candidate.remote != null
-            ? !_remoteCandidateMatchesVideo(videoPath, candidate.remote!)
-            : !_candidateMatchesVideo(videoPath, candidate.name)) continue;
-        String stackPath;
-        if (candidate.path != null) {
-          stackPath = canonicalSubtitlePath(candidate.path!);
-        } else {
-          stackPath = await RemoteSubtitleService.instance.ensureSubtitleCached(
-            candidate.remote!,
-            allCandidates: candidates
-                .map((c) => c.remote)
-                .whereType<RemoteSubtitleCandidate>()
-                .toList(),
-          );
-        }
-        if (_activeExternalSubtitlePaths.contains(stackPath) ||
-            stackPath == savedSubtitlePath) {
-          continue;
-        }
-        if (!isCurrent()) return;
-        await registerExternalSubtitleCandidate(stackPath,
-            displayName: candidate.name);
-        debugPrint('SubtitleManager: 恢复时登记候选字幕 ${candidate.name}');
-      } catch (e) {
-        debugPrint('SubtitleManager: 恢复候选字幕 ${candidate.name} 失败: $e');
-      }
     }
   }
 
@@ -2068,6 +1848,7 @@ class SubtitleManager extends ChangeNotifier {
   RemoteSubtitleCandidate _pickRemoteSubtitleCandidate(
     List<RemoteSubtitleCandidate> candidates,
     String videoPath,
+    SubtitleLanguagePreference preference,
   ) {
     String? baseName;
     try {
@@ -2083,12 +1864,16 @@ class SubtitleManager extends ChangeNotifier {
         '.ass' => 40,
         '.ssa' => 35,
         '.srt' => 30,
+        '.vtt' => 28,
         '.sub' => 25,
         '.sup' => 10,
         '.idx' => 20,
         _ => 0,
       };
 
+      if (ext != '.sup' && ext != '.idx' && ext != '.sub') {
+        score += preference.score(subtitleLanguage(candidate.name));
+      }
       if (baseName != null && baseName.isNotEmpty) {
         final lowerName = candidate.name.toLowerCase();
         if (lowerName.contains(baseName.toLowerCase())) {
@@ -2309,106 +2094,50 @@ class SubtitleManager extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 异步预取远程媒体库中的字体文件到本地 subtitle_fonts 缓存
-  /// 当远程 ASS/SSA 字幕被缓存后，从服务端下载所有关联的字体文件，
-  /// 并将 sub-fonts-dir 设置为 subtitle_fonts 目录，使 libass 渲染时能自动找到字体
-  Future<void> _prefetchRemoteFontsForSubtitle(
+  Future<void> _applyRemoteSubtitleFonts(
     String videoPath,
-    String cachedSubtitlePath,
+    String subtitlePath,
+    Future<void> alternatives,
   ) async {
-    if (kIsWeb) return;
+    final extension = p.extension(subtitlePath).toLowerCase();
+    if (kIsWeb ||
+        (extension != '.ass' && extension != '.ssa') ||
+        _shouldRenderExternalSubtitleInApp(subtitlePath)) return;
+    final token = _subtitleLoadToken;
+    bool isCurrent() =>
+        !_disposed &&
+        token == _subtitleLoadToken &&
+        videoPath == _currentVideoPath &&
+        _activeExternalSubtitlePaths.contains(subtitlePath);
+    if (!isCurrent()) return;
 
     try {
-      // 仅对 ASS/SSA 字幕检查字体引用
-      final ext = p.extension(cachedSubtitlePath).toLowerCase();
-      if (kDebugMode)
-        debugPrint(
-            '[FONT_DEBUG] _prefetchRemoteFontsForSubtitle: videoPath=$videoPath, subtitle=$cachedSubtitlePath, ext=$ext');
-      if (ext != '.ass' && ext != '.ssa') {
-        if (kDebugMode) debugPrint('[FONT_DEBUG] 非ASS/SSA字幕，跳过字体预取');
-        return;
+      final result = await RemoteSubtitleService.instance.cacheFontsForVideo(
+        videoPath,
+        isCurrent: isCurrent,
+      );
+      if (result == null || !isCurrent()) return;
+      // A new native load advances the token used to register other tracks.
+      await alternatives;
+      if (!isCurrent()) return;
+      final currentDir = _player.getProperty('sub-fonts-dir');
+      if (currentDir == result.directory && !result.changed) return;
+      if (currentDir != result.directory) {
+        _player.setProperty('sub-fonts-dir', result.directory);
       }
-
-      // 获取远程字体候选列表
-      // 服务端在检测到 ASS/SSA 字幕时已将同目录下所有字体标记为 isLikelyMatch，
-      // 因此直接下载全部候选字体，而非仅按 ASS Fontname 匹配
-      // （ASS 中的 Fontname 可能是中文名如"思源黑体 CN"，而文件名是英文如
-      //  "SourceHanSansCN-Regular.ttf"，按名称匹配几乎不可能成功）
-      if (kDebugMode) debugPrint('[FONT_DEBUG] 正在调用 listFontsForVideo...');
-      final fontCandidates =
-          await RemoteSubtitleService.instance.listFontsForVideo(videoPath);
-      if (kDebugMode)
-        debugPrint(
-            '[FONT_DEBUG] listFontsForVideo 返回 ${fontCandidates.length} 个候选');
-      for (int i = 0; i < fontCandidates.length; i++) {
-        final c = fontCandidates[i];
-        if (kDebugMode)
-          debugPrint(
-              '[FONT_DEBUG] 候选[$i]: name=${c.name}, ext=${c.extension}, isLikelyMatch=${c.isLikelyMatch}, fontUri=${c.fontUri}');
+      if (!isCurrent()) return;
+      // Refresh the native renderer only. Re-selecting would also persist the
+      // selection, change its manual flag and notify the overlay a second time.
+      _attachNativeSubtitle(
+        subtitlePath,
+        ++_subtitleLoadToken,
+        _isMdkKernel() ? _snapshotCurrentSubtitleTrackSignatures() : null,
+      );
+      await _pendingExternalSubtitleLoad;
+    } catch (error) {
+      if (kDebugMode) {
+        debugPrint('SubtitleManager: 远程字体不可用，沿用现有字幕 (${error.runtimeType})');
       }
-      if (fontCandidates.isEmpty) {
-        if (kDebugMode) debugPrint('[FONT_DEBUG] 远程媒体库未提供字体文件，跳过');
-        return;
-      }
-
-      bool anyFontCached = false;
-      for (final candidate in fontCandidates) {
-        try {
-          if (kDebugMode)
-            debugPrint(
-                '[FONT_DEBUG] 开始下载字体: ${candidate.name} from ${candidate.fontUri}');
-          final cachedFontPath =
-              await RemoteSubtitleService.instance.ensureFontCached(candidate);
-          anyFontCached = true;
-          // 验证文件确实存在且大小正确
-          final cachedFile = File(cachedFontPath);
-          if (await cachedFile.exists()) {
-            final size = await cachedFile.length();
-            if (kDebugMode)
-              debugPrint(
-                  '[FONT_DEBUG] 字体已缓存: $cachedFontPath (size=$size bytes)');
-          } else {
-            if (kDebugMode)
-              debugPrint('[FONT_DEBUG] 字体缓存路径返回但文件不存在: $cachedFontPath');
-          }
-        } catch (e) {
-          if (kDebugMode)
-            debugPrint('[FONT_DEBUG] 下载远程字体 ${candidate.name} 失败: $e');
-        }
-      }
-
-      // 字体下载完成后，立即更新播放器的 sub-fonts-dir 指向 subtitle_fonts 目录，
-      // 确保 libass 能在当前播放会话中找到新下载的字体
-      if (anyFontCached) {
-        try {
-          final baseDir = await StorageService.getAppStorageDirectory();
-          final fontsDir = p.join(baseDir.path, 'subtitle_fonts');
-          if (kDebugMode)
-            debugPrint('[FONT_DEBUG] 准备设置 sub-fonts-dir=$fontsDir');
-          _player.setProperty('sub-fonts-dir', fontsDir);
-          if (kDebugMode)
-            debugPrint('[FONT_DEBUG] 已设置 sub-fonts-dir=$fontsDir');
-
-          // 列出 subtitle_fonts 目录下所有文件
-          final fontsDirectory = Directory(fontsDir);
-          if (await fontsDirectory.exists()) {
-            await for (final entity in fontsDirectory.list()) {
-              if (entity is File) {
-                if (kDebugMode)
-                  debugPrint(
-                      '[FONT_DEBUG] subtitle_fonts 内文件: ${p.basename(entity.path)} (${await entity.length()} bytes)');
-              }
-            }
-          } else {
-            if (kDebugMode)
-              debugPrint('[FONT_DEBUG] subtitle_fonts 目录不存在: $fontsDir');
-          }
-        } catch (e) {
-          if (kDebugMode) debugPrint('[FONT_DEBUG] 更新 sub-fonts-dir 失败: $e');
-        }
-      }
-    } catch (e, stackTrace) {
-      if (kDebugMode) debugPrint('[FONT_DEBUG] 预取远程字体失败: $e\n$stackTrace');
     }
   }
 
@@ -2432,17 +2161,4 @@ class SubtitleManager extends ChangeNotifier {
       return '$trimmed stat_error=$error';
     }
   }
-}
-
-/// 恢复叠挂用的统一候选：本地路径直接用，远程候选需先下载缓存。
-class _StackCandidate {
-  const _StackCandidate({
-    required this.name,
-    this.path,
-    this.remote,
-  });
-
-  final String name;
-  final String? path;
-  final RemoteSubtitleCandidate? remote;
 }

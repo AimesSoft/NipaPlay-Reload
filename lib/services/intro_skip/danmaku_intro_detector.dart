@@ -16,7 +16,7 @@ class DanmakuTextEntry {
   /// 从播放器内部的弹幕 Map 构造。
   ///
   /// 字段兼容 `time`/`t` 与 `content`/`c`（与 `dfm_plus_layout_bridge._resolveTime`
-  /// 同一套口径）。时间解析失败时返回 null，由调用方丢弃该条。
+  /// 同一套口径）。时间解析失败时构造无效条目，由调用方丢弃。
   factory DanmakuTextEntry.fromMap(Map<dynamic, dynamic> raw) {
     final timeValue = raw['time'] ?? raw['t'];
     final double time;
@@ -138,6 +138,21 @@ class DanmakuIntroDetector {
     '开始正片',
     '開始正片',
   ];
+
+  // Check the same vocabulary as detect() before parsing times, allocating
+  // entries, or sending work to an isolate. Reports can occur anywhere.
+  static final _hintPattern = RegExp(<String>{
+    ...jumpKeywords,
+    ...landingKeywords,
+    ...startKeywords,
+  }.map(RegExp.escape).join('|'));
+
+  static DanmakuTextEntry? candidateFromMap(Map<dynamic, dynamic> raw) {
+    final text = (raw['content'] ?? raw['c'])?.toString();
+    if (text == null || !_hintPattern.hasMatch(text)) return null;
+    final entry = DanmakuTextEntry.fromMap(raw);
+    return entry.isValid ? entry : null;
+  }
 
   /// 匹配 `MM:SS` 型时间戳，兼容 `1:23:45` 三段。
   /// 分隔符同时接受半角/全角冒号与点号（归一化后统一处理）。

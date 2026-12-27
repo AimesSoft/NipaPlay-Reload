@@ -430,6 +430,8 @@ void main() {
     // The first indexer pass is catalogue work, not UI work. Keep its own
     // target separate from the general 4 ms ceiling so growing profiles cannot
     // quietly consume almost the whole budget again.
+    expect(phases, contains('startup: Nipa indexers'),
+        reason: 'The startup indexer pass must finish and report its phase.');
     expect(phases['startup: Nipa indexers']!.$1, lessThanOrEqualTo(1.0),
         reason: 'startup: Nipa indexers held the main isolate '
             '${phases['startup: Nipa indexers']!.$1.toStringAsFixed(3)} ms of CPU at once');

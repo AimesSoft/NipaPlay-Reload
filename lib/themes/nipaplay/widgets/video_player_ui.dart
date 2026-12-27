@@ -384,7 +384,16 @@ class _VideoPlayerUIState extends State<VideoPlayerUI>
     if (textureId == null || textureId < 0) {
       return const SizedBox.shrink();
     }
-    return Texture(textureId: textureId, filterQuality: FilterQuality.medium);
+    final texture = Texture(
+      textureId: textureId,
+      filterQuality: FilterQuality.medium,
+    );
+    // video_player has no native snapshot API. Isolate its texture from
+    // controls, subtitles and danmaku when capturing watch-history images.
+    final frameKey = videoState.player.videoFrameBoundaryKey;
+    return frameKey == null
+        ? texture
+        : RepaintBoundary(key: frameKey, child: texture);
   }
 
   Widget _buildVideoSurfaceWithAspectMode(

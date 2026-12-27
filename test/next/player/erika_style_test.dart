@@ -50,6 +50,13 @@ void main() {
         SubtitleLook(fontName: 'Noto', fontsDir: dir.path).kernelProperties());
     expect(style['fontFilePath'], file.path);
     expect(style['fontFamily'], '');
+    final collection = File('${dir.path}${Platform.pathSeparator}NotoSC.OTC');
+    await collection.writeAsBytes([0]);
+    final fallback = await erikaSubtitleStyle(
+        SubtitleLook(fontName: 'Missing, NotoSC', fontsDir: dir.path)
+            .kernelProperties());
+    expect(await FileSystemEntity.identical(
+        fallback['fontFilePath'] as String, collection.path), isTrue);
     final system = await erikaSubtitleStyle(
         SubtitleLook(fontName: 'PingFang SC', fontsDir: dir.path)
             .kernelProperties());

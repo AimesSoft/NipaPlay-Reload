@@ -44,7 +44,7 @@ class AniSkipService {
   /// 单次请求超时。AniSkip 偶发抖动，超时就当没数据，绝不阻塞播放。
   static const Duration _requestTimeout = Duration(seconds: 8);
 
-  /// 结果缓存：key 为 `malId:episode`。
+  /// 同一集可能有多个剪辑版本，按请求中实际发送的片长（秒）区分。
   ///
   /// 一集的结果在一场播放里是常量，缓存可避免切集来回时重复打网络。
   /// 只做内存缓存，不做落盘——AniSkip 数据会更正，本地长期存一份反而会存到错值。
@@ -83,7 +83,12 @@ class AniSkipService {
   }) async {
     if (malId <= 0 || episodeNumber <= 0) return const [];
 
-    final cacheKey = '$malId:$episodeNumber';
+    final length = episodeLengthSeconds != null &&
+            episodeLengthSeconds.isFinite &&
+            episodeLengthSeconds >= 0.5
+        ? episodeLengthSeconds.round()
+        : null;
+    final cacheKey = '$malId:$episodeNumber:${length ?? 0}';
     final cached = _cache[cacheKey];
     if (cached != null) return cached;
 
@@ -93,17 +98,16 @@ class AniSkipService {
     final request = _requestSkipTimes(
       malId: malId,
       episodeNumber: episodeNumber,
-      episodeLengthSeconds: episodeLengthSeconds,
+      episodeLengthSeconds: length,
     );
     _inflight[cacheKey] = request;
     try {
       final segments = await request;
-      if (segments != null) {
+      if (segments != null && identical(_inflight[cacheKey], request)) {
         _cache[cacheKey] = segments;
         _evictCacheIfNeeded();
-        return segments;
       }
-      return const [];
+      return segments ?? const [];
     } finally {
       if (identical(_inflight[cacheKey], request)) {
         _inflight.remove(cacheKey);
@@ -128,11 +132,11 @@ class AniSkipService {
   Future<List<SkipSegment>?> _requestSkipTimes({
     required int malId,
     required int episodeNumber,
-    double? episodeLengthSeconds,
+    int? episodeLengthSeconds,
   }) async {
     final query = <String>['types[]=op', 'types[]=ed'];
     if (episodeLengthSeconds != null && episodeLengthSeconds > 0) {
-      query.add('episodeLength=${episodeLengthSeconds.round()}');
+      query.add('episodeLength=$episodeLengthSeconds');
     }
     final uri = Uri.parse(
       '$_baseUrl/v2/skip-times/$malId/$episodeNumber?${query.join('&')}',
@@ -153,7 +157,8 @@ class AniSkipService {
       if (decoded is! Map<String, dynamic>) return null;
 
       // found=false 是常态（新番、冷门番、剧场版），是确定答案，不算错误。
-      if (decoded['found'] != true) {
+      if (decoded['found'] is! bool) return null;
+      if (decoded['found'] == false) {
         debugPrint('[跳过片头] AniSkip 无标注数据（MAL $malId 第 $episodeNumber 集）');
         return const [];
       }
@@ -172,7 +177,15 @@ class AniSkipService {
         if (interval is! Map) continue;
         final start = _toDouble(interval['startTime']);
         final end = _toDouble(interval['endTime']);
-        if (start == null || end == null || end <= start) continue;
+        if (start == null ||
+            end == null ||
+            !start.isFinite ||
+            !(end * 1000).isFinite ||
+            start < 0 ||
+            end <= start ||
+            (episodeLengthSeconds != null && start >= episodeLengthSeconds)) {
+          continue;
+        }
 
         segments.add(SkipSegment(
           kind: kind,

@@ -1009,7 +1009,7 @@ class PlayerRemoteControlBridge {
       final rawIndex = item.metadata['index'];
       final serverIndex = int.tryParse(rawIndex ?? '');
       if (serverIndex == null) {
-        state.player.activeAudioTracks = [index];
+        await state.selectEmbeddedAudioTrack(index);
         return;
       }
 
@@ -1042,7 +1042,7 @@ class PlayerRemoteControlBridge {
     if (index < 0) {
       state.player.activeAudioTracks = [];
     } else {
-      state.player.activeAudioTracks = [index];
+      await state.selectEmbeddedAudioTrack(index);
     }
   }
 
@@ -1138,7 +1138,10 @@ class PlayerRemoteControlBridge {
     Map<String, dynamic> args,
   ) async {
     final episodeId = state.episodeId;
-    if (episodeId == null || episodeId <= 0) {
+    final generation = state.playbackGeneration;
+    if (episodeId == null ||
+        episodeId <= 0 ||
+        !state.isCurrentDanmakuEpisode(episodeId, generation)) {
       throw StateError('当前视频未匹配到弹幕剧集，无法发送弹幕');
     }
 
@@ -1149,7 +1152,7 @@ class PlayerRemoteControlBridge {
 
     final time = _asDouble(
       args['time'],
-      fallback: state.position.inSeconds.toDouble(),
+      fallback: state.position.inMilliseconds / 1000,
     );
     final mode = _asInt(args['mode'], fallback: 1);
     final color = _parseRgbColorInt(args['color']);
@@ -1166,6 +1169,11 @@ class PlayerRemoteControlBridge {
       throw StateError(result['message']?.toString() ?? '发送弹幕失败');
     }
 
+    if (!identical(_videoState, state) ||
+        _activeNext != null ||
+        !state.isCurrentDanmakuEpisode(episodeId, generation)) {
+      return;
+    }
     final dynamic danmakuFromServer = result['danmaku'];
     if (danmakuFromServer is Map<String, dynamic>) {
       state.addDanmakuToNewTrack(

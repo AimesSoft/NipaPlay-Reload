@@ -4,7 +4,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import '../media/identity_store.dart';
 import '../media/metadata_provider.dart';
 import 'source.dart';
-import 'sidecar.dart';
+import 'local_read.dart';
 import 'files.dart';
 import '../events/signals.dart';
 

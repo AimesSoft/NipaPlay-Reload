@@ -41,26 +41,49 @@ import '../db/notifications.dart';
 import 'library_codec.dart';
 import 'library_projection.dart';
 
+/// Only in-flight calls need to observe an exit. Attaching a callback to a
+/// long-lived exit future per query keeps every completed query subscribed.
+final class _WorkerExit {
+  final _done = Completer<void>();
+  final _pending = <Completer<Object?>>{};
+
+  Future<void> get future => _done.future;
+
+  void watch(Completer<Object?> reply) {
+    if (_done.isCompleted) throw StateError('Library worker exited');
+    _pending.add(reply);
+  }
+
+  void forget(Completer<Object?> reply) => _pending.remove(reply);
+
+  void signal() {
+    if (_done.isCompleted) return;
+    _done.complete();
+    if (_pending.isEmpty) return;
+    // Isolate.exit sends the last reply first, but the exit notice can be
+    // delivered first. Give that reply the same grace period as before.
+    Timer(const Duration(milliseconds: 50), () {
+      for (final reply in _pending) {
+        if (!reply.isCompleted) {
+          reply.completeError(StateError('Library worker exited'));
+        }
+      }
+    });
+  }
+}
+
 /// A request owns its reply port. Errors retain their typed Failure contract.
 Future<Object?> _request(SendPort target, String method, Object? input,
-    {Future<void>? exited}) async {
+    {_WorkerExit? exited}) async {
   final reply = RawReceivePort();
   final first = Completer<Object?>();
   reply.handler = (Object? response) {
     if (!first.isCompleted) first.complete(response);
   };
   try {
+    exited?.watch(first);
     target.send((method, input, reply.sendPort));
-    final response = await Future.any([
-      first.future,
-      if (exited != null)
-        // A worker that ends by Isolate.exit sends its reply first; the exit
-        // notice may still be handled before that reply is. Give it a turn.
-        exited.then<Object?>((_) async {
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-          throw StateError('Library worker exited');
-        })
-    ]);
+    final response = await first.future;
     final (ok, value) = response as (bool, Object?);
     if (!ok) {
       if (value is Failure) throw value;
@@ -68,6 +91,7 @@ Future<Object?> _request(SendPort target, String method, Object? input,
     }
     return value;
   } finally {
+    exited?.forget(first);
     reply.close();
   }
 }
@@ -149,7 +173,7 @@ final class LibraryWorker {
   Isolate? _isolate;
   ReceivePort? _host;
   ReceivePort? _exit;
-  Completer<void> _exited = Completer<void>();
+  _WorkerExit _exited = _WorkerExit();
   Future<SendPort>? _starting;
   Future<void> _tail = Future<void>.value();
   bool _closed = false;
@@ -169,16 +193,13 @@ final class LibraryWorker {
   bool _restartScheduled = false;
   Isolate? _redactorIsolate;
   ReceivePort? _redactorExit;
-  Completer<void> _redactorExited = Completer<void>();
+  final _redactorExited = _WorkerExit();
   Future<SendPort>? _redactorStarting;
 
   Future<SendPort> _startRedactor() => _redactorStarting ??= (() async {
-        _redactorExited = Completer<void>();
         final ready = ReceivePort();
         final exited = _redactorExit = ReceivePort();
-        exited.listen((_) {
-          if (!_redactorExited.isCompleted) _redactorExited.complete();
-        });
+        exited.listen((_) => _redactorExited.signal());
         try {
           _redactorIsolate = await Isolate.spawn(
               _redactionEntry, ready.sendPort,
@@ -216,15 +237,15 @@ final class LibraryWorker {
 
   /// A request that fails, instead of waiting for ever, if the worker ends.
   Future<Object?> _ask(SendPort target, String method, Object? input) =>
-      _request(target, method, input, exited: _exited.future);
+      _request(target, method, input, exited: _exited);
 
   Future<SendPort> _start() => _starting ??= (() async {
-        final done = _exited = Completer<void>();
+        final done = _exited = _WorkerExit();
         final ready = ReceivePort();
         final host = _host = ReceivePort();
         final exited = _exit = ReceivePort();
         exited.listen((_) {
-          if (!done.isCompleted) done.complete();
+          done.signal();
           // Ending on its own (compose forgets its worker first, close sets
           // _closed first): the next request starts a new one and restores
           // the projection, rather than waiting on a worker that is gone.
@@ -477,6 +498,7 @@ final class LibraryWorker {
   }
 
   void _forgetWorker({required bool restore}) {
+    _exited.signal();
     _isolate = null;
     _starting = null;
     _sourceRevision = null;
@@ -532,10 +554,9 @@ final class LibraryWorker {
           _activityContextSent ? null : context,
           offset,
           limit
-        )) as (String, int, List<String>);
+        )) as StateRows;
         _activityContextSent = true;
-        return StateRows((jsonDecode(reply.$1) as List).cast<JsonMap>(),
-            total: reply.$2, warnings: reply.$3);
+        return reply;
       });
     } on Object {
       if (_closed) return null;
@@ -625,7 +646,7 @@ final class LibraryWorker {
       final target = await _startRedactor();
       return await _request(
           target, 'redact', (value, SecretRedactor.remembered()),
-          exited: _redactorExited.future) as String;
+          exited: _redactorExited) as String;
     } on Object {
       return redactMemoryTextOffMain(value);
     }
@@ -640,7 +661,7 @@ final class LibraryWorker {
       final target = await _startRedactor();
       return await _request(
           target, 'redactJson', (value, SecretRedactor.remembered()),
-          exited: _redactorExited.future);
+          exited: _redactorExited);
     } on Object {
       return redactHarnessJsonOffMain(value);
     }
@@ -711,10 +732,7 @@ final class LibraryWorker {
       final reply = isActivity
           ? await _ask(target, 'queryActivity', (input, activityContext))
           : await _ask(target, 'query', (input, null));
-      if (reply is Uint8List) {
-        if (isActivity) _activityContextSent = true;
-        return jsonDecode(utf8.decode(gzip.decode(reply))) as JsonMap;
-      }
+      if (isActivity) _activityContextSent = true;
       return reply as JsonMap;
     });
   }
@@ -734,12 +752,13 @@ final class LibraryWorker {
           if (redactor != null) {
             try {
               await _request(await redactor, 'close', null,
-                  exited: _redactorExited.future);
+                  exited: _redactorExited);
             } on Object {
               // The worker may already have stopped.
             }
           }
           _redactorIsolate?.kill(priority: Isolate.immediate);
+          _redactorExited.signal();
           _redactorExit?.close();
           _redactorExit = null;
           _redactorStarting = null;
@@ -1059,11 +1078,12 @@ Future<void> _serve(
               activityContext ??
                   await _request(host, 'activity', null)
                       as ActivityHostContext);
-          return (
-            jsonEncode(events.skip(offset).take(limit).toList()),
-            events.length,
-            warnings
-          );
+          // A single event can include all files from a large scan. Transfer
+          // the materialised page without decoding it again on the UI isolate.
+          return _DetachedReply(StateRows(
+              events.skip(offset).take(limit).toList(),
+              total: events.length,
+              warnings: warnings));
         case 'jobCounts':
           final rows = await db.rawQuery('SELECT type, COUNT(*) AS n FROM jobs '
               "WHERE state IN ('queued', 'waiting_retry', 'interrupted') "
@@ -1122,9 +1142,7 @@ Future<void> _serve(
           final (query, suppliedActivityContext) =
               input as (JsonMap, ActivityHostContext?);
           activityContext = suppliedActivityContext ?? activityContext;
-          final result = await state.query(query);
-          return Uint8List.fromList(
-              gzip.encode(utf8.encode(jsonEncode(result))));
+          return _DetachedReply(await state.query(query));
         case 'query':
           final (query, _) = input as (JsonMap, ActivityHostContext?);
           final descriptors = cachedDescriptors;
@@ -1591,9 +1609,12 @@ final class _Transport implements MetadataTransport {
       await _request(host, 'metadata', ('tmdb', path, query, body)) as JsonMap;
 }
 
-final class _Subtitles implements SubtitleFacts {
+final class _Subtitles implements CatalogueSubtitleFacts {
   _Subtitles(this.db);
   final Database db;
+  @override
+  Future<Map<String, EpisodeSubtitles>> catalogueSubtitles() =>
+      readCatalogueSubtitles(db);
   @override
   Future<({List<JsonMap> tracks, List<JsonMap> files})> episodeSubtitles(
           String id) =>

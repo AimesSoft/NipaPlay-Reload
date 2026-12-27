@@ -24,7 +24,8 @@ List<XTypeGroup> get localDanmakuFileTypes => [
 Future<Map<String, dynamic>> readLocalDanmakuFile(XFile file) async {
   final bytes = await file.readAsBytes();
   return {
-    ...await compute(parseLocalDanmakuBytes, bytes),
+    ...await compute(prepareLocalDanmakuBytes, bytes,
+        debugLabel: 'local-danmaku'),
     'filePath': file.path
   };
 }

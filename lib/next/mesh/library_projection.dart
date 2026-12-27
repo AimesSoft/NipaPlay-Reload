@@ -14,6 +14,7 @@ import '../ui_data/library_search.dart';
 import '../ui_data/work_files.dart';
 import '../ui_data/work_more.dart';
 import '../media/library_reads.dart';
+import '../subtitles/facts.dart' show CatalogueSubtitleFacts;
 import '../media/metadata_provider.dart';
 import '../media/metadata_coverage.dart';
 import '../harness_redaction.dart';
@@ -443,13 +444,13 @@ final class LibraryProjection {
       final String value;
       try {
         final head = await input.read(math.min(stat.size, 65536));
-        await input.setPosition(math.max(0, stat.size - 65536));
-        final tail = await input.read(65536);
-        value = _hash([
-          stat.size,
-          sha256.convert(head).toString(),
-          sha256.convert(tail).toString()
-        ]);
+        final first = sha256.convert(head).toString();
+        var last = first;
+        if (head.length != stat.size) {
+          await input.setPosition(math.max(0, stat.size - 65536));
+          last = sha256.convert(await input.read(65536)).toString();
+        }
+        value = _hash([stat.size, first, last]);
       } finally {
         await input.close();
       }
@@ -502,6 +503,7 @@ final class LibraryProjection {
     // Batch per-library lookup tables once instead of issuing N+1 queries per
     // work and per episode (#1125).
     final workRows = <Map<String, Object?>>[];
+    final catalogue = <JsonMap>[];
     final childrenByParent = <String, List<String>>{};
     final releasesByWork = <String, List<String>>{};
     for (final row in await db.query('media_entities',
@@ -509,6 +511,7 @@ final class LibraryProjection {
       final id = row['id'] as String;
       final parentId = row['parent_id'] as String?;
       final kind = row['kind'] as String;
+      if (kind != 'file') catalogue.add(row);
       if (parentId != null) {
         (childrenByParent[parentId] ??= []).add(id);
         if (kind == 'release') {
@@ -603,6 +606,11 @@ final class LibraryProjection {
     }
 
     final reads = LibraryReads(ui.media.store);
+    await reads.prepareCatalogue(catalogue);
+    final subtitleSource = ui.subtitles;
+    final subtitlesByEpisode = subtitleSource is CatalogueSubtitleFacts
+        ? await subtitleSource.catalogueSubtitles()
+        : null;
     final files = await ui.localFiles();
     for (final row in workRows) {
       final id = row['id'] as String;
@@ -668,8 +676,9 @@ final class LibraryProjection {
         final value = episodeJson(episode);
         value['still'] = await _asset(episode.still, memo: assetMemo);
         final locations = <JsonMap>[];
-        final subtitles =
-            await ui.subtitles?.episodeSubtitles(episode.episodeId);
+        final subtitles = subtitlesByEpisode == null
+            ? await subtitleSource?.episodeSubtitles(episode.episodeId)
+            : subtitlesByEpisode.remove(episode.episodeId);
         final nativeFiles =
             nativeFilesByEpisode[episode.episodeId] ?? const [];
         for (final f in nativeFiles) {

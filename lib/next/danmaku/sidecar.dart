@@ -1,92 +1,21 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:isolate';
+
+import 'package:nipa_harness/nipa_harness.dart';
+import 'package:nipaplay/utils/local_danmaku_match.dart';
 
 import '../platform/report_error.dart';
-import 'package:nipa_harness/nipa_harness.dart';
-import 'package:nipaplay/utils/local_danmaku_bytes.dart';
-import 'package:nipaplay/utils/local_danmaku_match.dart';
-import 'package:nipaplay/utils/danmaku_parser.dart';
-
-import 'import.dart';
-import 'source.dart';
-import 'store.dart';
 import '../util/slicer.dart';
+import 'local_read.dart';
+import 'store.dart';
 
-Future<({JsonMap facts, List<DanmakuEntry> entries})> readSidecar(
-        String path) =>
-    Isolate.run(() => _readSidecar(path));
-
-/// Indexing stores [facts] only. Keeping parsed entries inside the isolate
-/// avoids copying a whole track through the main isolate for every file.
-Future<JsonMap> readSidecarFacts(String path) =>
-    Isolate.run(() async => (await _readSidecar(path)).facts);
-
-/// For callers that are already inside a worker isolate.
-Future<JsonMap> readSidecarFactsHere(String path) async =>
-    (await _readSidecar(path)).facts;
-
-Future<({JsonMap facts, List<DanmakuEntry> entries})> _readSidecar(
-    String path) async {
-  final watch = Stopwatch()..start();
-  final file = File(path), before = await File(path).stat();
-  final data = parseLocalDanmakuBytes(await file.readAsBytes());
-  final rows = parseDanmakuListInBackground(data['comments'] as List);
-  if (rows.isEmpty) throw const FormatException('No playable comments');
-  final platform = data['platform'] as String;
-  final videoId = data['platformVideoId'] as String?;
-  final entries = [
-    for (var i = 0; i < rows.length; i++)
-      classicDanmakuEntry(rows[i], i, 'local', path,
-          platform: platform == 'unknown'
-              ? rows[i]['source'] as String? ?? 'unknown'
-              : platform,
-          originVideoId: videoId ?? rows[i]['platformVideoId'] as String?,
-          preserveDeclaredOrigin: true)
-  ];
-  final after = await file.stat();
-  if (before.size != after.size || before.modified != after.modified) {
-    throw const FileSystemException('Danmaku changed while reading');
-  }
-  final times = <String, int>{};
-  for (final e in entries) {
-    final t = e.sourceTimeMs.toString();
-    times[t] = (times[t] ?? 0) + 1;
-  }
-  return (
-    facts: <String, Object?>{
-      'path': path,
-      'available': true,
-      'platform': platform,
-      'platformVideoId': videoId,
-      'size': after.size,
-      'modifiedAt': after.modified.toUtc().toIso8601String(),
-      'readAt': DateTime.now().toUtc().toIso8601String(),
-      'readMs': watch.elapsedMilliseconds,
-      'count': entries.length,
-      'timeCounts': times,
-    },
-    entries: entries
-  );
-}
-
-final _entryCache =
-    <String, ({int size, DateTime modified, List<DanmakuEntry> entries})>{};
-
-Future<List<DanmakuEntry>> readSidecarEntries(String path) async {
-  final stat = await File(path).stat();
-  final cached = _entryCache[path];
-  if (cached != null &&
-      cached.size == stat.size &&
-      cached.modified == stat.modified) {
-    return cached.entries;
-  }
-  final read = await readSidecar(path);
-  if (_entryCache.length == 4) _entryCache.remove(_entryCache.keys.first);
-  _entryCache[path] =
-      (size: stat.size, modified: stat.modified, entries: read.entries);
-  return read.entries;
-}
+export 'local_read.dart'
+    show
+        LocalDanmakuTrack,
+        readSidecar,
+        readSidecarEntries,
+        readSidecarFacts,
+        readSidecarFactsHere;
 
 /// One reader at a time; indexing never waits for SMB comment reads.
 final class SidecarIndexer {
@@ -95,7 +24,6 @@ final class SidecarIndexer {
   final Future<void> Function() onChanged;
   final Map<String, JsonMap> _pending = {};
   StreamSubscription<JsonMap>? _events;
-  Timer? _timer;
   Future<void>? _worker;
   bool _bulkRunning = false;
   bool _closed = false;
@@ -159,13 +87,17 @@ final class SidecarIndexer {
         _worker != null) {
       return;
     }
-    _worker = _drain().whenComplete(() => _worker = null);
+    _worker = _drain().whenComplete(() {
+      _worker = null;
+      _startPending();
+    });
   }
 
   Future<void> reconcile() async {
     if (!enabled || _closed) return;
     final slice = Slicer();
     for (final row in await store.db.query('media_locations',
+        columns: ['file_id', 'locator'],
         where: 'source=? AND owner_device_id=?',
         whereArgs: ['local', store.identities.ownerDeviceId])) {
       enqueue({'fileId': row['file_id'], 'path': row['locator']});
@@ -184,12 +116,14 @@ final class SidecarIndexer {
 
   Future<void> _drain() async {
     final slice = Slicer();
-    while (_pending.isNotEmpty && !_closed && enabled) {
+    final index = LocalDanmakuIndex(background: true);
+    while (_pending.isNotEmpty && !_closed && enabled && !_bulkRunning) {
       await slice();
+      if (_pending.isEmpty || _closed || !enabled || _bulkRunning) break;
       final id = _pending.keys.first,
           file = _pending.remove(_pending.keys.first)!;
       try {
-        await inspect(id, file['path'] as String);
+        await _inspect(id, file['path'] as String, index: index);
         lastRun = DateTime.now().toUtc().toIso8601String();
         lastError = null;
       } catch (error, stack) {
@@ -200,77 +134,31 @@ final class SidecarIndexer {
   }
 
   final _reads = <String, Future<bool>>{};
-  Future<bool> inspect(String id, String path) => _reads.putIfAbsent(
-      id,
-      () => _inspect(id, path).whenComplete(() {
-            _reads.remove(id);
-          }));
 
-  Future<bool> _inspect(String id, String path) async {
-    final bindings = await store.bindings(id);
-    final previous = bindings.where((b) => b['local_file'] != null).firstOrNull;
-    final old = previous?['local_file'] as JsonMap?;
-    final candidates = await localDanmakuCandidates(path);
-    for (final candidate in candidates) {
-      final revision = (await store.identities.entity(id))['revision'];
-      if (bindings.any((b) =>
-          b['status'] == 'accepted' &&
-          b['entity_revision'] == revision &&
-          b['local_file'] == null &&
-          b['cache_key'] != null &&
-          (b['provenance'] as JsonMap?)?['filePath'] == candidate)) {
-        return true;
-      }
-      final stat = await File(candidate).stat();
-      if (old?['path'] == candidate &&
-          old?['available'] == true &&
-          old?['size'] == stat.size &&
-          old?['modifiedAt'] == stat.modified.toUtc().toIso8601String() &&
-          previous?['entity_revision'] ==
-              (await store.identities.entity(id))['revision']) {
-        return true;
-      }
+  Future<bool> inspect(String id, String path) => _inspect(id, path);
+
+  Future<bool> _inspect(String id, String path, {LocalDanmakuIndex? index}) {
+    final key = '$id\u0000$path';
+    return _reads.putIfAbsent(key, () async {
       try {
-        final facts = await readSidecarFacts(candidate);
-        await store.recordSidecar(id, facts);
-        await onChanged();
-        return true;
-      } on FormatException catch (error) {
-        if (old?['path'] == candidate) {
-          await store.recordSidecar(id, {
-            ...old!,
-            'available': false,
-            'checkedAt': store.now,
-            'error': error.message.toString()
-          });
-        }
-      } on FileSystemException catch (error) {
-        if (old?['path'] == candidate) {
-          await store.recordSidecar(id, {
-            ...old!,
-            'available': false,
-            'checkedAt': store.now,
-            'error': error.message
-          });
-        }
+        final candidates =
+            await (index?.forVideo(path) ?? localDanmakuCandidates(path));
+        final result = await inspectSidecarCandidates(
+          store,
+          id,
+          candidates,
+          readFacts: readSidecarFacts,
+        );
+        if (result.changed && !_closed) await onChanged();
+        return result.available;
+      } finally {
+        _reads.remove(key);
       }
-    }
-    if (old != null && old['available'] == true) {
-      await store.recordSidecar(id, {
-        ...old,
-        'available': false,
-        'checkedAt': store.now,
-        'error': 'No readable matching file'
-      });
-      await onChanged();
-    }
-    return false;
+    });
   }
 
   /// Not indexing until [start] again.
   Future<void> pause() async {
-    _timer?.cancel();
-    _timer = null;
     await _events?.cancel();
     _events = null;
     await _worker;
@@ -278,9 +166,70 @@ final class SidecarIndexer {
 
   Future<void> close() async {
     _closed = true;
-    _timer?.cancel();
     await _events?.cancel();
     await _worker;
     await Future.wait(_reads.values);
   }
+}
+
+/// Both the catalogue worker and the interactive queue try every eligible
+/// candidate before updating the binding. A bad first choice must not mark a
+/// playable fallback unavailable or generate two revisions for one change.
+Future<({bool available, bool changed})> inspectSidecarCandidates(
+  DanmakuStore store,
+  String id,
+  List<String> candidates, {
+  required Future<JsonMap> Function(String path) readFacts,
+}) async {
+  final bindings = await store.bindings(id);
+  final previous = bindings.where((b) => b['local_file'] != null).firstOrNull;
+  final old = previous?['local_file'] as JsonMap?;
+  final revision = candidates.isEmpty || bindings.isEmpty
+      ? null
+      : (await store.identities.entity(id))['revision'];
+  String? problem;
+  for (final candidate in candidates) {
+    if (bindings.any((b) =>
+        b['status'] == 'accepted' &&
+        b['entity_revision'] == revision &&
+        b['local_file'] == null &&
+        b['cache_key'] != null &&
+        (b['provenance'] as JsonMap?)?['filePath'] == candidate)) {
+      return (available: true, changed: false);
+    }
+    if (old?['path'] == candidate &&
+        old?['available'] == true &&
+        previous?['entity_revision'] == revision) {
+      final stat = await File(candidate).stat();
+      if (stat.type == FileSystemEntityType.file &&
+          old?['size'] == stat.size &&
+          old?['modifiedAt'] == stat.modified.toUtc().toIso8601String() &&
+          (old?['changedAt'] == null ||
+              old?['changedAt'] == stat.changed.toUtc().toIso8601String())) {
+        return (available: true, changed: false);
+      }
+    }
+    final JsonMap facts;
+    try {
+      facts = await readFacts(candidate);
+    } on FormatException catch (error) {
+      if (old?['path'] == candidate) problem = error.message;
+      continue;
+    } on FileSystemException catch (error) {
+      if (old?['path'] == candidate) problem = error.message;
+      continue;
+    }
+    await store.recordSidecar(id, facts);
+    return (available: true, changed: true);
+  }
+  if (old == null || old['available'] != true) {
+    return (available: false, changed: false);
+  }
+  await store.recordSidecar(id, {
+    ...old,
+    'available': false,
+    'checkedAt': store.now,
+    'error': problem ?? 'No readable matching file'
+  });
+  return (available: false, changed: true);
 }

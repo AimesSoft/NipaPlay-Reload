@@ -1,4 +1,5 @@
-import 'package:xml/xml.dart';
+import 'package:xml/xml.dart' show XmlException;
+import 'package:xml/xml_events.dart';
 import 'package:nipaplay/constants/danmaku/mode.dart';
 
 String encodeDanmakuXmlText(String input) {
@@ -19,26 +20,82 @@ String decodeDanmakuXmlText(String input) {
       .replaceAll('&amp;', '&');
 }
 
-List<Map<String, dynamic>> parseBilibiliXmlDanmakuComments(String xmlContent) {
-  try {
-    final document = XmlDocument.parse(xmlContent);
-    final comments = <Map<String, dynamic>>[];
-
-    for (final element in document.findAllElements('d')) {
-      final parsedComment = _buildBilibiliDanmakuComment(
-        pAttr: element.getAttribute('p') ?? '',
-        rawTextContent: element.innerText,
-      );
-      if (parsedComment != null) {
-        comments.add(parsedComment);
+/// Consume the XML once. The parser resolves entities in text events already,
+/// and CDATA must stay literal. Only the current element's text is buffered.
+({
+  List<Map<String, dynamic>> comments,
+  String? server,
+  String? videoId,
+  bool emptyPool,
+}) readDanmakuXml(String content) {
+  final comments = <Map<String, dynamic>>[];
+  String? root, server, videoId, tag;
+  var sawComment = false;
+  var attributes = '';
+  var depth = 0;
+  final text = StringBuffer();
+  for (final event
+      in parseEvents(content, validateDocument: true, validateNesting: true)) {
+    if (event is XmlStartElementEvent) {
+      final name = event.localName;
+      root ??= name;
+      if (name == 'd') sawComment = true;
+      if (event.isSelfClosing) continue;
+      if (tag != null) {
+        depth++;
+      } else if (name == 'd' || name == 'chatid' || name == 'chatserver') {
+        tag = name;
+        if (name == 'd') {
+          attributes = '';
+          for (final attribute in event.attributes) {
+            if (attribute.name == 'p') {
+              attributes = attribute.value;
+              break;
+            }
+          }
+        }
+      }
+    } else if (tag != null) {
+      if (event is XmlTextEvent) {
+        text.write(event.value);
+      } else if (event is XmlCDATAEvent) {
+        text.write(event.value);
+      } else if (event is XmlEndElementEvent) {
+        if (depth > 0) {
+          depth--;
+          continue;
+        }
+        final value = text.toString();
+        text.clear();
+        if (tag == 'chatserver') {
+          server ??= value.trim().toLowerCase();
+        } else if (tag == 'chatid') {
+          videoId ??= value.trim();
+        } else {
+          final row = _buildBilibiliDanmakuComment(
+            pAttr: attributes,
+            rawTextContent: value,
+          );
+          if (row != null) comments.add(row);
+        }
+        tag = null;
       }
     }
+  }
+  return (
+    comments: comments,
+    server: server,
+    videoId: videoId?.isEmpty == true ? null : videoId,
+    emptyPool: root == 'i' && !sawComment,
+  );
+}
 
-    if (comments.isNotEmpty || !xmlContent.contains('<d')) {
-      return comments;
-    }
-  } on XmlParserException {
-    // Fall back to a more tolerant parser for slightly malformed exports.
+List<Map<String, dynamic>> parseBilibiliXmlDanmakuComments(String xmlContent) {
+  try {
+    return readDanmakuXml(xmlContent).comments;
+  } on XmlException {
+    // Preserve the tolerant legacy reader for malformed exports. The file
+    // importer calls the strict reader above instead.
   }
 
   final comments = <Map<String, dynamic>>[];
@@ -50,7 +107,7 @@ List<Map<String, dynamic>> parseBilibiliXmlDanmakuComments(String xmlContent) {
   for (final match in danmakuRegex.allMatches(xmlContent)) {
     final parsedComment = _buildBilibiliDanmakuComment(
       pAttr: match.group(1) ?? '',
-      rawTextContent: match.group(2) ?? '',
+      rawTextContent: decodeDanmakuXmlText(match.group(2) ?? ''),
     );
     if (parsedComment != null) {
       comments.add(parsedComment);
@@ -65,13 +122,14 @@ Map<String, dynamic>? _buildBilibiliDanmakuComment({
   required String rawTextContent,
 }) {
   try {
-    final textContent = decodeDanmakuXmlText(rawTextContent);
+    final textContent = rawTextContent;
     if (textContent.isEmpty) return null;
 
     final pParams = pAttr.split(',');
     if (pParams.length < 4) return null;
 
-    final time = double.tryParse(pParams[0]) ?? 0.0;
+    final time = double.tryParse(pParams[0]);
+    if (time == null || time < 0 || !(time * 1000).isFinite) return null;
     final typeCode = int.tryParse(pParams[1]) ?? 1;
     final fontSize = int.tryParse(pParams[2]) ?? 25;
     final colorCode = int.tryParse(pParams[3]) ?? 16777215;

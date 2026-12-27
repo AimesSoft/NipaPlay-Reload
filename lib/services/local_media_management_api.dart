@@ -510,6 +510,7 @@ class LocalMediaManagementApi {
         final videoInfo = await DanmakuMatchingService.instance.getVideoInfo(
           candidate.filePath,
           probePath: candidate.probePath,
+          includeComments: false,
         );
         final matches = videoInfo['matches'];
         if (videoInfo['isMatched'] != true ||

@@ -130,7 +130,12 @@ class AdaptiveSegmentedControl extends StatelessWidget {
       control = Center(child: IntrinsicWidth(child: control));
     }
 
-    return SizedBox(height: height, child: control);
+    // Cupertino measures its thumb from the intrinsic height of its labels.
+    // Larger fonts and icons must be allowed to grow past the default height.
+    return ConstrainedBox(
+      constraints: BoxConstraints(minHeight: height),
+      child: control,
+    );
   }
 
   Widget _buildMaterialSegmentedButton(BuildContext context) {

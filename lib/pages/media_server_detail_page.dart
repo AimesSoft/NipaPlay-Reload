@@ -119,10 +119,6 @@ class MediaServerDetailPage extends StatefulWidget {
 
 class _MediaServerDetailPageState extends State<MediaServerDetailPage>
     with SingleTickerProviderStateMixin {
-  // 静态Map，用于存储视频的哈希值（ID -> 哈希值）
-  static final Map<String, String> _videoHashes = {};
-  static final Map<String, Map<String, dynamic>> _videoInfos = {};
-
   // 通用媒体详情（可以是Jellyfin或Emby）
   dynamic _mediaDetail;
   List<dynamic> _seasons = [];
@@ -134,9 +130,8 @@ class _MediaServerDetailPageState extends State<MediaServerDetailPage>
   bool _isEpisode = false;
   bool get _isPlayableItem => _isMovie || _isEpisode;
 
-  bool _isDetailAutoMatching = false;
-  bool _detailAutoMatchDialogVisible = false;
-  bool _detailAutoMatchCancelled = false;
+  Completer<void>? _activeMatch;
+  bool get _isDetailAutoMatching => _activeMatch != null;
 
   TabController? _tabController;
   String? _hoveredEpisodeId;
@@ -242,6 +237,8 @@ class _MediaServerDetailPageState extends State<MediaServerDetailPage>
 
   @override
   void dispose() {
+    final match = _activeMatch;
+    if (match != null && !match.isCompleted) match.complete();
     _tabController?.dispose();
     _largeScreenPlayFocusNode.dispose();
     _largeScreenCloseFocusNode.dispose();
@@ -524,83 +521,28 @@ class _MediaServerDetailPageState extends State<MediaServerDetailPage>
     }
   }
 
-  Future<WatchHistoryItem?> _createWatchHistoryItem(dynamic episode) async {
-    if (context.read<SettingsProvider>().skipDanmakuMatching) {
-      return episode.toWatchHistoryItem();
-    }
-
-    // 根据服务器类型使用相应的匹配器创建可播放的历史记录项
+  Future<WatchHistoryItem?> _createWatchHistoryItem(
+    dynamic episode,
+    bool Function() isCancelled,
+  ) async {
+    // Match once. Running a title search in parallel with the file probe can
+    // associate another episode's comments before the precise match returns.
     try {
-      dynamic matcher;
       if (widget.serverType == MediaServerType.jellyfin) {
-        matcher = JellyfinDandanplayMatcher.instance;
-      } else {
-        matcher = EmbyDandanplayMatcher.instance;
+        return await JellyfinDandanplayMatcher.instance.createPlayableHistoryItem(
+          context,
+          episode as JellyfinEpisodeInfo,
+          isCancelled: isCancelled,
+        );
       }
-
-      // 先进行预计算和预匹配，不阻塞主流程
-      matcher
-          .precomputeVideoInfoAndMatch(context, episode)
-          .then((preMatchResult) {
-        final String? videoHash = preMatchResult['videoHash'] as String?;
-        final String? fileName = preMatchResult['fileName'] as String?;
-        final int? fileSize = preMatchResult['fileSize'] as int?;
-
-        if (videoHash != null && videoHash.isNotEmpty) {
-          debugPrint('预计算哈希值成功: $videoHash');
-
-          // 需要在播放器创建或历史项创建时使用这个哈希值
-          _videoHashes[episode.id] = videoHash;
-          debugPrint('视频哈希值已缓存: ${episode.id} -> $videoHash');
-
-          // 同时保存文件名和文件大小信息
-          Map<String, dynamic> videoInfo = {
-            'hash': videoHash,
-            'fileName': fileName ?? '',
-            'fileSize': fileSize ?? 0
-          };
-          _videoInfos[episode.id] = videoInfo;
-          debugPrint('视频信息已缓存: ${episode.id} -> $videoInfo');
-        }
-
-        if (preMatchResult['success'] == true) {
-          debugPrint(
-              '预匹配成功: animeId=${preMatchResult['animeId']}, episodeId=${preMatchResult['episodeId']}');
-        } else {
-          debugPrint('预匹配未成功: ${preMatchResult['message']}');
-        }
-      }).catchError((e) {
-        debugPrint('预计算过程中出错: $e');
-      });
-
-      // 继续常规匹配流程
-      final playableItem =
-          await matcher.createPlayableHistoryItem(context, episode);
-
-      // 如果我们有这个视频的信息，添加到历史项中
-      if (playableItem != null) {
-        // 添加哈希值
-        if (_videoHashes.containsKey(episode.id)) {
-          final videoHash = _videoHashes[episode.id];
-          playableItem.videoHash = videoHash;
-          debugPrint('成功将哈希值 $videoHash 添加到历史记录项');
-        }
-
-        // 存储完整的视频信息，可用于后续弹幕匹配
-        if (_videoInfos.containsKey(episode.id)) {
-          final videoInfo = _videoInfos[episode.id]!;
-          debugPrint(
-              '已准备视频信息: ${videoInfo['fileName']}, 文件大小: ${videoInfo['fileSize']} 字节');
-        }
-      }
-
-      debugPrint(
-          '成功创建可播放历史项: ${playableItem?.animeName} - ${playableItem?.episodeTitle}, animeId=${playableItem?.animeId}, episodeId=${playableItem?.episodeId}');
-      return playableItem;
-    } catch (e) {
-      debugPrint('创建可播放历史记录项失败: $e');
-      // 出现错误时仍然返回基本的WatchHistoryItem，确保播放功能不会完全失败
-      return episode.toWatchHistoryItem();
+      return await EmbyDandanplayMatcher.instance.createPlayableHistoryItem(
+        context,
+        episode as EmbyEpisodeInfo,
+        isCancelled: isCancelled,
+      );
+    } catch (error) {
+      debugPrint('创建可播放历史记录项失败: ${error.runtimeType}');
+      return isCancelled() ? null : episode.toWatchHistoryItem();
     }
   }
 
@@ -645,32 +587,27 @@ class _MediaServerDetailPageState extends State<MediaServerDetailPage>
 
     try {
       final playableItem =
-          await _runDetailAutoMatchTask<WatchHistoryItem?>(() async {
+          await _runDetailAutoMatchTask<WatchHistoryItem>((isCancelled) async {
         if (widget.serverType == MediaServerType.jellyfin) {
           final movieInfo = JellyfinMovieInfo.fromDetail(
             _mediaDetail as JellyfinMediaItemDetail,
           );
           return JellyfinDandanplayMatcher.instance
-              .createPlayableHistoryItemFromMovie(context, movieInfo);
+              .createPlayableHistoryItemFromMovie(context, movieInfo,
+                  isCancelled: isCancelled);
         }
 
         final movieInfo = EmbyMovieInfo.fromDetail(
           _mediaDetail as EmbyMediaItemDetail,
         );
         return EmbyDandanplayMatcher.instance
-            .createPlayableHistoryItemFromMovie(context, movieInfo);
+            .createPlayableHistoryItemFromMovie(context, movieInfo,
+                  isCancelled: isCancelled);
       });
 
-      if (playableItem == null) {
-        if (!_detailAutoMatchCancelled && mounted) {
-          BlurSnackBar.show(context, '未能找到匹配的弹幕信息，但仍可播放。');
-          final basicItem = _movieHistoryItem();
-          Navigator.of(context).pop(basicItem);
-        }
-        return;
-      }
-
-      if (mounted) {
+      // A missing match already returns the basic history item. Null means
+      // the user cancelled, so keep the detail page open.
+      if (playableItem != null && mounted) {
         Navigator.of(context).pop(playableItem);
       }
     } catch (e) {
@@ -738,96 +675,77 @@ class _MediaServerDetailPageState extends State<MediaServerDetailPage>
     return Row(mainAxisSize: MainAxisSize.min, children: stars);
   }
 
-  Future<T?> _runDetailAutoMatchTask<T>(Future<T?> Function() task) async {
-    if (_isDetailAutoMatching) {
-      if (mounted) {
-        BlurSnackBar.show(context, '正在自动匹配，请稍候');
-      }
-      return null;
+  Future<T?> _runDetailAutoMatchTask<T>(
+    Future<T?> Function(bool Function() isCancelled) task,
+  ) async {
+    if (_isDetailAutoMatching || !mounted) return null;
+
+    final cancelled = Completer<void>();
+    setState(() => _activeMatch = cancelled);
+    bool isCancelled() =>
+        !mounted || cancelled.isCompleted || _activeMatch != cancelled;
+    void cancel() {
+      if (!cancelled.isCompleted) cancelled.complete();
     }
 
-    _updateDetailAutoMatchingState(true);
-    _detailAutoMatchCancelled = false;
-    _showDetailAutoMatchingDialog();
-
+    ModalRoute<dynamic>? progress;
+    final textColor = Theme.of(context).brightness == Brightness.dark
+        ? Colors.white
+        : Colors.black87;
     try {
-      final result = await task();
-      if (_detailAutoMatchCancelled) {
-        if (mounted) {
-          BlurSnackBar.show(context, '已取消自动匹配');
-        }
-        return null;
-      }
-      return result;
-    } finally {
-      _hideDetailAutoMatchingDialog();
-      _updateDetailAutoMatchingState(false);
-    }
-  }
-
-  void _updateDetailAutoMatchingState(bool value) {
-    if (!mounted) {
-      _isDetailAutoMatching = value;
-      return;
-    }
-    if (_isDetailAutoMatching == value) {
-      return;
-    }
-    setState(() {
-      _isDetailAutoMatching = value;
-    });
-  }
-
-  void _showDetailAutoMatchingDialog() {
-    if (_detailAutoMatchDialogVisible || !mounted) {
-      return;
-    }
-    final bool isDark = Theme.of(context).brightness == Brightness.dark;
-    final Color textColor = isDark ? Colors.white : Colors.black87;
-
-    _detailAutoMatchDialogVisible = true;
-    BlurDialog.show(
-      context: context,
-      title: '正在自动匹配',
-      barrierDismissible: false,
-      contentWidget: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          SizedBox(height: 8),
-          AdaptiveMediaActivityIndicator(
-            color: textColor,
-          ),
-          SizedBox(height: 16),
-          Text(
-            '正在为当前条目匹配弹幕，请稍候…',
-            style: TextStyle(color: textColor, fontSize: 14),
-            textAlign: TextAlign.center,
-          ),
-        ],
-      ),
-      actions: [
-        HoverScaleTextButton(
-          onPressed: () {
-            _detailAutoMatchCancelled = true;
-            Navigator.of(context, rootNavigator: true).pop();
-          },
-          child: const Text('中断匹配', style: TextStyle(color: Colors.redAccent)),
+      final dialog = BlurDialog.show<void>(
+        context: context,
+        title: '正在自动匹配',
+        barrierDismissible: false,
+        contentWidget: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 8),
+            AdaptiveMediaActivityIndicator(color: textColor),
+            const SizedBox(height: 16),
+            Text(
+              '正在为当前条目匹配弹幕，请稍候…',
+              style: TextStyle(color: textColor, fontSize: 14),
+              textAlign: TextAlign.center,
+            ),
+          ],
         ),
-      ],
-    ).whenComplete(() {
-      _detailAutoMatchDialogVisible = false;
-    });
-  }
-
-  void _hideDetailAutoMatchingDialog() {
-    if (!_detailAutoMatchDialogVisible) {
-      return;
+        actionsBuilder: (dialogContext) {
+          progress = ModalRoute.of(dialogContext);
+          return [
+            HoverScaleTextButton(
+              onPressed: cancel,
+              child: const Text('中断匹配',
+                  style: TextStyle(color: Colors.redAccent)),
+            ),
+          ];
+        },
+      );
+      // System back and the phone sheet close button also cancel the task.
+      unawaited(dialog.then((_) => cancel()));
+      final result = await Future.any<T?>([
+        task(isCancelled),
+        cancelled.future.then<T?>((_) => null),
+      ]);
+      return isCancelled() ? null : result;
+    } finally {
+      // The job may finish before the progress route has been built. Only
+      // close its own route, even if another dialog has since opened.
+      if (progress == null && !cancelled.isCompleted) {
+        await WidgetsBinding.instance.endOfFrame;
+      }
+      final route = progress;
+      if (route != null && route.isActive) {
+        if (route.isCurrent) {
+          route.navigator?.pop();
+        } else {
+          route.navigator?.removeRoute(route);
+        }
+      }
+      if (mounted && _activeMatch == cancelled) {
+        setState(() => _activeMatch = null);
+      }
     }
-    if (!mounted) {
-      _detailAutoMatchDialogVisible = false;
-      return;
-    }
-    Navigator.of(context, rootNavigator: true).pop();
   }
 
   bool get _isLargeScreenDarkMode {
@@ -1851,51 +1769,19 @@ class _MediaServerDetailPageState extends State<MediaServerDetailPage>
       return;
     }
     try {
-      BlurSnackBar.show(context, '准备播放: ${episode.name}');
-
-      debugPrint('准备创建播放会话');
-
       final skipDanmakuMatching =
           context.read<SettingsProvider>().skipDanmakuMatching;
-      if (mounted && !skipDanmakuMatching) {
-        BlurSnackBar.show(context, '正在匹配弹幕信息...');
+      if (skipDanmakuMatching) {
+        BlurSnackBar.show(context, '准备播放: ${episode.name}');
       }
-
-      final historyItem = skipDanmakuMatching
+      final WatchHistoryItem? historyItem = skipDanmakuMatching
           ? episode.toWatchHistoryItem()
-          : await _runDetailAutoMatchTask<WatchHistoryItem?>(
-              () => _createWatchHistoryItem(episode),
+          : await _runDetailAutoMatchTask<WatchHistoryItem>(
+              (isCancelled) => _createWatchHistoryItem(episode, isCancelled),
             );
-      if (historyItem == null) return;
+      if (historyItem == null || !mounted) return;
 
-      debugPrint(
-          '成功获取历史记录项: ${historyItem.animeName} - ${historyItem.episodeTitle}, animeId=${historyItem.animeId}, episodeId=${historyItem.episodeId}');
-
-      if (historyItem.animeId == null || historyItem.episodeId == null) {
-        debugPrint('警告: 从 JellyfinDandanplayMatcher 获得的 historyItem 缺少弹幕 ID');
-        debugPrint('  animeId: ${historyItem.animeId}');
-        debugPrint('  episodeId: ${historyItem.episodeId}');
-      } else {
-        debugPrint('确认: historyItem 包含有效的弹幕 ID');
-        debugPrint('  animeId: ${historyItem.animeId}');
-        debugPrint('  episodeId: ${historyItem.episodeId}');
-      }
-
-      var playableHistoryItem = WatchHistoryItem(
-        filePath: historyItem.filePath,
-        animeName: historyItem.animeName,
-        episodeTitle: historyItem.episodeTitle,
-        episodeId: historyItem.episodeId,
-        animeId: historyItem.animeId,
-        watchProgress: historyItem.watchProgress,
-        lastPosition: historyItem.lastPosition,
-        duration: historyItem.duration,
-        lastWatchTime: historyItem.lastWatchTime,
-        thumbnailPath: historyItem.thumbnailPath,
-        isFromScan: false,
-        videoHash: historyItem.videoHash,
-      );
-
+      var playableHistoryItem = historyItem.copyWith(isFromScan: false);
       final selected = await EpisodeFileSelectionService.select(
         context,
         PlayableItem(

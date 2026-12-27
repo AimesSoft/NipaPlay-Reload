@@ -19,8 +19,12 @@ void main() {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   Object? containerReply;
   Object? tracksReply;
+  final calls = <String>[];
+  Completer<void>? readingContainer;
 
   setUp(() {
+    calls.clear();
+    readingContainer = null;
     debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
     containerReply = jsonEncode({
       'ok': true,
@@ -40,9 +44,11 @@ void main() {
       ],
     });
     messenger.setMockMethodCallHandler(playerChannel, (call) async {
+      calls.add(call.method);
       if (call.method == 'create') return 9;
       if (call.method == 'invokeJson' &&
           (call.arguments as Map)['method'] == 'container') {
+        readingContainer?.complete();
         return containerReply;
       }
       if (call.method == 'invokeJson' &&
@@ -114,6 +120,36 @@ void main() {
     return player;
   }
 
+  test('late presentation samples do not erase a step from a rapid burst',
+      () async {
+    final player = await opened();
+    addTearDown(player.disposeAsync);
+    await player.seekAndWait(position: 5005);
+    expect(await player.stepForward(), 5047);
+    await emit({
+      'kind': ErikaEventKind.positionChanged.index,
+      'positionMicros': 5005000,
+    });
+    expect(await player.stepForward(), 5088);
+    await emit({
+      'kind': ErikaEventKind.positionChanged.index,
+      'positionMicros': 5046000,
+    });
+    expect(await player.stepBackward(), 5047);
+    expect(await player.stepBackward(), 5005);
+    await player.seekAndWait(position: 0);
+    expect(await player.stepBackward(), isNull);
+  });
+
+  test('a step after an unconfirmed seek starts at the next frame boundary',
+      () async {
+    final player = await opened();
+    addTearDown(player.disposeAsync);
+    await player.seekAndWait(position: 8400);
+    expect(await player.stepForward(), 8467);
+    expect(await player.stepBackward(), 8425);
+  });
+
   test('external subtitle failure cannot fail the Erika media open plan',
       () async {
     var subtitleCalls = 0;
@@ -162,6 +198,8 @@ void main() {
       // The parameters event that follows the track list keeps what it said.
       expect(player.mediaInfo.video!.single.codecName, 'hevc');
       expect(player.mediaInfo.video!.single.codec.width, 3840);
+      expect(player.mediaInfo.video!.single.codec.frameRate, 24000 / 1001);
+      expect(player.mediaInfo.video!.single.codec.bitRate, 7000000);
       final video = player.mediaInfo.video!.single.codec.name!;
       expect(video, contains('bitRate: 7000000'));
       expect(video, contains('23.976'));
@@ -191,6 +229,39 @@ void main() {
     } finally {
       player.dispose();
     }
+  });
+
+  test('late media facts cannot repopulate the next episode', () async {
+    final player = await opened();
+    final reply = Completer<Object?>();
+    final original = containerReply;
+    final started = readingContainer = Completer<void>();
+    containerReply = reply.future;
+    try {
+      final pending = player.getDetailedMediaInfoAsync();
+      await started.future.timeout(const Duration(seconds: 2));
+      player.setMedia('next.mkv', PlayerMediaType.video);
+      calls.clear();
+      reply.complete(original);
+      final info = await pending;
+      expect(info['container'], isNull);
+      expect(player.containerFormat, isNull);
+      expect(calls, isEmpty,
+          reason: 'no further diagnostics on behalf of the old episode');
+    } finally {
+      await player.disposeAsync();
+    }
+  });
+
+  test('retired players answer diagnostics from the last snapshot', () async {
+    final player = await opened();
+    await player.readMediaFacts();
+    await player.disposeAsync();
+    calls.clear();
+    await player.readMediaFacts();
+    final info = await player.getDetailedMediaInfoAsync();
+    expect(info['container'], isNotNull);
+    expect(calls, isEmpty);
   });
 
   test('an Erika without the container method leaves it unknown', () async {

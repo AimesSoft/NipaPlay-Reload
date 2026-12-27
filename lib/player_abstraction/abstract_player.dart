@@ -29,6 +29,13 @@ abstract interface class BufferingAwarePlayer {
   ValueListenable<bool> get buffering;
 }
 
+/// Adds an audio file to an open video. A slow lookup must never modify
+/// a later playback session, even when the same URL was opened again.
+abstract interface class ExternalAudioPlayer {
+  Listenable get audioTrackChanges;
+  Future<bool> attachExternalAudio(String path, {bool Function()? isCurrent});
+}
+
 /// Optional capability for backends whose external subtitle replacement is
 /// completed through an asynchronous platform bridge.
 abstract interface class AsyncExternalSubtitlePlayer {
@@ -197,9 +204,9 @@ abstract class AbstractPlayer {
   /// 设置播放速度
   void setPlaybackRate(double rate);
 
-  /// 逐帧前进（暂停后前进一帧）
-  void stepForward();
+  /// 暂停后前进一帧。返回视频画面的时间（毫秒），未执行时返回 null。
+  Future<int?> stepForward();
 
-  /// 逐帧后退（暂停后后退一帧）
-  void stepBackward();
+  /// 暂停后后退一帧，返回值同 [stepForward]。
+  Future<int?> stepBackward();
 }

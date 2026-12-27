@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 
 import '../../harness_redaction.dart';
 import '../kernel/driver.dart';
+import '../kernel/op_queue.dart';
 import '../kernel/track_match.dart';
 import '../perf/budget.dart';
 import '../progress/records.dart';
@@ -374,6 +375,7 @@ final class PlaybackSession {
   Duration? _landed;
   int _eventSeq = 0;
   int _commandSeq = 0;
+  int _latestSeek = 0;
   bool _started = false;
   Future<void>? _closing;
   Timer? _saver;
@@ -393,6 +395,16 @@ final class PlaybackSession {
   Stream<PlaybackEvent> get events => _events.stream;
   KernelDriver? get driver => _driver;
 
+  // Frame navigation spans several driver calls (pause, frame timing, seek).
+  // Keep that sequence ordered, without delaying ordinary transport commands.
+  KernelOpQueue? _frameSteps;
+  KernelOpQueue get frameSteps => _frameSteps ??= KernelOpQueue();
+
+  void _cancelFrameSteps() {
+    _frameSteps?.fence();
+    _frameSteps = null;
+  }
+
   /// How many kernel instances this session has been on (one more at every
   /// swap).
   int kernelGeneration = 1;
@@ -407,6 +419,7 @@ final class PlaybackSession {
   /// intent crosses the old instance's fence; the session, its lease and
   /// its watch record stay. One swap at a time, in the order asked.
   Future<JsonMap> swapKernel(KernelId kernel, {required String origin}) {
+    _cancelFrameSteps();
     final result = _swapTurn.then((_) => _swapKernel(kernel, origin));
     _swapTurn = result.then((_) {}, onError: (Object _) {});
     return result;
@@ -807,6 +820,7 @@ final class PlaybackSession {
   Future<CommandReceipt> setPaused(bool paused, {required String origin}) async {
     final seq = ++_commandSeq;
     if (_phase.value.done) return _receipt(seq, 'set_paused', 'session_closed');
+    if (!paused) _cancelFrameSteps();
     _setTransport(
         _transport.value.copyWith(playIntent: !paused, intentBy: origin));
     // While opening the plan applies the intent at its end.
@@ -824,9 +838,12 @@ final class PlaybackSession {
   void togglePlay({required String origin}) =>
       unawaited(setPaused(_transport.value.playIntent, origin: origin));
 
+  /// A seek-only kernel aims inside a frame to avoid crossing its boundary.
+  /// [pictureTime] is the timestamp of that frame for the paused clock.
   Future<CommandReceipt> seek(Duration to,
-      {required String origin, bool exact = true}) async {
-    final seq = ++_commandSeq;
+      {required String origin, bool exact = true, Duration? pictureTime}) async {
+    final seq = _latestSeek = ++_commandSeq;
+    if (pictureTime == null) _cancelFrameSteps();
     if (_phase.value.done) return _receipt(seq, 'seek', 'session_closed');
     final length = duration;
     var target = to < Duration.zero ? Duration.zero : to;
@@ -853,7 +870,7 @@ final class PlaybackSession {
     } on KernelFenced {
       return _receipt(seq, 'seek', 'session_closed');
     }
-    if (outcome.result == SeekResult.superseded) {
+    if (outcome.result == SeekResult.superseded || seq != _latestSeek) {
       return _receipt(seq, 'seek', 'superseded');
     }
     final current = _transport.value;
@@ -862,9 +879,16 @@ final class PlaybackSession {
     }
     final playing = current.observed == KernelTransport.playing;
     final landed = outcome.landed;
-    clock.anchor(landed ?? target,
-        advancing: playing,
-        source: landed == null ? 'seek_rejected' : 'seek_landed');
+    if (pictureTime != null &&
+        !playing &&
+        landed != null &&
+        (landed - target).abs() <= PlaybackClock.driftLimit) {
+      clock.anchor(pictureTime, advancing: false, source: 'frame_interval_seek');
+    } else {
+      clock.anchor(landed ?? target,
+          advancing: playing,
+          source: landed == null ? 'seek_rejected' : 'seek_landed');
+    }
     _emit('seek_settled', {
       'targetMs': target.inMilliseconds,
       'landedMs': landed?.inMilliseconds,
@@ -1065,6 +1089,7 @@ final class PlaybackSession {
       _closing ??= _close(reason);
 
   Future<void> _close(String reason) async {
+    _cancelFrameSteps();
     final wasOpen = _phase.value.open;
     _saver?.cancel();
     _saver = null;

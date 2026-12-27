@@ -7,6 +7,7 @@ import 'package:nipa_harness/nipa_harness.dart';
 import 'package:nipaplay/player_abstraction/abstract_player.dart'
     show PlayerNativeLogTap;
 import 'package:nipaplay/player_abstraction/hwdec_type.dart';
+import 'package:nipaplay/player_abstraction/mdk_frame_step.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/arbiter.dart';
@@ -1033,7 +1034,9 @@ final class MdkDriver implements KernelDriver, MdkNative, KernelFrameFeatures {
           // Paused, the picture follows only if MDK plays a moment; not if
           // another seek is already asked (it draws its own).
           if (_observed != KernelTransport.playing && ticket == _seekTicket) {
-            landed = await _drawPaused(landed);
+            // Seeking to the rounded PTS a second time can move MDK back
+            // another frame. Redraw at the original exact request.
+            landed = await _drawPaused(exact ? target : landed);
           }
           _sample(landed, advancing: _observed == KernelTransport.playing);
           return SeekOutcome(SeekResult.done, landed);
@@ -1068,8 +1071,11 @@ final class MdkDriver implements KernelDriver, MdkNative, KernelFrameFeatures {
 
   @override
   Future<SeekOutcome> stepFrame(int delta) => _queue.run(() async {
-    final result = await _player.seek(position: delta,
-        flags: const mdk.SeekFlag(mdk.SeekFlag.frame | mdk.SeekFlag.fromNow));
+    final step = mdkFrameStep(_where().inMilliseconds, delta > 0);
+    if (step == null) return const SeekOutcome(SeekResult.rejected, null);
+    final result = await _player
+        .seek(position: step.position, flags: step.flags)
+        .timeout(const Duration(seconds: 3), onTimeout: () => -3);
     _queue.live();
     if (result < 0) return SeekOutcome(SeekResult.rejected, null, code: result);
     final landed = Duration(milliseconds: result);

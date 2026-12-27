@@ -66,13 +66,13 @@ class NipaplayServerRouter {
 
   final Map<String, int> _consecutiveFailures = {};
 
-  ServerRoutingSnapshot? _snapshot;
+  Future<void>? _regionDetection;
 
   /// 最近一次判定/切换后的状态，供界面订阅。
   final ValueNotifier<ServerRoutingSnapshot?> snapshotNotifier =
       ValueNotifier<ServerRoutingSnapshot?>(null);
 
-  ServerRoutingSnapshot? get snapshot => _snapshot;
+  ServerRoutingSnapshot? get snapshot => snapshotNotifier.value;
 
   /// 国内备用服务器的归属地接口地址。
   static Uri get regionProbeUri =>
@@ -82,47 +82,26 @@ class NipaplayServerRouter {
   ///
   /// [forceRefresh] 为 true 时忽略自动判定缓存并重新探测。
   Future<String> effectiveServer({bool forceRefresh = false}) async {
-    final mode = await NetworkSettings.getDandanplayServerMode();
-    final String server;
-    if (mode == DandanplayServerMode.custom) {
-      server = await NetworkSettings.getDandanplayServer();
-    } else {
-      server = await officialServer(forceRefresh: forceRefresh);
+    final prefs = await SharedPreferences.getInstance();
+    if (NetworkSettings.serverModeOf(prefs) == DandanplayServerMode.auto) {
+      await _ensureAutoRegion(prefs, forceRefresh: forceRefresh);
     }
-    await _publishSnapshot(server);
-    return server;
+    return _publishSnapshot(prefs);
   }
 
   /// 只考虑官方主/备用服务器时的选择结果（自定义网关不参与）。
   ///
   /// 用于随机推荐、日志分享等只部署在官方站点上的接口。
   Future<String> officialServer({bool forceRefresh = false}) async {
-    final mode = await NetworkSettings.getDandanplayServerMode();
-    switch (mode) {
-      case DandanplayServerMode.hongKong:
-        return NetworkSettings.hongKongServer;
-      case DandanplayServerMode.china:
-        return NetworkSettings.chinaServer;
-      case DandanplayServerMode.custom:
-      case DandanplayServerMode.auto:
-        break;
-    }
-    if (forceRefresh) {
-      await NetworkSettings.clearAutoRegion();
-      await _detectAndCacheRegion();
-    } else {
-      await _ensureAutoRegion();
-    }
     final prefs = await SharedPreferences.getInstance();
-    final failover = NetworkSettings.activeFailover(prefs);
-    if (failover != null) return failover;
-    return prefs.getString(NetworkSettings.autoRegionKey) ==
-            NetworkSettings.autoRegionChina
-        ? NetworkSettings.chinaServer
-        : NetworkSettings.hongKongServer;
+    final mode = NetworkSettings.serverModeOf(prefs);
+    if (mode == DandanplayServerMode.auto ||
+        mode == DandanplayServerMode.custom) {
+      await _ensureAutoRegion(prefs, forceRefresh: forceRefresh);
+    }
+    return NetworkSettings.serverOf(prefs, officialOnly: true);
   }
 
-  /// 官方站点根地址（去掉网关路径前缀）。
   Future<String> officialSiteBase({bool forceRefresh = false}) async {
     return NetworkSettings.siteRootOf(
       await officialServer(forceRefresh: forceRefresh),
@@ -131,25 +110,30 @@ class NipaplayServerRouter {
 
   /// 主动刷新自动判定（网络设置界面“网络诊断”和模式切换时使用）。
   Future<String> refresh() async {
+    _consecutiveFailures.clear();
     await NetworkSettings.clearFailover();
-    final mode = await NetworkSettings.getDandanplayServerMode();
-    if (mode == DandanplayServerMode.auto) {
-      await NetworkSettings.clearAutoRegion();
-      await _detectAndCacheRegion();
+    return effectiveServer(forceRefresh: true);
+  }
+
+  Future<void> _ensureAutoRegion(
+    SharedPreferences prefs, {
+    required bool forceRefresh,
+  }) {
+    final pending = _regionDetection;
+    if (pending != null) return pending;
+    if (!forceRefresh &&
+        NetworkSettings.cachedAutoRegion(prefs, regionTtl) != null) {
+      return Future<void>.value();
     }
-    return effectiveServer();
+    // 启动时弹幕、元数据和站点请求会并发抵达。主动刷新也可复用正在进行的探测，
+    // 直到新结果可用前，保留上次的可用线路供同步读取。
+    return _regionDetection = _detectAndCacheRegion(prefs).whenComplete(() {
+      _regionDetection = null;
+    });
   }
 
-  Future<void> _ensureAutoRegion() async {
-    final prefs = await SharedPreferences.getInstance();
-    if (NetworkSettings.cachedAutoRegion(prefs, regionTtl) != null) return;
-    await _detectAndCacheRegion();
-  }
-
-  /// 执行一次「IP 归属地 + 可达性」判定并写入缓存。
-  Future<void> _detectAndCacheRegion() async {
-    // HTTPS 页面无法直接请求 http:// 的国内备用服务器（混合内容会被浏览器拦截），
-    // 此时只能使用香港域名服务器。
+  Future<void> _detectAndCacheRegion(SharedPreferences prefs) async {
+    final initialMode = NetworkSettings.serverModeOf(prefs);
     if (kIsWeb && Uri.base.scheme == 'https') {
       await NetworkSettings.cacheAutoRegion(NetworkSettings.autoRegionOverseas);
       return;
@@ -163,6 +147,8 @@ class NipaplayServerRouter {
     final chinaLatency = await chinaFuture;
     final hongKongLatency = await hongKongFuture;
 
+    // 切换模式会清除自动判定，旧请求不能把它写回。
+    if (NetworkSettings.serverModeOf(prefs) != initialMode) return;
     final decision = _decideRegion(
       region: region,
       chinaLatency: chinaLatency,
@@ -223,9 +209,9 @@ class NipaplayServerRouter {
     final uri = regionProbeUri;
     final stopwatch = Stopwatch()..start();
     try {
-      final response = await http
-          .get(uri, headers: const {'Accept': 'application/json'})
-          .timeout(_regionProbeTimeout);
+      final response = await http.get(uri, headers: const {
+        'Accept': 'application/json'
+      }).timeout(_regionProbeTimeout);
       stopwatch.stop();
       if (response.statusCode != 200) return null;
       final decoded = json.decode(utf8.decode(response.bodyBytes));
@@ -246,8 +232,7 @@ class NipaplayServerRouter {
     final uri = Uri.parse('$server/healthz');
     final stopwatch = Stopwatch()..start();
     try {
-      final response =
-          await http.get(uri).timeout(_healthTimeout);
+      final response = await http.get(uri).timeout(_healthTimeout);
       stopwatch.stop();
       if (response.statusCode != 200) return null;
       return stopwatch.elapsed;
@@ -264,7 +249,7 @@ class NipaplayServerRouter {
   }
 
   /// 请求失败时累计计数，达到阈值后由备用服务器临时接管。
-  void reportFailure(Uri uri) {
+  Future<void> reportFailure(Uri uri) async {
     final server = _officialServerFor(uri);
     if (server == null) return;
     final failures = (_consecutiveFailures[server] ?? 0) + 1;
@@ -273,19 +258,16 @@ class NipaplayServerRouter {
       return;
     }
     _consecutiveFailures[server] = 0;
-    unawaited(_failoverTo(server));
+    await _failoverTo(server);
   }
 
   Future<void> _failoverTo(String failedServer) async {
-    final mode = await NetworkSettings.getDandanplayServerMode();
-    if (mode == DandanplayServerMode.custom) return;
-
     final prefs = await SharedPreferences.getInstance();
-    final current = NetworkSettings.activeFailover(prefs);
-    if (current != null && current != failedServer) {
-      // 备用服务器也在失败，不要来回抖动。
+    if (NetworkSettings.serverModeOf(prefs) != DandanplayServerMode.auto) {
       return;
     }
+    // 冷却期内即便备用线路也失败，仍保留当前选择，避免两地来回切换。
+    if (NetworkSettings.activeFailover(prefs) != null) return;
 
     final backup = NetworkSettings.officialServers.firstWhere(
       (server) => server != failedServer,
@@ -295,7 +277,7 @@ class NipaplayServerRouter {
 
     await NetworkSettings.markFailover(backup, failoverCooldown);
     debugPrint('[网关路由] $failedServer 连续失败，临时切换到备用服务器 $backup');
-    await _publishSnapshot(backup);
+    _publishSnapshot(prefs);
   }
 
   static String? _officialServerFor(Uri uri) {
@@ -310,23 +292,39 @@ class NipaplayServerRouter {
     return null;
   }
 
-  Future<void> _publishSnapshot(String effectiveServer) async {
-    final mode = await NetworkSettings.getDandanplayServerMode();
-    final prefs = await SharedPreferences.getInstance();
-    final failover = NetworkSettings.activeFailover(prefs);
-    final snapshot = ServerRoutingSnapshot(
+  String _publishSnapshot(SharedPreferences prefs) {
+    final mode = NetworkSettings.serverModeOf(prefs);
+    final effectiveServer = NetworkSettings.serverOf(prefs);
+    final failover = mode == DandanplayServerMode.auto
+        ? NetworkSettings.activeFailover(prefs)
+        : null;
+    final region = prefs.getString(NetworkSettings.autoRegionKey);
+    final ip = region == null ? null : _lastIp;
+    final china = region == null ? null : _lastChinaLatency;
+    final hongKong = region == null ? null : _lastHongKongLatency;
+    final previous = snapshot;
+    if (previous != null &&
+        previous.mode == mode &&
+        previous.effectiveServer == effectiveServer &&
+        previous.detectedRegion == region &&
+        previous.detectedIp == ip &&
+        previous.chinaLatency == china &&
+        previous.hongKongLatency == hongKong &&
+        previous.failoverServer == failover) {
+      return effectiveServer;
+    }
+    snapshotNotifier.value = ServerRoutingSnapshot(
       mode: mode,
       effectiveServer: effectiveServer,
-      detectedRegion: prefs.getString(NetworkSettings.autoRegionKey),
-      detectedIp: _lastIp,
-      chinaLatency: _lastChinaLatency,
-      hongKongLatency: _lastHongKongLatency,
+      detectedRegion: region,
+      detectedIp: ip,
+      chinaLatency: china,
+      hongKongLatency: hongKong,
       failoverServer: failover,
       failoverActive: failover != null,
       refreshedAt: DateTime.now(),
     );
-    _snapshot = snapshot;
-    snapshotNotifier.value = snapshot;
+    return effectiveServer;
   }
 }
 

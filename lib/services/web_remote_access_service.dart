@@ -56,7 +56,11 @@ class WebRemoteAccessService {
   }
 
   static String? resolveBaseUrlFromOrigin() {
-    final origin = Uri.base.origin.trim();
+    final base = Uri.base;
+    if ((base.scheme != 'http' && base.scheme != 'https') || base.host.isEmpty) {
+      return null;
+    }
+    final origin = base.origin.trim();
     if (origin.isNotEmpty && origin != 'null') {
       return normalizeBaseUrl(origin);
     }

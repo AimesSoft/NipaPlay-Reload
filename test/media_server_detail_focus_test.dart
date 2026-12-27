@@ -8,6 +8,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:nipaplay/pages/media_server_detail_page.dart';
+import 'package:nipaplay/player_abstraction/player_factory.dart';
+import 'package:nipaplay/providers/settings_provider.dart';
+import 'package:nipaplay/services/jellyfin_dandanplay_matcher.dart'
+    show AnimeMatchDialog;
 import 'package:nipaplay/providers/appearance_settings_provider.dart';
 import 'package:nipaplay/services/jellyfin_service.dart';
 import 'package:nipaplay/services/large_screen_ui_sfx_service.dart';
@@ -224,6 +228,103 @@ void main() {
     expect(_focusOf(tester, 'Dialog action').hasPrimaryFocus, isTrue);
   });
 
+  for (final movie in [false, true]) {
+    testDetailWidgets(
+        'cancel ${movie ? 'movie' : 'episode'} matching before a slow search returns',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({
+        'dandanplay_server_url':
+            'https://fixture-${movie ? 'movie' : 'episode'}.test',
+        'custom_player_ua': 'Fixture/1',
+        'skip_danmaku_matching': false,
+      });
+      await PlayerFactory.initialize();
+      fixture.type = movie ? 'Movie' : 'Series';
+      fixture.completeImmediately = true;
+      fixture.search = Completer<http.Response>();
+      await _openDetail(tester);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(movie ? '播放' : '1. Episode s1-1').last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(fixture.searchCount, 1);
+      expect(find.text('中断匹配'), findsOneWidget);
+      await tester.tap(find.text('中断匹配'));
+      await tester.pumpAndSettle();
+      expect(find.byType(MediaServerDetailPage), findsOneWidget);
+      expect(find.text('正在匹配'), findsNothing);
+      if (movie) expect(find.text('播放'), findsWidgets);
+      fixture.search!.complete(fixture._json({'animes': []}));
+      await tester.pumpAndSettle();
+      expect(find.byType(AnimeMatchDialog), findsNothing);
+      expect(find.byType(MediaServerDetailPage), findsOneWidget);
+      expect(fixture.searchCount, 1);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final action in ['skip', 'close', 'back']) {
+    testDetailWidgets('manual movie matching respects $action', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        'dandanplay_server_url': 'https://movie-$action.test',
+        'custom_player_ua': 'Fixture/1',
+        'skip_danmaku_matching': false,
+      });
+      await PlayerFactory.initialize();
+      fixture.type = 'Movie';
+      fixture.search = Completer<http.Response>();
+      await _openDetail(tester);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('播放').last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      fixture.search!.complete(fixture._json({'animes': []}));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.byType(AnimeMatchDialog), findsOneWidget);
+      switch (action) {
+        case 'skip':
+          await tester.tap(find.text('跳过匹配'));
+        case 'close':
+          await tester.tap(find.byTooltip('取消匹配并返回'));
+        case 'back':
+          await tester.binding.handlePopRoute();
+      }
+      await tester.pumpAndSettle();
+      expect(find.byType(AnimeMatchDialog), findsNothing);
+      expect(find.text('中断匹配'), findsNothing);
+      expect(find.byType(MediaServerDetailPage),
+          action == 'skip' ? findsNothing : findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testDetailWidgets(
+      'back cancels the progress route even before a search returns',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'dandanplay_server_url': 'https://progress.test',
+      'custom_player_ua': 'Fixture/1',
+      'skip_danmaku_matching': false,
+    });
+    await PlayerFactory.initialize();
+    fixture.type = 'Movie';
+    fixture.search = Completer<http.Response>();
+    await _openDetail(tester);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('播放').last);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    fixture.search!.complete(fixture._json({'animes': []}));
+    await tester.pumpAndSettle();
+    expect(find.text('中断匹配'), findsNothing);
+    expect(find.byType(AnimeMatchDialog), findsNothing);
+    expect(find.byType(MediaServerDetailPage), findsOneWidget);
+    expect(find.text('播放'), findsWidgets);
+  });
+
   testDetailWidgets('movie details focus the play action', (tester) async {
     fixture.type = 'Movie';
     await _openDetail(tester);
@@ -248,6 +349,7 @@ Future<FocusNode> _openDetail(WidgetTester tester) async {
   await tester.pumpWidget(
     MultiProvider(
       providers: [
+        ChangeNotifierProvider(create: (_) => SettingsProvider()),
         ChangeNotifierProvider(create: (_) => AppearanceSettingsProvider()),
         ChangeNotifierProvider(create: (_) => LargeScreenUiSfxService()),
       ],
@@ -301,12 +403,18 @@ Future<void> _waitForSeason(
 
 class _DetailFixture {
   String type = 'Series';
+  Completer<http.Response>? search;
+  int searchCount = 0;
   bool completeImmediately = false;
   final requestedSeasons = <String>[];
   final _episodes = <String, Completer<http.Response>>{};
 
   Future<http.Response> handleRequest(http.Request request) async {
     final path = request.url.path;
+    if (path == '/api/v2/search/anime' && search != null) {
+      searchCount++;
+      return search!.future;
+    }
     if (path == '/Users/user/Items/media') {
       return _json({'Id': 'media', 'Name': 'Test media', 'Type': type});
     }

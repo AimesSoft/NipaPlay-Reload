@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import 'package:nipaplay/services/debug_log_service.dart';
+import 'package:nipaplay/widgets/debug_log_scroll_controller.dart';
 import 'package:nipaplay/services/log_share_service.dart';
 import 'package:nipaplay/utils/settings_storage.dart';
 import 'package:nipaplay/themes/cupertino/widgets/cupertino_bottom_sheet.dart';
@@ -18,7 +19,7 @@ class CupertinoDebugLogViewerSheet extends StatefulWidget {
 
 class _CupertinoDebugLogViewerSheetState
     extends State<CupertinoDebugLogViewerSheet> {
-  final ScrollController _scrollController = ScrollController();
+  final _scrollController = DebugLogScrollController();
   final TextEditingController _searchController = TextEditingController();
 
   final List<String> _logLevels = const [
@@ -28,26 +29,23 @@ class _CupertinoDebugLogViewerSheetState
     'WARN',
     'ERROR'
   ];
-  List<String> _availableTags = const ['全部'];
-
-  late final DebugLogService _logService;
+  final _logService = DebugLogService();
+  late final _view = DebugLogView(_logService);
 
   double _scrollOffset = 0;
   String _selectedLevel = '全部';
   String _selectedTag = '全部';
   String _searchQuery = '';
   bool _showTimestamp = true;
-  bool _autoScroll = false;
+  bool get _autoScroll => _scrollController.enabled;
   bool _isUploading = false;
 
   @override
   void initState() {
     super.initState();
-    _logService = DebugLogService();
     _logService.addListener(_handleLogsUpdated);
     _searchController.addListener(_handleSearchChanged);
     _scrollController.addListener(_handleScroll);
-    _syncAvailableTags();
     _loadPreferences();
   }
 
@@ -64,7 +62,7 @@ class _CupertinoDebugLogViewerSheetState
 
   void _handleScroll() {
     if (!mounted) return;
-    _scrollOffset = _scrollController.offset;
+    _scrollOffset = _scrollController.position.extentBefore;
     if (!(ModalRoute.of(context)?.isCurrent ?? true)) return;
     CupertinoBottomSheetScope.maybeOf(context)
         ?.pageController
@@ -81,11 +79,11 @@ class _CupertinoDebugLogViewerSheetState
   void _handleLogsUpdated() {
     if (!mounted) return;
     setState(() {
-      _syncAvailableTags();
+      if (_selectedTag != '全部' && !_logService.hasTag(_selectedTag)) {
+        _selectedTag = '全部';
+      }
     });
-    if (_autoScroll) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
-    }
+    _scrollController.followLatest();
   }
 
   Future<void> _loadPreferences() async {
@@ -100,58 +98,15 @@ class _CupertinoDebugLogViewerSheetState
     if (!mounted) return;
     setState(() {
       _showTimestamp = showTimestamp;
-      _autoScroll = autoScroll;
+      _scrollController.enabled = autoScroll;
     });
   }
 
-  void _syncAvailableTags() {
-    final tags = _logService.logEntries
-        .map((entry) => entry.tag)
-        .toSet()
-        .toList()
-      ..sort();
-    final newList = ['全部', ...tags];
-    _availableTags = newList;
-    if (!_availableTags.contains(_selectedTag)) {
-      _selectedTag = '全部';
-    }
-  }
-
-  (int, String, String, String)? _filterKey;
-  List<LogEntry> _filteredSnapshot = const [];
-
-  List<LogEntry> _filteredLogs() {
-    final key = (
-      _logService.revision,
-      _selectedLevel,
-      _selectedTag,
-      _searchQuery.toLowerCase()
-    );
-    if (_filterKey == key) return _filteredSnapshot;
-    _filterKey = key;
-    Iterable<LogEntry> logs = _logService.logEntries;
-    if (_selectedLevel != '全部') {
-      logs = logs.where((entry) => entry.level == _selectedLevel);
-    }
-    if (_selectedTag != '全部') {
-      logs = logs.where((entry) => entry.tag == _selectedTag);
-    }
-    if (_searchQuery.isNotEmpty) {
-      final query = _searchQuery.toLowerCase();
-      logs = logs.where((entry) => entry.message.toLowerCase().contains(query));
-    }
-    return _filteredSnapshot = logs.toList();
-  }
-
-  void _scrollToBottom() {
-    if (!_scrollController.hasClients) return;
-    final position = _scrollController.position.maxScrollExtent;
-    _scrollController.animateTo(
-      position,
-      duration: const Duration(milliseconds: 220),
-      curve: Curves.easeOut,
-    );
-  }
+  List<LogEntry> _filteredLogs() => _view.entries(
+        level: _selectedLevel == '全部' ? null : _selectedLevel,
+        tag: _selectedTag == '全部' ? null : _selectedTag,
+        search: _searchQuery,
+      );
 
   Future<void> _pickLevel() async {
     final result = await CupertinoBottomSheet.showSelection<String>(
@@ -178,7 +133,10 @@ class _CupertinoDebugLogViewerSheetState
       context: context,
       title: '选择日志标签',
       options: [
-        for (final tag in _availableTags)
+        for (final tag in [
+          '全部',
+          ..._logService.tags.where((tag) => tag != '全部')
+        ])
           CupertinoBottomSheetOption(
             label: tag,
             value: tag,
@@ -188,7 +146,7 @@ class _CupertinoDebugLogViewerSheetState
     );
     if (result != null && mounted) {
       setState(() {
-        _selectedTag = result;
+        _selectedTag = _logService.hasTag(result) ? result : '全部';
       });
     }
   }
@@ -275,56 +233,60 @@ class _CupertinoDebugLogViewerSheetState
 
   void _toggleAutoScroll(bool value) {
     setState(() {
-      _autoScroll = value;
+      _scrollController.enabled = value;
     });
     SettingsStorage.saveBool('debug_log_auto_scroll', value);
   }
 
   @override
   Widget build(BuildContext context) {
-    final double titleOpacity = (1.0 - (_scrollOffset / 18.0)).clamp(0.0, 1.0);
+    final logs = _filteredLogs();
+    final window = _scrollController.window(logs);
+    final double titleOpacity =
+        window.center != null && _scrollController.following
+            ? 0
+            : (1.0 - (_scrollOffset / 18.0)).clamp(0.0, 1.0);
 
-    return CupertinoBottomSheetContentLayout(
-      controller: _scrollController,
-      floatingTitleOpacity: titleOpacity,
-      sliversBuilder: (context, topSpacing) {
-        final logs = _filteredLogs();
-        return [
-          SliverToBoxAdapter(
-            child: _buildControlCard(context, topSpacing),
-          ),
-          SliverToBoxAdapter(
-            child: _buildStatusRow(context),
-          ),
-          if (logs.isEmpty)
-            SliverFillRemaining(
-              hasScrollBody: false,
-              child: Center(
-                child: Text(
-                  '尚未收集到日志，尝试执行一些操作后再试。',
-                  style: TextStyle(
-                    color: CupertinoDynamicColor.resolve(
-                      CupertinoColors.secondaryLabel,
-                      context,
+    return NotificationListener<ScrollNotification>(
+      onNotification: _scrollController.onScroll,
+      child: DefaultTextStyle(
+        style: CupertinoTheme.of(context).textTheme.textStyle,
+        child: CupertinoBottomSheetContentLayout(
+          controller: _scrollController,
+          center: window.center,
+          anchor: window.anchor,
+          floatingTitleOpacity: titleOpacity,
+          sliversBuilder: (context, topSpacing) {
+            return [
+              SliverToBoxAdapter(
+                child: _buildControlCard(context, topSpacing),
+              ),
+              SliverToBoxAdapter(
+                child: _buildStatusRow(context),
+              ),
+              if (logs.isEmpty)
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Center(
+                    child: Text(
+                      '尚未收集到日志，尝试执行一些操作后再试。',
+                      style: TextStyle(
+                        color: CupertinoDynamicColor.resolve(
+                          CupertinoColors.secondaryLabel,
+                          context,
+                        ),
+                      ),
+                      textAlign: TextAlign.center,
                     ),
                   ),
-                  textAlign: TextAlign.center,
-                ),
-              ),
-            )
-          else
-            SliverList(
-              delegate: SliverChildBuilderDelegate(
-                (context, index) {
-                  final entry = logs[index];
-                  return _buildLogEntry(context, entry);
-                },
-                childCount: logs.length,
-              ),
-            ),
-          const SliverPadding(padding: EdgeInsets.only(bottom: 32)),
-        ];
-      },
+                )
+              else
+                ...window.slivers(_buildLogEntry),
+              const SliverPadding(padding: EdgeInsets.only(bottom: 32)),
+            ];
+          },
+        ),
+      ),
     );
   }
 
@@ -370,47 +332,57 @@ class _CupertinoDebugLogViewerSheetState
                 ],
               ),
               const SizedBox(height: 16),
-              Row(
-                children: [
-                  Expanded(
-                    child: _buildToggleRow(
-                      context,
-                      label: '显示时间戳',
-                      value: _showTimestamp,
-                      onChanged: _toggleTimestamp,
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: _buildToggleRow(
-                      context,
-                      label: '自动滚动',
-                      value: _autoScroll,
-                      onChanged: _toggleAutoScroll,
-                    ),
-                  ),
-                ],
-              ),
+              LayoutBuilder(builder: (context, constraints) {
+                final timestamp = _buildToggleRow(
+                  context,
+                  label: '显示时间戳',
+                  value: _showTimestamp,
+                  onChanged: _toggleTimestamp,
+                );
+                final scroll = _buildToggleRow(
+                  context,
+                  label: '自动滚动',
+                  value: _autoScroll,
+                  onChanged: _toggleAutoScroll,
+                );
+                // Leave each switch room for its track, padding and the longer label.
+                final labelWidth =
+                    MediaQuery.textScalerOf(context).scale(13) * 5;
+                if (constraints.maxWidth < 2 * (labelWidth + 86) + 12) {
+                  return Column(spacing: 12, children: [timestamp, scroll]);
+                }
+                return Row(spacing: 12, children: [
+                  Expanded(child: timestamp),
+                  Expanded(child: scroll),
+                ]);
+              }),
               const SizedBox(height: 16),
               Wrap(
                 spacing: 12,
                 runSpacing: 12,
                 children: [
-                  _buildPrimaryActionButton(
+                  _buildActionButton(
                     context,
                     icon: CupertinoIcons.doc_on_doc,
                     label: '复制全部',
                     onPressed: _copyAllLogs,
                   ),
-                  _buildSecondaryActionButton(
+                  _buildActionButton(
                     context,
+                    background: CupertinoColors.quaternarySystemFill,
+                    foreground: CupertinoColors.label,
                     icon: CupertinoIcons.qrcode,
                     label: '生成二维码',
                     loading: _isUploading,
                     onPressed: _showQRCode,
                   ),
-                  _buildDestructiveActionButton(
+                  _buildActionButton(
                     context,
+                    foreground: CupertinoColors.systemRed,
+                    background: CupertinoDynamicColor.resolve(
+                      CupertinoColors.systemRed,
+                      context,
+                    ).withValues(alpha: 0.12),
                     icon: CupertinoIcons.delete,
                     label: '清空日志',
                     onPressed: _clearLogs,
@@ -432,8 +404,10 @@ class _CupertinoDebugLogViewerSheetState
     final logs = _filteredLogs();
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 0, 24, 12),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        spacing: 8,
+        runSpacing: 4,
         children: [
           Text(
             '显示 ${logs.length} 条 / 共 ${_logService.logCount} 条',
@@ -477,7 +451,7 @@ class _CupertinoDebugLogViewerSheetState
           borderRadius: BorderRadius.circular(16),
           boxShadow: [
             BoxShadow(
-              color: CupertinoColors.black.withOpacity(0.05),
+              color: CupertinoColors.black.withValues(alpha: 0.05),
               blurRadius: 8,
               offset: const Offset(0, 2),
             ),
@@ -490,28 +464,36 @@ class _CupertinoDebugLogViewerSheetState
             children: [
               Row(
                 children: [
-                  if (_showTimestamp)
-                    Text(
-                      _formatTimestamp(entry.timestamp),
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: secondary,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                      ),
-                    ),
-                  if (_showTimestamp) const SizedBox(width: 8),
-                  _buildLevelBadge(entry.level),
-                  const SizedBox(width: 8),
                   Expanded(
-                    child: Text(
-                      entry.tag,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 13, color: secondary),
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        if (_showTimestamp)
+                          Text(
+                            _formatTimestamp(entry.timestamp),
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: secondary,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures()
+                              ],
+                            ),
+                          ),
+                        _buildLevelBadge(context, entry.level),
+                        Text(
+                          entry.tag,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 13, color: secondary),
+                        ),
+                      ],
                     ),
                   ),
                   CupertinoButton(
                     padding: const EdgeInsets.all(4),
-                    minSize: 28,
+                    minimumSize: const Size.square(36),
                     onPressed: () => _copyLogEntry(entry),
                     child: const Icon(
                       CupertinoIcons.doc_on_doc,
@@ -523,7 +505,9 @@ class _CupertinoDebugLogViewerSheetState
               const SizedBox(height: 8),
               Text(
                 entry.message,
-                style: const TextStyle(
+                style: TextStyle(
+                  color: CupertinoDynamicColor.resolve(
+                      CupertinoColors.label, context),
                   fontSize: 14,
                   height: 1.4,
                 ),
@@ -535,25 +519,19 @@ class _CupertinoDebugLogViewerSheetState
     );
   }
 
-  Widget _buildLevelBadge(String level) {
-    final Color color;
-    switch (level) {
-      case 'ERROR':
-        color = CupertinoColors.systemRed;
-        break;
-      case 'WARN':
-        color = CupertinoColors.systemOrange;
-        break;
-      case 'INFO':
-        color = CupertinoColors.activeBlue;
-        break;
-      default:
-        color = CupertinoColors.systemGrey;
-    }
+  Widget _buildLevelBadge(BuildContext context, String level) {
+    final color = CupertinoDynamicColor.resolve(
+        switch (level) {
+          'ERROR' => CupertinoColors.systemRed,
+          'WARN' => CupertinoColors.systemOrange,
+          'INFO' => CupertinoColors.activeBlue,
+          _ => CupertinoColors.systemGrey,
+        },
+        context);
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
       decoration: BoxDecoration(
-        color: color.withOpacity(0.16),
+        color: color.withValues(alpha: 0.16),
         borderRadius: BorderRadius.circular(6),
       ),
       child: Text(
@@ -596,15 +574,18 @@ class _CupertinoDebugLogViewerSheetState
           children: [
             Icon(icon, size: 16, color: textColor),
             const SizedBox(width: 6),
-            Text(
+            Flexible(
+                child: Text(
               '$label：$value',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(fontSize: 13, color: textColor),
-            ),
+            )),
             const SizedBox(width: 4),
             Icon(
               CupertinoIcons.chevron_down,
               size: 12,
-              color: textColor.withOpacity(0.6),
+              color: textColor.withValues(alpha: 0.6),
             ),
           ],
         ),
@@ -648,91 +629,41 @@ class _CupertinoDebugLogViewerSheetState
     );
   }
 
-  Widget _buildPrimaryActionButton(
+  Widget _buildActionButton(
     BuildContext context, {
     required IconData icon,
     required String label,
     required VoidCallback onPressed,
-  }) {
-    return SizedBox(
-      height: 38,
-      child: CupertinoButton.filled(
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        onPressed: onPressed,
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 16),
-            const SizedBox(width: 6),
-            Text(label),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildSecondaryActionButton(
-    BuildContext context, {
-    required IconData icon,
-    required String label,
-    required VoidCallback onPressed,
+    Color? background,
+    Color? foreground,
     bool loading = false,
   }) {
-    final Color background = CupertinoDynamicColor.resolve(
-      CupertinoColors.quaternarySystemFill,
+    final theme = CupertinoTheme.of(context);
+    final textColor = CupertinoDynamicColor.resolve(
+      foreground ?? theme.primaryContrastingColor,
       context,
     );
-    final Color textColor = CupertinoDynamicColor.resolve(
-      CupertinoColors.label,
-      context,
-    );
-    return SizedBox(
-      height: 38,
-      child: CupertinoButton(
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        color: background,
-        onPressed: loading ? null : onPressed,
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (loading)
-              const CupertinoActivityIndicator(radius: 7)
-            else
-              Icon(icon, size: 16, color: textColor),
-            const SizedBox(width: 6),
-            Text(
-              loading ? '生成中...' : label,
-              style: TextStyle(color: textColor),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildDestructiveActionButton(
-    BuildContext context, {
-    required IconData icon,
-    required String label,
-    required VoidCallback onPressed,
-  }) {
-    return SizedBox(
-      height: 38,
-      child: CupertinoButton(
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        color: CupertinoColors.systemRed.withOpacity(0.12),
-        onPressed: onPressed,
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 16, color: CupertinoColors.systemRed),
-            const SizedBox(width: 6),
-            Text(
-              label,
-              style: const TextStyle(color: CupertinoColors.systemRed),
-            ),
-          ],
-        ),
+    return CupertinoButton(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      minimumSize: const Size.square(44),
+      color: CupertinoDynamicColor.resolve(
+          background ?? theme.primaryColor, context),
+      onPressed: loading ? null : onPressed,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (loading)
+            const CupertinoActivityIndicator(radius: 7)
+          else
+            Icon(icon, size: 16, color: textColor),
+          const SizedBox(width: 6),
+          Flexible(
+              child: Text(
+            loading ? '生成中...' : label,
+            textAlign: TextAlign.center,
+            style: TextStyle(color: textColor),
+          )),
+        ],
       ),
     );
   }

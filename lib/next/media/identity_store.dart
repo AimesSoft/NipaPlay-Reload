@@ -1154,6 +1154,17 @@ final class IdentityStore {
         [...ids, ids.first]);
     // The page's rule: the work's own over this device's, part by part.
     final globalRule = await readGlobalPresentation(database);
+    return mergeMetadataRows(family, rows, overrides, globalRule);
+  }
+
+  /// Shared by a single detail read and a catalogue pass. The family starts
+  /// with the work, followed by its releases. The SQL readers supply the
+  /// snapshots and overrides in the same priority order.
+  static JsonMap mergeMetadataRows(
+      List<JsonMap> family,
+      List<JsonMap> rows,
+      List<JsonMap> overrides,
+      PresentationRule? globalRule) {
     final workRule = PresentationRule.tryParse(overrides
         .where((o) => o['field'] == 'presentation' && o['mode'] != 'clear')
         .firstOrNull?['value']);

@@ -11,6 +11,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:nipaplay/services/subtitle_service.dart';
 import 'package:nipaplay/constants/settings_keys.dart';
+import 'package:nipaplay/l10n/app_locale_utils.dart';
+import 'package:nipaplay/utils/subtitle_preferences.dart';
 import 'package:nipaplay/utils/subtitle_file_utils.dart';
 import 'package:nipaplay/utils/subtitle_parser.dart';
 
@@ -86,17 +88,7 @@ final class SubtitleLibrary implements SubtitleOperations {
   @override
   Future<JsonMap> facts(String fileId) async {
     final id = await canonicalFileId(db, fileId);
-    final rows =
-        await db.query('file_subtitles', where: 'file_id=?', whereArgs: [id]);
-    return rows.isEmpty
-        ? {
-            'fileId': id,
-            'revision': 0,
-            'tracks': <JsonMap>[],
-            'embeddedStatus': 'pending',
-            'selection': null
-          }
-        : decodeMediaJson(rows.single['facts']);
+    return readSubtitleFacts(db, id);
   }
 
   Future<void> _save(String id, JsonMap facts,
@@ -143,16 +135,12 @@ final class SubtitleLibrary implements SubtitleOperations {
       }
     }
     final mode = prefs.getString(SettingsKeys.appLanguageMode) ?? 'auto';
-    final locale = PlatformDispatcher.instance.locale;
-    final traditional = mode == 'traditional' ||
-        mode == 'auto' &&
-            locale.languageCode == 'zh' &&
-            (locale.scriptCode == 'Hant' ||
-                {'TW', 'HK', 'MO'}.contains(locale.countryCode));
     return SubtitleIndexPreferences(
-      videoSubtitleMap: prefs.getString('video_subtitle_map') ?? '{}',
+      videoSubtitleMap: prefs.get('video_subtitle_map') is String
+          ? prefs.getString('video_subtitle_map')!
+          : '{}',
       languageMode: mode,
-      traditional: traditional,
+      traditional: AppLocaleUtils.prefersTraditionalChinese(mode),
       values: values,
     ).toJson();
   }
@@ -233,211 +221,39 @@ final class SubtitleLibrary implements SubtitleOperations {
           }));
 
   Future<void> _inspect(String id, String path) async {
-    final before = await File(path).stat();
-    final old = await facts(id);
-    final tracks = (old['tracks'] as List).cast<JsonMap>();
-    final fingerprint =
-        '${before.size}:${before.modified.toUtc().toIso8601String()}';
-    final exists = before.type == FileSystemEntityType.file;
-    final entity = await identities.entity(id);
-    final indexed = (entity['attributes'] as JsonMap)['probe'] as JsonMap;
-    final indexedFingerprint = '${indexed['size']}:${indexed['modifiedAt']}';
-    final embedded = old['fingerprint'] == fingerprint &&
-            old['embeddedStatus'] == 'ready'
-        ? null
-        : exists
-            ? indexed['subtitles'] != null && indexedFingerprint == fingerprint
-                ? indexed
-                : await probe(path)
-            : <String, Object?>{};
-    final updated = <JsonMap>[
-      if (embedded == null)
-        ...tracks.where((t) => t['origin'] == 'embedded')
-      else if (embedded['subtitles'] is! List)
-        ...tracks
-            .where((t) => t['origin'] == 'embedded')
-            .map((t) => {...t, 'available': false})
-      else
-        for (final t in (embedded['subtitles'] as List).cast<Map>())
-          {
-            'id': 'embedded:${t['index']}',
-            'origin': 'embedded',
-            ...t,
-            'language': subtitleLanguage(t['language'] as String),
-            'declaredLanguage': t['language'],
-            'languageBasis': 'container',
-            'available': true,
-            'source': {'label': 'container probe'}
-          },
-    ];
-    if (exists) {
-      for (final candidate in await subtitleCandidates(path)) {
-        final stat = await File(candidate.path).stat();
-        final title = p.basename(candidate.path);
-        updated.add({
-          'id': stableMediaId('subtitle', candidate.path),
-          'origin': 'sidecar',
-          'path': candidate.path,
-          if (p.extension(candidate.path).toLowerCase() == '.vtt')
-            'playbackPath': await prepareWebVtt(candidate.path, root),
-          'title': title,
-          'format': p.extension(candidate.path).substring(1).toLowerCase(),
-          'language': subtitleLanguage(title),
-          'languageBasis': 'filename',
-          'available': true,
-          'matchScore': candidate.score,
-          'matchBasis': p.dirname(candidate.path) == p.dirname(path)
-              ? 'classic_filename_match'
-              : 'single_video_subdirectory',
-          'size': stat.size,
-          'modifiedAt': stat.modified.toUtc().toIso8601String(),
-          'source': {'label': 'adjacent subtitle'}
-        });
-      }
-    }
-    for (final t in tracks.where((t) => t['origin'] != 'embedded')) {
-      if (updated.any((x) => x['id'] == t['id'])) continue;
-      updated.add({
-        ...t,
-        'available': t['origin'] == 'sidecar'
-            ? false
-            : await File(t['path'] as String).exists()
-      });
-    }
-    // Classic saved choices outside the media directory remain discoverable.
-    ({List<Map<String, dynamic>> subtitles, int? activeIndex})? classicPrefs;
-    if (exists) {
-      classicPrefs = await SubtitleService()
-          .readExternalSubtitlePreferences(path, knownSize: before.size);
-      for (final t in classicPrefs.subtitles) {
-        final subPath = t['path'] as String;
-        if ((old['detachedPaths'] as List? ?? []).contains(subPath)) continue;
-        if (updated
-            .any((x) => x['path'] == subPath || x['playbackPath'] == subPath)) {
-          continue;
-        }
-        updated.add({
-          'id': stableMediaId('subtitle', subPath),
-          'origin': 'classic',
-          'path': subPath,
-          'title': t['name'] ?? p.basename(subPath),
-          'format': p.extension(subPath).substring(1),
-          'available': await File(subPath).exists(),
-          'language':
-              subtitleLanguage(t['name'] as String? ?? p.basename(subPath)),
-          'languageBasis': 'filename',
-          'source': {'label': 'Classic saved subtitle'}
-        });
-      }
-    }
-    final value = <String, Object?>{
-      ...old,
-      'fileId': id,
-      'fingerprint': fingerprint,
-      'embeddedStatus': !exists
-          ? 'unavailable'
-          : embedded == null || embedded.containsKey('subtitles')
-              ? 'ready'
-              : 'unavailable',
-      'tracks': updated
-    };
-    value['selection'] =
-        await _defaultSelection(path, value, preferences: classicPrefs);
-    if (jsonEncode(old) != jsonEncode(value)) {
-      value['checkedAt'] = DateTime.now().toUtc().toIso8601String();
-      await _save(id, value,
-          initialEmpty: (old['revision'] as int? ?? 0) == 0 &&
-              updated.isEmpty &&
-              value['selection'] == null);
+    final update = await buildSubtitleUpdate(
+      identities: identities,
+      root: root,
+      id: id,
+      path: path,
+      old: await facts(id),
+      probe: probe,
+      candidates: subtitleCandidates,
+      preferencesFor: (size) => _preferencesFor(path, size: size, exists: size != null),
+    );
+    if (update != null) {
+      await _save(id, update.facts, initialEmpty: update.initialEmpty);
     }
   }
 
-  Future<JsonMap?> _defaultSelection(String path, JsonMap facts,
-      {({
-        List<Map<String, dynamic>> subtitles,
-        int? activeIndex
-      })? preferences}) async {
-    final old = facts['selection'] as JsonMap?;
-    final tracks = (facts['tracks'] as List)
-        .cast<JsonMap>()
-        .where((t) => t['available'] == true)
-        .toList();
-    if (old?['basis'] == 'explicit' &&
-        (old?['trackId'] == null ||
-            tracks.any((t) => t['id'] == old?['trackId']))) {
-      return old;
-    }
-    if (tracks.isEmpty) return null;
+  Future<SubtitleFilePreferences> _preferencesFor(String path,
+      {int? size, bool exists = true}) async {
     final prefs = await SharedPreferences.getInstance();
-    final mapping =
-        jsonDecode(prefs.getString('video_subtitle_map') ?? '{}') as Map;
-    preferences ??=
-        await SubtitleService().readExternalSubtitlePreferences(path);
-    final classic = preferences.subtitles;
-    final active = preferences.activeIndex;
-    final previous = tracks
-        .where((t) =>
-            (mapping[path] is String &&
-                (t['path'] == mapping[path] ||
-                    t['playbackPath'] == mapping[path])) ||
-            (active != null &&
-                active >= 0 &&
-                active < classic.length &&
-                (t['path'] == classic[active]['path'] ||
-                    t['playbackPath'] == classic[active]['path'])))
-        .firstOrNull;
-    if (previous != null &&
-        facts['automaticSelection'] != true &&
-        !(old?['basis'] == 'language_preference' &&
-            old?['trackId'] == previous['id'])) {
-      return {'trackId': previous['id'], 'basis': 'classic_choice'};
-    }
-    // Classic's filename score already includes its simplified/traditional language preference.
-    final external = tracks
-        .where((t) =>
-            t['origin'] != 'embedded' &&
-            t['format'] != 'idx' &&
-            t['format'] != 'sup' &&
-            (t['format'] != 'sub' || !isVobSubBinaryFile(t['path'] as String)))
-        .toList();
     final mode = prefs.getString(SettingsKeys.appLanguageMode) ?? 'auto';
-    final locale = PlatformDispatcher.instance.locale;
-    final traditional = mode == 'traditional' ||
-        mode == 'auto' &&
-            locale.languageCode == 'zh' &&
-            (locale.scriptCode == 'Hant' ||
-                {'TW', 'HK', 'MO'}.contains(locale.countryCode));
-    final preferred = [
-      traditional ? 'zh-Hant' : 'zh-Hans',
-      traditional ? 'zh-Hans' : 'zh-Hant',
-      'zh',
-      'en'
-    ];
-    int rank(JsonMap t) {
-      final index = preferred.indexOf(t['language'] as String);
-      return index < 0 ? 0 : (preferred.length - index) * 100;
-    }
-
-    external.sort((a, b) {
-      final score = (rank(b) + (b['matchScore'] as int? ?? 0))
-          .compareTo(rank(a) + (a['matchScore'] as int? ?? 0));
-      return score == 0
-          ? (a['id'] as String).compareTo(b['id'] as String)
-          : score;
-    });
-    final embedded = tracks.where((t) => t['origin'] == 'embedded').toList()
-      ..sort((a, b) => rank(b).compareTo(rank(a)));
-    final chosen = external.firstOrNull ?? embedded.firstOrNull;
-    return chosen == null
-        ? null
-        : {
-            'trackId': chosen['id'],
-            'basis': 'language_preference',
-            'preferredLanguages': preferred,
-            'languageMode': mode,
-            'externalTextFirst': true
-          };
+    final mapping = decodeSubtitlePathMap(prefs.get('video_subtitle_map'));
+    return (
+      classic: exists
+          ? await SubtitleService()
+              .readExternalSubtitlePreferences(path, knownSize: size)
+          : null,
+      savedPath: mapping[path],
+      languageMode: mode,
+      traditional: AppLocaleUtils.prefersTraditionalChinese(mode),
+    );
   }
+
+  Future<JsonMap?> _defaultSelection(String path, JsonMap facts) async =>
+      defaultSubtitleSelection(facts, await _preferencesFor(path));
 
   @override
   Future<JsonMap> importSubtitle(JsonMap input, Invocation invocation) =>

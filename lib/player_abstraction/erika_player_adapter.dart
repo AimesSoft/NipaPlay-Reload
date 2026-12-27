@@ -5,6 +5,7 @@ import 'dart:math' as math;
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:erika_flutter/erika_flutter.dart';
+import 'package:nipaplay/utils/font_library.dart' show findFontPath;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart' show RenderProxyBox;
 import 'package:flutter/services.dart';
@@ -12,6 +13,7 @@ import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import './abstract_player.dart';
+import './frame_step.dart';
 import './erika_gpu.dart';
 
 export './erika_gpu.dart' show ErikaGpu;
@@ -229,6 +231,7 @@ Rect _screenRectToScaledFlutterRect(BuildContext context, Rect rect) {
 class _NipaplayErikaWindowOverlayVideoView extends StatefulWidget {
   const _NipaplayErikaWindowOverlayVideoView({
     required this.player,
+    required this.retired,
     this.debugLabel,
     this.onPlatformViewIdChanged,
     this.onFrameRectChanged,
@@ -237,6 +240,7 @@ class _NipaplayErikaWindowOverlayVideoView extends StatefulWidget {
   });
 
   final ErikaPlayer player;
+  final bool Function() retired;
   final String? debugLabel;
   final ValueChanged<int?>? onPlatformViewIdChanged;
   final ValueChanged<Rect?>? onFrameRectChanged;
@@ -259,7 +263,10 @@ class _NipaplayErikaWindowOverlayVideoViewState
   Timer? _frameTimer;
   int _bindAttempts = 0;
   bool _isBound = false;
-  bool _bindInFlight = false;
+  int? _bindingRevision;
+  bool _attachScheduled = false;
+  bool _frameScheduled = false;
+  bool _forceFrame = false;
   late final int _surfaceGeneration;
   String? _lastFrameSignature;
   int? _flutterViewId;
@@ -288,14 +295,21 @@ class _NipaplayErikaWindowOverlayVideoViewState
   void didUpdateWidget(
       covariant _NipaplayErikaWindowOverlayVideoView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.pollLayout != widget.pollLayout ||
+        oldWidget.player != widget.player) {
+      _frameTimer?.cancel();
+      if (widget.pollLayout) _startFrameTimer();
+    }
     if (oldWidget.player != widget.player) {
+      _targetRevision++;
       _retryTimer?.cancel();
       _bindAttempts = 0;
       _isBound = false;
       _lastFrameSignature = null;
-      unawaited(
-        oldWidget.player.detachWindowOverlay(generation: _surfaceGeneration),
-      );
+      if (!oldWidget.retired()) {
+        final release = _releaseOverlaySurface(oldWidget, hide: false);
+        oldWidget.onRelease?.call(release);
+      }
       widget.onPlatformViewIdChanged?.call(ErikaPlayer.windowOverlayViewId);
       _scheduleAttach();
     }
@@ -323,16 +337,22 @@ class _NipaplayErikaWindowOverlayVideoViewState
         onFrameRectChanged(null);
       }
     });
-    final release = _releaseOverlaySurface();
-    widget.onRelease?.call(release);
-    unawaited(release);
+    if (!widget.retired()) {
+      final release = _releaseOverlaySurface(widget);
+      widget.onRelease?.call(release);
+    }
     super.dispose();
   }
 
-  Future<void> _releaseOverlaySurface() async {
-    await _hideOverlayFrame();
+  Future<void> _releaseOverlaySurface(
+      _NipaplayErikaWindowOverlayVideoView surface, {bool hide = true}) async {
+    // Disposal may race a replacement in the same element. Always release
+    // the player that owned this surface, even after the await.
+    if (hide && surface.player.id != null) {
+      await _hideOverlayFrame(surface);
+    }
     try {
-      await widget.player.detachWindowOverlay(
+      await surface.player.detachWindowOverlay(
         generation: _surfaceGeneration,
       );
     } catch (error) {
@@ -350,13 +370,22 @@ class _NipaplayErikaWindowOverlayVideoViewState
     const interval = Duration(milliseconds: 250);
     _frameTimer = Timer.periodic(
       interval,
-      (_) => _scheduleFrameUpdate(),
+      (timer) {
+        if (!mounted || widget.retired()) {
+          timer.cancel();
+          return;
+        }
+        _scheduleFrameUpdate();
+      },
     );
   }
 
   void _scheduleAttach() {
+    if (_attachScheduled) return;
+    _attachScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) {
+      _attachScheduled = false;
+      if (!mounted || widget.retired()) {
         return;
       }
       unawaited(_attachOverlaySurface());
@@ -365,7 +394,8 @@ class _NipaplayErikaWindowOverlayVideoViewState
   }
 
   Future<void> _attachOverlaySurface() async {
-    if (!mounted || _isBound || _bindInFlight || kIsWeb) {
+    if (!mounted || widget.retired() || _isBound ||
+        _bindingRevision == _targetRevision || kIsWeb) {
       return;
     }
 
@@ -377,8 +407,7 @@ class _NipaplayErikaWindowOverlayVideoViewState
     final targetRevision = _targetRevision;
     final flutterViewId = _flutterViewId;
     final secondaryWindow = _secondaryWindow;
-    var attachCurrentTargetAgain = false;
-    _bindInFlight = true;
+    _bindingRevision = targetRevision;
     try {
       _traceErikaWindowOverlay(
         'attach generation=$_surfaceGeneration revision=$targetRevision '
@@ -388,12 +417,11 @@ class _NipaplayErikaWindowOverlayVideoViewState
         flutterViewId: flutterViewId,
         secondaryWindow: secondaryWindow,
       );
-      if (!mounted ||
+      if (!mounted || widget.retired() ||
           widget.player != player ||
           _targetRevision != targetRevision ||
           _flutterViewId != flutterViewId ||
           _secondaryWindow != secondaryWindow) {
-        attachCurrentTargetAgain = mounted;
         return;
       }
       _bindAttempts = 0;
@@ -403,18 +431,15 @@ class _NipaplayErikaWindowOverlayVideoViewState
         'flutterView=$flutterViewId secondary=$secondaryWindow',
       );
     } catch (error) {
-      debugPrint('NipaplayErikaWindowOverlayVideoView: bind failed: $error');
-      if (mounted && _targetRevision == targetRevision) {
-        _scheduleRetry();
-      } else {
-        attachCurrentTargetAgain = mounted;
+      if (!mounted || widget.retired() || _targetRevision != targetRevision) {
+        return;
       }
+      debugPrint('NipaplayErikaWindowOverlayVideoView: bind failed: $error');
+      _scheduleRetry();
     } finally {
-      _bindInFlight = false;
-      if (attachCurrentTargetAgain) {
-        _scheduleAttach();
-      } else if (_isBound) {
-        _scheduleFrameUpdate(force: true);
+      if (_bindingRevision == targetRevision) {
+        _bindingRevision = null;
+        if (mounted && _isBound) _scheduleFrameUpdate(force: true);
       }
     }
   }
@@ -437,10 +462,16 @@ class _NipaplayErikaWindowOverlayVideoViewState
   }
 
   void _scheduleFrameUpdate({bool force = false}) {
+    // Paint, layout, metrics and the idle timer can all request the same
+    // update. In a paused window there may be no next frame for a long time.
+    _forceFrame |= force;
+    if (_frameScheduled) return;
+    _frameScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) {
-        return;
-      }
+      _frameScheduled = false;
+      final force = _forceFrame;
+      _forceFrame = false;
+      if (!mounted || widget.retired()) return;
       unawaited(_sendOverlayFrame(visible: true, force: force));
     });
   }
@@ -507,6 +538,7 @@ class _NipaplayErikaWindowOverlayVideoViewState
         debugLabel: widget.debugLabel,
       );
       if (!mounted ||
+          widget.retired() ||
           _targetRevision != targetRevision ||
           _flutterViewId != flutterViewId ||
           _secondaryWindow != secondaryWindow) {
@@ -523,6 +555,9 @@ class _NipaplayErikaWindowOverlayVideoViewState
         }
       }
     } catch (error) {
+      if (!mounted || widget.retired() || _targetRevision != targetRevision) {
+        return;
+      }
       _lastFrameSignature = null;
       debugPrint(
         'NipaplayErikaWindowOverlayVideoView: frame update failed: $error',
@@ -530,15 +565,15 @@ class _NipaplayErikaWindowOverlayVideoViewState
     }
   }
 
-  Future<void> _hideOverlayFrame() async {
+  Future<void> _hideOverlayFrame(_NipaplayErikaWindowOverlayVideoView surface) async {
     try {
-      await widget.player.setWindowOverlayFrame(
+      await surface.player.setWindowOverlayFrame(
         frame: Rect.zero,
         visible: false,
         generation: _surfaceGeneration,
         flutterViewId: _flutterViewId,
         secondaryWindow: _secondaryWindow,
-        debugLabel: widget.debugLabel,
+        debugLabel: surface.debugLabel,
       );
     } catch (error) {
       debugPrint(
@@ -624,6 +659,7 @@ class ErikaPlayerAdapter
         AbstractPlayer,
         AsyncDisposablePlayer,
         AsyncSeekPlayer,
+        AsyncStopPlayer,
         AsyncExternalSubtitlePlayer,
         BufferingAwarePlayer,
         GifExportCapablePlayer {
@@ -671,6 +707,7 @@ class ErikaPlayerAdapter
   StreamSubscription<ErikaPlayerEvent>? _eventSubscription;
   Future<void>? _disposeFuture;
   PlayerPlaybackState _state = PlayerPlaybackState.stopped;
+  int _playbackRevision = 0;
   PlayerMediaInfo _mediaInfo = PlayerMediaInfo(duration: 0);
   String _media = '';
   String _userAgent = '';
@@ -691,6 +728,8 @@ class ErikaPlayerAdapter
   int _lastPositionMs = 0;
   DateTime _lastPositionUpdate = DateTime.now();
   int? _pendingSeekTargetMs;
+  int _seekRevision = 0;
+  ({int playback, int pictureMs})? _frameAnchor;
   DateTime? _seekFenceUntil;
   bool _disposed = false;
 
@@ -719,6 +758,7 @@ class ErikaPlayerAdapter
   /// or was replaced): Erika takes an external subtitle only on an open
   /// media, so one asked for meanwhile waits for this.
   Completer<void> _mediaOpened = Completer<void>()..complete();
+  Completer<void>? _initialTracks;
 
   static const bool _subtitleTraceEnabled = bool.fromEnvironment(
     'NIPAPLAY_ERIKA_SUBTITLE_TRACE',
@@ -850,6 +890,7 @@ class ErikaPlayerAdapter
   @override
   set state(PlayerPlaybackState value) {
     if (_disposed) return;
+    if (value == PlayerPlaybackState.stopped) _playbackRevision++;
     if (value == _state) {
       return;
     }
@@ -933,15 +974,7 @@ class ErikaPlayerAdapter
   }
 
   /// The frame rate Erika declares for the video it plays (null: none).
-  double? get videoFrameRate {
-    final track = _videoTrackInfos.firstOrNull;
-    if (track == null ||
-        track.frameRateNumerator <= 0 ||
-        track.frameRateDenominator <= 0) {
-      return null;
-    }
-    return track.frameRateNumerator / track.frameRateDenominator;
-  }
+  double? get videoFrameRate => _videoTrack?.framesPerSecond;
 
   ErikaTrackInfo? get _videoTrack =>
       _videoTrackInfos.where((t) => t.selected).firstOrNull ??
@@ -973,8 +1006,10 @@ class ErikaPlayerAdapter
   /// Dolby Vision profile; an Erika without the `container` method or the
   /// profile in `tracks` leaves them unknown.
   Future<void> readMediaFacts() async {
-    if (!_isSupported) return;
+    if (_disposed || !_isSupported) return;
+    final media = _mediaOpened;
     final reply = await invokeNative('container', const {});
+    if (_disposed || !identical(_mediaOpened, media)) return;
     final result = reply.result;
     if (reply.error != null || result is! Map || result['mediaOpen'] != true) {
       return;
@@ -984,7 +1019,9 @@ class ErikaPlayerAdapter
       'bitRate': result['bitRate'] as num?,
     };
     final tracks = (await invokeNative('tracks', const {})).result;
-    if (tracks is! List) return;
+    if (_disposed || !identical(_mediaOpened, media) || tracks is! List) {
+      return;
+    }
     final video = tracks.whereType<Map>().where((t) =>
         t['kind'] == ErikaTrackKind.video.index && t['selected'] == true);
     _dolbyVisionProfile = (video.firstOrNull?['dolbyVisionProfile'] as num?)?.toInt();
@@ -1056,7 +1093,23 @@ class ErikaPlayerAdapter
   bool get supportsExternalSubtitles => _isSupported;
 
   @override
-  Future<int?> updateTexture() async => null;
+  Future<int?> updateTexture() async {
+    // The native surface needs no Flutter texture. open() can finish before
+    // the initial track list reaches Dart, which subtitle selection needs.
+    final pending = _initialTracks;
+    if (pending != null) {
+      await pending.future.timeout(
+        const Duration(milliseconds: 300),
+        onTimeout: () {},
+      );
+    }
+    return null;
+  }
+
+  void _finishInitialTracks() {
+    _initialTracks?.complete();
+    _initialTracks = null;
+  }
 
   @override
   void setMedia(String path, PlayerMediaType type) {
@@ -1067,9 +1120,19 @@ class ErikaPlayerAdapter
       return;
     }
     if (type == PlayerMediaType.video || type == PlayerMediaType.unknown) {
+      _playbackRevision++;
       _subtitleTrace('setMedia video path=$path clears external tracks');
       if (path.isNotEmpty) _listenForEvents();
+      _finishInitialTracks();
       _media = path;
+      _state = PlayerPlaybackState.stopped;
+      _videoTrackInfos = const [];
+      _audioTrackInfos = const [];
+      _subtitleTrackInfos = const [];
+      _activeAudioTracks = const [];
+      _activeSubtitleTracks = const [];
+      _pendingSeekTargetMs = null;
+      _seekFenceUntil = null;
       _lastPositionMs = 0;
       _lastPositionUpdate = DateTime.now();
       _buffering.value = false;
@@ -1094,9 +1157,24 @@ class ErikaPlayerAdapter
   }
 
   @override
+  Future<void> stopAndWait({bool clearMedia = false}) async {
+    if (_disposed) return;
+    _playbackRevision++;
+    _finishInitialTracks();
+    final opened = _mediaOpened;
+    _state = PlayerPlaybackState.stopped;
+    _lastPositionMs = 0;
+    await _player.stop();
+    if (_disposed || !identical(opened, _mediaOpened)) return;
+    if (clearMedia) setMedia('', PlayerMediaType.video);
+  }
+
+  @override
   Future<void> prepare() async {
     _ensureSupported();
     final opened = _mediaOpened;
+    final revision = _playbackRevision;
+    bool cancelled() => _disposed || revision != _playbackRevision;
     try {
       if (_disposed || _media.isEmpty) {
         return;
@@ -1105,18 +1183,20 @@ class ErikaPlayerAdapter
       // preference when it first draws, and keeps it for software-decoded
       // video (only hardware frames move it to the decoder's GPU).
       await _applyGraphicsAdapter();
-      if (_disposed || _media.isEmpty) return;
+      if (cancelled()) return;
       await _player.ensureCreated();
-      if (_disposed || _media.isEmpty) return;
+      if (cancelled()) return;
+      _finishInitialTracks();
+      _initialTracks = Completer<void>();
       await _player.open(
         _media,
         httpHeaders: _userAgent.isEmpty ? null : {'User-Agent': _userAgent},
       );
-      if (_disposed) return;
+      if (cancelled()) return;
       _subtitleTrace('prepare open complete media=$_media');
       _state = PlayerPlaybackState.paused;
     } catch (_) {
-      if (_disposed) return;
+      if (cancelled()) return;
       rethrow;
     } finally {
       if (!opened.isCompleted) {
@@ -1141,6 +1221,8 @@ class ErikaPlayerAdapter
   @override
   Future<void> seekAndWait({required int position}) async {
     if (_disposed) return;
+    _seekRevision++;
+    _frameAnchor = null;
     final clamped = position < 0 ? 0 : position;
     _lastPositionMs = clamped;
     _lastPositionUpdate = DateTime.now();
@@ -1178,6 +1260,7 @@ class ErikaPlayerAdapter
       return existing;
     }
     _disposed = true;
+    _finishInitialTracks();
     if (!_mediaOpened.isCompleted) {
       _mediaOpened.complete();
     }
@@ -1351,9 +1434,9 @@ class ErikaPlayerAdapter
   Future<void> _applySubtitleStyle() async {
     if (!_isSupported || _disposed) return;
     final force = _properties['sub-ass-override'] == 'force';
-    final fontFile = await _subtitleFontFile(
-        force ? _properties['sub-font'] ?? '' : '',
-        _properties['sub-fonts-dir'] ?? '');
+    final fontFile = await findFontPath(
+        _properties['sub-fonts-dir'] ?? '',
+        force ? _properties['sub-font'] ?? '' : '');
     if (_disposed) return;
     final style = erikaSubtitleStyleFromMpv(_properties, fontFile: fontFile);
     try {
@@ -1377,17 +1460,6 @@ class ErikaPlayerAdapter
     }
   }
 
-  /// [font]'s file in [dir], when the custom fonts folder has one by that
-  /// name.
-  static Future<String?> _subtitleFontFile(String font, String dir) async {
-    if (font.isEmpty || dir.isEmpty) return null;
-    for (final ext in const ['ttf', 'otf', 'ttc']) {
-      final file = File('$dir${Platform.pathSeparator}$font.$ext');
-      if (await file.exists()) return file.path;
-    }
-    return null;
-  }
-
   @override
   void setUserAgent(String ua) {
     _userAgent = ua;
@@ -1405,15 +1477,16 @@ class ErikaPlayerAdapter
   Future<void> playDirectly() async {
     if (_disposed) return;
     _ensureSupported();
+    final revision = ++_playbackRevision;
     try {
       await _player.ensureCreated();
-      if (_disposed) return;
+      if (_disposed || revision != _playbackRevision) return;
       await _player.play();
     } catch (_) {
-      if (_disposed) return;
+      if (_disposed || revision != _playbackRevision) return;
       rethrow;
     }
-    if (_disposed) return;
+    if (_disposed || revision != _playbackRevision) return;
     _state = PlayerPlaybackState.playing;
     _lastPositionUpdate = DateTime.now();
   }
@@ -1423,13 +1496,14 @@ class ErikaPlayerAdapter
     if (_disposed) return;
     _ensureSupported();
     if (_state != PlayerPlaybackState.playing) return;
+    final revision = ++_playbackRevision;
     try {
       await _player.ensureCreated();
-      if (_disposed) return;
+      if (_disposed || revision != _playbackRevision) return;
       _lastPositionMs = position;
       await _player.pause();
     } catch (error) {
-      if (_disposed) return;
+      if (_disposed || revision != _playbackRevision) return;
       if (_state == PlayerPlaybackState.stopped) {
         debugPrint(
             '[Erika] pause ignored after native playback stopped: $error');
@@ -1437,7 +1511,7 @@ class ErikaPlayerAdapter
       }
       rethrow;
     }
-    if (_disposed) return;
+    if (_disposed || revision != _playbackRevision) return;
     _state = PlayerPlaybackState.paused;
     _lastPositionUpdate = DateTime.now();
   }
@@ -1653,7 +1727,7 @@ class ErikaPlayerAdapter
   }
 
   Future<void> setUpscaler(PlayerUpscalerMode mode) async {
-    if (!availableUpscalerModes.contains(mode)) return;
+    if (_disposed || !availableUpscalerModes.contains(mode)) return;
     _lastUpscalerStatus = PlayerUpscalerStatus(
       requestedMode: mode,
       activeBackend: mode == PlayerUpscalerMode.off
@@ -1666,7 +1740,7 @@ class ErikaPlayerAdapter
     );
     try {
       await _player.setUpscaler(_toNativeUpscalerMode(mode));
-      _lastUpscalerStatus = await getUpscalerStatus();
+      await getUpscalerStatus();
     } catch (error) {
       debugPrint('Erika: set upscaler failed: $error');
     }
@@ -1687,11 +1761,13 @@ class ErikaPlayerAdapter
   Future<void> clearUpscalerModel() => _player.clearUpscalerModel();
 
   Future<PlayerUpscalerStatus> getUpscalerStatus() async {
-    if (!_isSupported) {
+    if (_disposed || !_isSupported) {
       return _lastUpscalerStatus;
     }
+    final media = _mediaOpened;
     try {
       final status = await _player.getUpscalerStatus();
+      if (_disposed || !identical(_mediaOpened, media)) return _lastUpscalerStatus;
       _lastUpscalerStatus = _convertUpscalerStatus(status);
     } catch (error) {
       debugPrint('Erika: get upscaler status failed: $error');
@@ -1700,19 +1776,33 @@ class ErikaPlayerAdapter
   }
 
   @override
-  void stepForward() {
-    if (!_isSupported) return;
-    const frameDuration = 42; // ~24fps
-    final currentPos = position;
-    seek(position: currentPos + frameDuration);
-  }
+  Future<int?> stepForward() => _stepFrame(forward: true);
 
   @override
-  void stepBackward() {
-    if (!_isSupported) return;
-    const frameDuration = 42; // ~24fps
-    final currentPos = position;
-    seek(position: (currentPos - frameDuration).clamp(0, currentPos));
+  Future<int?> stepBackward() => _stepFrame(forward: false);
+
+  Future<int?> _stepFrame({required bool forward}) async {
+    if (_disposed || !_isSupported) return null;
+    final playback = _playbackRevision;
+    final seek = _seekRevision;
+    // Erika can still deliver position events from an earlier request after
+    // accepting a paused seek. Continue the burst from the last picture.
+    final anchor = _frameAnchor;
+    final target = frameStepTarget(
+      positionMs: anchor?.playback == playback ? anchor!.pictureMs : position,
+      durationMs: _mediaInfo.duration,
+      frameRate: videoFrameRate,
+      forward: forward,
+      firstFrameAtOrAfter: true,
+      pendingSeek: anchor == null && _pendingSeekTargetMs != null,
+    );
+    if (target == null) return null;
+    await seekAndWait(position: target.requestMs);
+    if (_disposed || playback != _playbackRevision || _seekRevision != seek + 1) {
+      return null;
+    }
+    _frameAnchor = (playback: playback, pictureMs: target.pictureMs);
+    return target.pictureMs;
   }
 
   Widget buildPlatformVideoSurface({
@@ -1738,6 +1828,7 @@ class ErikaPlayerAdapter
     }
     return _NipaplayErikaWindowOverlayVideoView(
       player: _player,
+      retired: () => _disposed,
       pollLayout: !sessionOwned,
       onRelease: (release) => _surfaceRelease = release,
       debugLabel: debugLabel,
@@ -1964,9 +2055,11 @@ class ErikaPlayerAdapter
   }
 
   Future<Map<String, dynamic>> getDetailedMediaInfoAsync() async {
+    final media = _mediaOpened;
+    bool current() => !_disposed && identical(_mediaOpened, media);
     if (_container == null) await readMediaFacts();
-    await getUpscalerStatus();
-    await _refreshPresenterStats();
+    if (current()) await getUpscalerStatus();
+    if (current()) await _refreshPresenterStats();
     return getDetailedMediaInfo();
   }
 
@@ -2098,17 +2191,19 @@ class ErikaPlayerAdapter
   }
 
   Future<void> _refreshPresenterStats() async {
-    if (!_isSupported) {
-      return;
-    }
+    if (_disposed || !_isSupported) return;
+    final media = _mediaOpened;
     try {
       final stats = await _player.getPresenterStats();
+      if (_disposed || !identical(_mediaOpened, media)) return;
       _lastPresenterStats = Map<String, dynamic>.from(stats.toMap());
     } catch (error) {
       debugPrint('Erika: get presenter stats failed: $error');
     }
+    if (_disposed || !identical(_mediaOpened, media)) return;
     try {
       final output = await _player.getOutputStatus();
+      if (_disposed || !identical(_mediaOpened, media)) return;
       _lastOutputStatus = _outputStatusToMap(output);
     } catch (error) {
       debugPrint('Erika: get output status failed: $error');
@@ -2414,6 +2509,11 @@ class ErikaPlayerAdapter
       );
     }
     _mediaInfo = updatedInfo;
+    if (event.kind == ErikaEventKind.tracksChanged ||
+        event.trackList.isNotEmpty ||
+        event.kind == ErikaEventKind.error) {
+      _finishInitialTracks();
+    }
     onSessionEvent?.call(event);
   }
 
@@ -2437,6 +2537,8 @@ class ErikaPlayerAdapter
               width: track.width > 0 ? track.width : width,
               height: track.height > 0 ? track.height : height,
               name: _formatErikaVideoCodecParams(track),
+              frameRate: track.framesPerSecond,
+              bitRate: track.bitRate,
             ),
             codecName: track.codec ?? 'unknown',
           ),

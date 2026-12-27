@@ -799,6 +799,48 @@ void main() {
     );
   });
 
+  testWidgets('desktop playback actions fit a resized or detached window',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    var taps = 0;
+    for (final detached in [false, true]) {
+      for (final width in [800.0, 320.0, 1080.0]) {
+        tester.view.physicalSize = Size(width, 480);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: AppDisplaySurfaceScope(
+              surface: AppDisplaySurface.desktopTablet,
+              child: AdaptivePlaybackEntryView(
+                content: unifiedPlaybackEntryContent,
+                mascotScale: const AlwaysStoppedAnimation<double>(1),
+                onMascotTap: () {},
+                onSelectFile: () => taps++,
+                onAddMedia: () {},
+                onOpenUrlInput: () => taps++,
+                detachedPlayer: detached,
+                onLocateDetachedPlayer: () => taps++,
+                onReturnDetachedPlayer: () => taps++,
+              ),
+            ),
+          ),
+        );
+        expect(tester.takeException(), isNull);
+        for (final label in detached ? ['定位独立窗口', '移回主窗口'] : ['选择文件', '输入链接']) {
+          final action = find.text(label);
+          await tester.ensureVisible(action);
+          await tester.pumpAndSettle();
+          final bounds = tester.getRect(action);
+          expect(bounds.left, greaterThanOrEqualTo(0));
+          expect(bounds.right, lessThanOrEqualTo(width));
+          await tester.tap(action);
+        }
+      }
+    }
+    expect(taps, 12);
+  });
+
   testWidgets('playback entry builds Cupertino controls on phone',
       (tester) async {
     await tester.pumpWidget(

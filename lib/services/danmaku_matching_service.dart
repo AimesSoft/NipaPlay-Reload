@@ -32,13 +32,17 @@ class DanmakuMatchingService {
   Future<Map<String, dynamic>> getVideoInfo(
     String videoPath, {
     String? probePath,
+    bool includeComments = true,
   }) async {
     await ensureAccess();
     final resolvedProbePath = resolveDanmakuProbePath(
       videoPath,
       probePath: probePath,
     );
-    return DandanplayService.getVideoInfo(resolvedProbePath);
+    return DandanplayService.getVideoInfo(
+      resolvedProbePath,
+      includeComments: includeComments,
+    );
   }
 
   Future<List<Map<String, dynamic>>> searchAnime(String keyword) async {

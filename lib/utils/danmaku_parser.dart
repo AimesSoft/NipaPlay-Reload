@@ -1,8 +1,3 @@
-
-// lib/utils/danmaku_parser.dart
-// 弹幕解析工具
-
-
 /// 从不同弹幕数据源的字段中读取统一的发送者身份标识
 String? resolveDanmakuSenderId(Map<dynamic, dynamic> item) {
   for (final key in const [
@@ -42,113 +37,62 @@ String? _nonEmptyDanmakuIdentity(dynamic value) {
   return text;
 }
 
-// Top-level function for parsing danmaku data in a background isolate
-List<Map<String, dynamic>> parseDanmakuListInBackground(List<dynamic>? rawDanmakuList) {
-  if (rawDanmakuList == null || rawDanmakuList.isEmpty) {
-    return [];
-  }
-  try {
-    final List<Map<String, dynamic>> parsedDanmaku = [];
-    
-    for (final item in rawDanmakuList) {
-      if (item is Map) {
-        final Map<String, dynamic> danmakuItem = Map<String, dynamic>.from(item.cast<String, dynamic>());
-        
-        // 标准化弹幕数据格式
-        final Map<String, dynamic> standardizedItem = {};
-        
-        // 处理时间字段 (t -> time)
-        if (danmakuItem.containsKey('t')) {
-          final timeValue = danmakuItem['t'];
-          if (timeValue is num) {
-            standardizedItem['time'] = timeValue.toDouble();
-          } else if (timeValue is String) {
-            standardizedItem['time'] = double.tryParse(timeValue) ?? 0.0;
-          } else {
-            standardizedItem['time'] = 0.0;
+const _normalizedFields = {
+  't',
+  'c',
+  'y',
+  'r',
+  'time',
+  'content',
+  'type',
+  'color',
+  'senderId',
+};
+
+/// Convert compact XML fields and full JSON entries without cloning the
+/// entire raw map first. A bad row must not invalidate adjacent comments.
+List<Map<String, dynamic>> parseDanmakuListInBackground(
+    List<dynamic>? rawDanmakuList) {
+  final parsed = <Map<String, dynamic>>[];
+  if (rawDanmakuList == null) return parsed;
+  for (final item in rawDanmakuList) {
+    if (item is! Map) continue;
+    final content = (item['c'] ?? item['content'])?.toString();
+    if (content == null || content.isEmpty) continue;
+    final rawTime = item['t'] ?? item['time'];
+    final time = rawTime is num
+        ? rawTime.toDouble()
+        : rawTime is String
+            ? double.tryParse(rawTime)
+            : rawTime == null && item['sourceTimeMs'] is int
+                ? (item['sourceTimeMs'] as int) / 1000
+                : null;
+    if (time == null || time < 0 || !(time * 1000).isFinite) continue;
+
+    final type = item['type'];
+    final mode = item.containsKey('y')
+        ? switch (item['y']?.toString().toLowerCase()) {
+            'top' => 'top',
+            'bottom' => 'bottom',
+            _ => 'scroll',
           }
-        } else if (danmakuItem.containsKey('time')) {
-          final timeValue = danmakuItem['time'];
-          if (timeValue is num) {
-            standardizedItem['time'] = timeValue.toDouble();
-          } else if (timeValue is String) {
-            standardizedItem['time'] = double.tryParse(timeValue) ?? 0.0;
-          } else {
-            standardizedItem['time'] = 0.0;
-          }
-        } else {
-          standardizedItem['time'] = 0.0;
-        }
-        
-        // 处理内容字段 (c -> content)
-        if (danmakuItem.containsKey('c')) {
-          standardizedItem['content'] = danmakuItem['c']?.toString() ?? '';
-        } else if (danmakuItem.containsKey('content')) {
-          standardizedItem['content'] = danmakuItem['content']?.toString() ?? '';
-        } else {
-          standardizedItem['content'] = '';
-        }
-        
-        // 处理弹幕类型字段 (y -> type)
-        if (danmakuItem.containsKey('y')) {
-          final typeValue = danmakuItem['y']?.toString() ?? 'scroll';
-          switch (typeValue.toLowerCase()) {
-            case 'scroll':
-            case 'right':
-              standardizedItem['type'] = 'scroll';
-              break;
-            case 'top':
-              standardizedItem['type'] = 'top';
-              break;
-            case 'bottom':
-              standardizedItem['type'] = 'bottom';
-              break;
-            default:
-              standardizedItem['type'] = 'scroll';
-          }
-        } else if (danmakuItem.containsKey('type')) {
-          final typeValue = danmakuItem['type'];
-          if (typeValue is num) {
-            standardizedItem['type'] = typeValue.toInt();
-          } else {
-            standardizedItem['type'] = typeValue?.toString() ?? 'scroll';
-          }
-        } else {
-          standardizedItem['type'] = 'scroll';
-        }
-        
-        // 处理颜色字段 (r -> color)
-        if (danmakuItem.containsKey('r')) {
-          standardizedItem['color'] = danmakuItem['r']?.toString() ?? 'rgb(255,255,255)';
-        } else if (danmakuItem.containsKey('color')) {
-          standardizedItem['color'] = danmakuItem['color']?.toString() ?? 'rgb(255,255,255)';
-        } else {
-          standardizedItem['color'] = 'rgb(255,255,255)';
-        }
-        
-        // 保留其他原始字段
-        for (final entry in danmakuItem.entries) {
-          if (!['t', 'c', 'y', 'r', 'time', 'content', 'type', 'color'].contains(entry.key)) {
-            standardizedItem[entry.key] = entry.value;
-          }
-        }
-        final senderId = resolveDanmakuSenderId(danmakuItem);
-        if (senderId != null) standardizedItem['senderId'] = senderId;
-        
-        // 只添加有效的弹幕数据（有内容且时间有效）
-        if (standardizedItem['content'] != null && 
-            standardizedItem['content'].toString().isNotEmpty &&
-            standardizedItem['time'] != null && 
-            standardizedItem['time'] >= 0) {
-          parsedDanmaku.add(standardizedItem);
-        }
+        : type is num && type.isFinite
+            ? type.toInt()
+            : type?.toString() ?? 'scroll';
+    final row = <String, dynamic>{
+      'time': time,
+      'content': content,
+      'type': mode,
+      'color': (item['r'] ?? item['color'])?.toString() ?? 'rgb(255,255,255)',
+    };
+    for (final key in item.keys) {
+      if (key is String && !_normalizedFields.contains(key)) {
+        row[key] = item[key];
       }
     }
-    
-    return parsedDanmaku;
-  } catch (e) {
-    // It's good practice to log errors that happen in isolates
-    //debugPrint('Error parsing danmaku data in background isolate: $e');
-    return []; // Return an empty list or handle error as appropriate
+    final sender = resolveDanmakuSenderId(item);
+    if (sender != null) row['senderId'] = sender;
+    parsed.add(row);
   }
-} 
+  return parsed;
+}

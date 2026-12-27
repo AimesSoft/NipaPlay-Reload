@@ -247,18 +247,23 @@ final class UiDataService
       {LocalFiles? files,
       List<UiEpisode>? episodes,
       LibraryReads? reads}) async {
-    workId = await canonicalFileId(db, workId);
-    final rows = await db.query('media_entities',
-        where: "id=? AND kind='work'", whereArgs: [workId]);
-    if (rows.isEmpty) return null;
+    var work = reads?.work(workId);
+    if (work == null) {
+      workId = await canonicalFileId(db, workId);
+      work = (await db.query('media_entities',
+              where: "id=? AND kind='work'", whereArgs: [workId]))
+          .firstOrNull;
+      if (work == null) return null;
+    }
     final art = await artwork.load(workId, reads: reads);
     final metadata =
         await (reads?.metadata(workId) ?? media.store.mergedMetadata(workId));
     final fields = metadata['fields'] as JsonMap;
-    final attrs = decodeMediaJson(rows.single['attributes']);
+    final attrs = decodeMediaJson(work['attributes']);
     episodes ??= await localEpisodes(workId, files: files, reads: reads);
     final next = nextEpisode(episodes);
-    final film = await media.store.workIsFilm(workId);
+    final film = reads?.isFilm(workId, attrs) ??
+        await media.store.workIsFilm(workId);
     final runtime = fields['runtimeMs'];
     return UiWork(
         workId: workId,
@@ -309,8 +314,9 @@ final class UiDataService
 
   Future<List<UiEpisode>> localEpisodes(String workId,
       {int? season, LocalFiles? files, LibraryReads? reads}) async {
-    workId = await canonicalFileId(db, workId);
-    final rows = await db.rawQuery(
+    final prepared = reads?.episodesOf(workId);
+    if (prepared == null) workId = await canonicalFileId(db, workId);
+    final rows = prepared ?? await db.rawQuery(
         "SELECT e.*,r.attributes AS release_attributes FROM media_entities e JOIN media_entities r ON r.id=e.parent_id WHERE e.kind='episode' AND r.parent_id=? ORDER BY e.rowid",
         [workId]);
     files ??= await localFiles();

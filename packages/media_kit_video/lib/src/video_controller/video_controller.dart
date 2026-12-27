@@ -77,9 +77,19 @@ class VideoController {
     player.platform?.isVideoControllerAttached = true;
 
     () async {
-      final completer = Completer();
-      WidgetsBinding.instance.addPostFrameCallback((_) => completer.complete());
-      await completer.future;
+      final binding = WidgetsBinding.instance;
+      if (binding.framesEnabled) {
+        final completer = Completer<void>();
+        binding.addPostFrameCallback((_) => completer.complete());
+        // An idle window might not draw again until playback starts, but
+        // playback itself waits for this controller. A window can also be
+        // hidden between requesting the frame and receiving the callback.
+        binding.ensureVisualUpdate();
+        await completer.future.timeout(
+          const Duration(milliseconds: 150),
+          onTimeout: () {},
+        );
+      }
 
       try {
         if (NativeVideoController.supported) {

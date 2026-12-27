@@ -631,6 +631,7 @@ class WebApiService {
     try {
       final videoInfo = await DanmakuMatchingService.instance.getVideoInfo(
         videoPath,
+        includeComments: request.url.queryParameters['includeComments'] != 'false',
       );
       return Response.ok(
         json.encode(videoInfo),

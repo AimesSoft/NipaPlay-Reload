@@ -43,6 +43,11 @@ class _FakeMediaKitDelegate extends Fake implements MediaKitPlayerAdapter {
   final Map<String, String> writtenProperties = {};
   @override
   final ChangeNotifier subtitleTrackChanges = ChangeNotifier();
+  @override
+  final ChangeNotifier audioTrackChanges = ChangeNotifier();
+
+  @override
+  Stream<Duration> get durationChanges => const Stream<Duration>.empty();
   final List<List<int>> subtitleSelections = [];
   List<int> selectedSubtitleTracks = [];
   Future<String?> Function(String)? readLiveProperty;
@@ -600,6 +605,87 @@ void main() {
             matching: find.byIcon(CupertinoIcons.check_mark_circled_solid)),
         findsOneWidget);
   });
+
+  testWidgets('menu mounts keep remote names and other stacked paths after removal',
+      (tester) async {
+    final directory = (await tester.runAsync(
+        () => Directory.systemTemp.createTemp('subtitle_picker_')))!;
+    addTearDown(() => directory.delete(recursive: true));
+    final video = '${directory.path}/show.mkv';
+    final player = (await tester.runAsync(() => _buildVideoPlayerState(
+        _FakeMediaKitDelegate(), videoPath: video)))!;
+    player.subtitleManager.setCurrentVideoPath(video);
+    await tester.runAsync(() async {
+      const cue = '1\n00:00:00,000 --> 00:00:01,000\nOverlay\n';
+      final first = '${directory.path}/a.srt';
+      final second = '${directory.path}/b.srt';
+      await _prepareSubtitleFixture(player, first, cue);
+      await _prepareSubtitleFixture(player, second, cue);
+      final primary = {
+        'path': first, 'name': 'Show.zh.srt', 'type': 'srt',
+        'remoteSource': 'fixture',
+      };
+      final alternate = {'path': second, 'name': 'Show.en.srt', 'type': 'srt'};
+      expect(await player.mountPickedSubtitle('other.mkv', primary), isFalse);
+      expect(await player.mountPickedSubtitle(video, primary), isTrue);
+      expect(await player.mountPickedSubtitle(video, alternate, stack: true), isTrue);
+      final choices = await SubtitleService().loadExternalSubtitles(video);
+      expect(choices, hasLength(2));
+      expect(choices.first['remoteSource'], 'fixture');
+      expect(choices.first['name'], 'Show.zh.srt');
+      expect(choices.every((e) => e['isActive'] == true), isTrue);
+
+      await player.removeSubtitleMenuEntry(first);
+      final saved = await SubtitleService().loadExternalSubtitles(video);
+      expect(saved.single['name'], 'Show.en.srt');
+      expect(saved.single['isActive'], isTrue);
+      expect(player.activeExternalSubtitlePaths, [second]);
+      expect(await File(first).exists(), isTrue);
+    });
+    await tester.pumpAndSettle();
+  });
+
+  for (final cupertino in [false, true]) {
+    final theme = cupertino ? 'Cupertino' : 'NipaPlay';
+    testWidgets('$theme sees new alternatives without taking the playback callback',
+        (tester) async {
+      final dir = (await tester.runAsync(
+          () => Directory.systemTemp.createTemp('late_subtitles_')))!;
+      addTearDown(() => dir.delete(recursive: true));
+      final path = '${dir.path}/episode.mkv';
+      final state = (await tester.runAsync(() => _buildVideoPlayerState(
+          _FakeMediaKitDelegate(), videoPath: path)))!;
+      final manager = state.subtitleManager;
+      manager.setCurrentVideoPath(path);
+      final callback = manager.onExternalSubtitleAutoLoaded;
+      final pane = cupertino
+          ? CupertinoSubtitleTracksPane(videoState: state)
+          : ChangeNotifierProvider(
+              create: (_) => AppearanceSettingsProvider(),
+              child: SettingsMenuScope(
+                  standaloneWindow: true,
+                  child: SubtitleTracksMenu(onClose: () {})));
+      await tester.pumpWidget(_wrap(pane, state));
+      await tester.pumpAndSettle();
+      expect(manager.onExternalSubtitleAutoLoaded, same(callback));
+      expect(find.text('later.srt'), findsNothing);
+      await tester.runAsync(() async {
+        final file = await File('${dir.path}/later.srt').writeAsString('text');
+        await manager.registerExternalSubtitleCandidate(file.path);
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('later.srt'), findsOneWidget);
+      expect(manager.getAllActiveExternalSubtitlePaths(), isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(manager.onExternalSubtitleAutoLoaded, same(callback));
+      await tester.runAsync(() async {
+        final file = await File('${dir.path}/last.srt').writeAsString('text');
+        await manager.registerExternalSubtitleCandidate(file.path);
+      });
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   for (final cupertino in [false, true]) {
     final theme = cupertino ? 'Cupertino' : 'NipaPlay';

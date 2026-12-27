@@ -10,6 +10,7 @@ import 'package:nipaplay/themes/nipaplay/widgets/large_screen_window_page.dart';
 import 'package:nipaplay/services/large_screen_ui_sfx_service.dart';
 import 'package:nipaplay/utils/globals.dart' as globals;
 import 'package:nipaplay/utils/hotkey_service.dart';
+import 'package:nipaplay/utils/modal_route.dart';
 import 'package:provider/provider.dart';
 
 /// 一个通用的窗口脚手架，提供 Nipaplay 风格的视觉外观。
@@ -626,41 +627,41 @@ class NipaplayWindow {
     bool enableAnimation = true,
     bool barrierDismissible = true,
     Color barrierColor = Colors.transparent,
-  }) {
+  }) async {
     final bool useLargeScreenSubPage =
         NipaplayLargeScreenModeScope.isActiveOf(context);
 
     HotkeyService.overlayPush();
 
-    Future<T?> result;
-    if (useLargeScreenSubPage) {
-      context.read<LargeScreenUiSfxService>().playOpenSubPage();
-      result = Navigator.of(context).push<T>(
-        NipaplayLargeScreenWindowPageRoute<T>(
-          builder: (_) => NipaplayLargeScreenModeScope(
-            isActive: true,
-            child: Material(
-              type: MaterialType.transparency,
-              child: NipaplayLargeScreenContentPage(
-                closeOnBack: true,
-                child: child,
+    try {
+      if (useLargeScreenSubPage) {
+        context.read<LargeScreenUiSfxService>().playOpenSubPage();
+        final result = await pushModalRoute<T>(
+          context,
+          NipaplayLargeScreenWindowPageRoute<T>(
+            builder: (_) => NipaplayLargeScreenModeScope(
+              isActive: true,
+              child: Material(
+                type: MaterialType.transparency,
+                child: NipaplayLargeScreenContentPage(
+                  closeOnBack: true,
+                  child: child,
+                ),
               ),
             ),
+            enableAnimation: enableAnimation,
+            dismissible: barrierDismissible,
           ),
-          enableAnimation: enableAnimation,
-          dismissible: barrierDismissible,
-        ),
-      );
-      result.then((_) {
+          rootNavigator: false,
+        );
         if (context.mounted) {
           context.read<LargeScreenUiSfxService>().playCloseSubPage();
         }
-      });
-    } else {
+        return result;
+      }
       final bool usePhoneBottomSheetLayout =
           globals.isPhone && !globals.isTablet;
-      result = showGeneralDialog<T>(
-        context: context,
+      final route = RawDialogRoute<T>(
         barrierDismissible: barrierDismissible,
         barrierColor: barrierColor,
         barrierLabel: 'Close',
@@ -702,8 +703,9 @@ class NipaplayWindow {
           );
         },
       );
+      return await pushModalRoute(context, route);
+    } finally {
+      HotkeyService.overlayPop();
     }
-
-    return result.whenComplete(() => HotkeyService.overlayPop());
   }
 }

@@ -6,17 +6,32 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'app_runtime_info_stub.dart'
     if (dart.library.io) 'app_runtime_info_io.dart';
 
-/// Public build/runtime facts only: no paths, accounts, endpoints or logs.
-Future<Map<String, String>> loadAppBuildInfo() async {
-  final package = await PackageInfo.fromPlatform();
-  Map<String, Object?> source = const {};
+Future<Map<String, Object?>> _buildMetadata() async {
   try {
-    source = Map<String, Object?>.from(
+    return Map<String, Object?>.from(
         jsonDecode(await rootBundle.loadString('assets/build_info.json'))
             as Map);
   } catch (_) {
     // Older/development packages may not have generated build metadata.
+    return const {};
   }
+}
+
+String? _sourceVersion(Map<String, Object?> source) =>
+    switch (source['app_version']) {
+      final String version when version.trim().isNotEmpty => version.trim(),
+      _ => null,
+    };
+
+/// The version printed in About and compared against published releases.
+Future<String> loadAppVersion() async =>
+    _sourceVersion(await _buildMetadata()) ??
+    (await PackageInfo.fromPlatform()).version.trim();
+
+/// Public build/runtime facts only: no paths, accounts, endpoints or logs.
+Future<Map<String, String>> loadAppBuildInfo() async {
+  final package = await PackageInfo.fromPlatform();
+  final source = await _buildMetadata();
   final runtime = runtimeBuildInfo();
   return appBuildInfoFacts(source,
       nativeVersion: package.version,
@@ -44,7 +59,7 @@ Map<String, String> appBuildInfoFacts(Map<String, Object?> source,
   return {
     // Apple/Windows native version fields can turn alpha.1 into a numeric
     // suffix. Retain the source's SemVer separately from that native value.
-    '应用版本': value('app_version') ?? nativeVersion,
+    '应用版本': _sourceVersion(source) ?? nativeVersion.trim(),
     '构建号': buildNumber.isEmpty ? '未提供' : buildNumber,
     '安装包版本': nativeVersion,
     '构建模式': mode,

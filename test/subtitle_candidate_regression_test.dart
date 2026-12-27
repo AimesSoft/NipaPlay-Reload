@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:nipaplay/constants/settings_keys.dart';
 import 'package:nipaplay/player_abstraction/player_abstraction.dart';
 import 'package:nipaplay/player_abstraction/media_kit_player_adapter.dart';
 import 'package:nipaplay/utils/subtitle_manager.dart';
+import 'package:nipaplay/utils/storage_service.dart';
 import 'package:nipaplay/utils/subtitle_file_utils.dart';
 import 'package:nipaplay/services/remote_subtitle_service.dart';
 import 'package:path/path.dart' as p;
@@ -41,6 +44,7 @@ void main() {
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
     dir = await Directory.systemTemp.createTemp('review957_');
+    addTearDown(() => dir.delete(recursive: true));
   });
 
   test('registering an alternate ASS must preserve native primary selection',
@@ -172,6 +176,70 @@ void main() {
         unorderedEquals([primary.path, alternate.path]));
   });
 
+  for (final saved in [null, 'SC.srt', 'bitmap.idx']) {
+    test('honors Traditional Chinese for new or replacement text, preserves saved text ($saved)',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(SettingsKeys.appLanguageMode, 'traditional');
+      final base = p.join(dir.path, 'Show.S01E01');
+      final video = File('$base.mkv')..writeAsStringSync('video');
+      for (final suffix in ['SC.srt', 'TC.srt', 'en.srt']) {
+        File('$base.$suffix')
+            .writeAsStringSync('1\n00:00:00,000 --> 00:00:01,000\n$suffix\n');
+      }
+      File('$base.bitmap.idx').writeAsStringSync('index');
+      File('$base.bitmap.sub').writeAsBytesSync([0, 0, 1, 0xba]);
+      final manager = SubtitleManager(player: Player.withDelegate(_Player()));
+      manager.setCurrentVideoPath(video.path);
+      if (saved != null) await manager.saveVideoSubtitleMapping(video.path, '$base.$saved');
+      await manager.autoDetectAndLoadSubtitle(video.path);
+      final expected = saved == 'SC.srt' ? '$base.SC.srt' : '$base.TC.srt';
+      expect(manager.getAllActiveExternalSubtitlePaths(), [expected]);
+      expect(await manager.getVideoSubtitlePath(video.path), expected);
+      final menu = json.decode(prefs.getString('external_subtitles_Show.S01E01.mkv-5')!) as List;
+      expect(menu.where((e) => e['isActive'] == true).single['path'], expected);
+      expect(menu.map((e) => e['path']), unorderedEquals([
+        '$base.SC.srt', '$base.TC.srt', '$base.en.srt', '$base.bitmap.idx',
+      ]));
+    });
+  }
+
+  for (final restore in [false, true]) {
+    test('in-app subtitles are ready at the load event without a native delay (restore=$restore)', () async {
+      final video = File('${dir.path}/Show.mkv')..writeAsStringSync('video');
+      final file = File('${dir.path}/Show.${restore ? 'vtt' : 'srt'}')
+        ..writeAsStringSync(restore
+            ? 'WEBVTT\n\n00:00:00.000 --> 00:00:05.000\nONE\n'
+            : '1\n00:00:00,000 --> 00:00:05,000\nONE\n');
+      final delegate = _Player();
+      final manager = SubtitleManager(player: Player.withDelegate(delegate));
+      addTearDown(manager.dispose);
+      manager.setCurrentVideoPath(video.path);
+      if (restore) await manager.saveVideoSubtitleMapping(video.path, file.path);
+      final cues = <String>[];
+      final delays = <Duration>[];
+      manager.onExternalSubtitleAutoLoaded = (_, __) {
+        cues.add(manager.getCurrentExternalSubtitleTextAt(1000));
+      };
+      await runZoned(
+        () => manager.autoDetectAndLoadSubtitle(video.path),
+        zoneSpecification: ZoneSpecification(
+          createTimer: (self, parent, zone, duration, action) {
+            if (duration == const Duration(milliseconds: 300) ||
+                duration == const Duration(milliseconds: 500)) {
+              delays.add(duration);
+            }
+            return parent.createTimer(zone, duration, action);
+          },
+        ),
+      );
+      expect(cues, ['ONE']);
+      expect(delegate.selected, isEmpty);
+      expect(delays, isEmpty);
+      expect(await manager.getVideoSubtitlePath(video.path), file.path);
+    });
+  }
+
   test('episode change cancels delayed automatic activation', () async {
     final video = File('${dir.path}/Show.01.mkv')..writeAsStringSync('video');
     final primary = File('${dir.path}/Show.01.srt')
@@ -233,7 +301,73 @@ void main() {
     expect(manager.getAllActiveExternalSubtitlePaths(), [idx.path]);
   });
 
+  test('a stalled alternative cannot delay primary readiness or follow an episode change',
+      () async {
+    final initialStorage = StorageService.debugAppStorageDirectoryOverride;
+    StorageService.debugAppStorageDirectoryOverride = dir;
+    addTearDown(() => StorageService.debugAppStorageDirectoryOverride = initialStorage);
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final slow = Completer<void>();
+    final release = Completer<void>();
+    final finished = Completer<void>();
+    addTearDown(() async {
+      if (!release.isCompleted) release.complete();
+      await server.close(force: true);
+    });
+    server.listen((request) async {
+      final secondary = request.uri.queryParameters['name'] == 'Show.TC.srt';
+      if (request.uri.path.endsWith('/subtitles')) {
+        request.response.write(json.encode({
+          'items': [
+            {'name': 'Show.SC.srt', 'isLikelyMatch': true},
+            {'name': 'Show.TC.srt', 'isLikelyMatch': true},
+          ]
+        }));
+      } else if (request.uri.path.endsWith('/subtitle')) {
+        if (secondary) {
+          slow.complete();
+          await release.future;
+        }
+        request.response.write('1\n00:00:00,000 --> 00:00:05,000\nCaption\n');
+      } else {
+        request.response.write('{"items":[]}');
+      }
+      await request.response.close();
+      if (secondary) finished.complete();
+    });
+    final video =
+        'http://127.0.0.1:${server.port}/api/media/local/share/episodes/321/stream';
+    final manager = SubtitleManager(player: Player.withDelegate(_Player()));
+    manager.setCurrentVideoPath(video);
+    final ready = Completer<String>();
+    manager.onExternalSubtitleAutoLoaded = (_, name) => ready.complete(name);
+    final playback = manager.autoDetectAndLoadSubtitle(
+      video,
+      waitForCandidates: false,
+    );
+    await slow.future.timeout(const Duration(seconds: 3));
+    try {
+      expect(await ready.future.timeout(const Duration(seconds: 1)), 'Show.SC.srt');
+      await playback.timeout(const Duration(seconds: 1));
+      expect(manager.getAllActiveExternalSubtitlePaths(), hasLength(1));
+      manager.clearExternalSubtitle();
+      manager.setCurrentVideoPath('${dir.path}/Next.mkv');
+    } finally {
+      release.complete();
+      await finished.future;
+      await playback;
+      await manager.pendingSubtitleCandidates;
+    }
+    expect(manager.getAllActiveExternalSubtitlePaths(), isEmpty);
+    final prefs = await SharedPreferences.getInstance();
+    final key = prefs.getKeys().singleWhere((k) => k.startsWith('external_subtitles_'));
+    final entries = json.decode(prefs.getString(key)!) as List;
+    expect(entries.map((s) => s['name']), ['Show.SC.srt']);
+  });
+
   test('shared stream auto-loads only server-matched candidates', () async {
+    await (await SharedPreferences.getInstance())
+        .setString(SettingsKeys.appLanguageMode, 'traditional');
     PathProviderPlatform.instance = _Paths(dir.path);
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => server.close(force: true));
@@ -266,6 +400,8 @@ void main() {
     final key =
         prefs.getKeys().firstWhere((k) => k.startsWith('external_subtitles_'));
     final entries = json.decode(prefs.getString(key)!) as List;
+    expect(entries.where((e) => e['isActive'] == true).single['name'],
+        'Show.01.TC.srt');
     expect(entries.where((e) => e['isActive'] == true).length, 1);
     expect(entries.map((e) => e['name']),
         unorderedEquals(['Show.01.SC.srt', 'Show.01.TC.srt']));

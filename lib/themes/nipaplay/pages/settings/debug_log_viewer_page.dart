@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:intl/intl.dart';
 import 'package:nipaplay/services/debug_log_service.dart';
+import 'package:nipaplay/widgets/debug_log_scroll_controller.dart';
 import 'package:nipaplay/services/log_share_service.dart';
 import 'package:nipaplay/utils/settings_storage.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/blur_snackbar.dart';
@@ -22,7 +23,6 @@ import 'package:nipaplay/themes/nipaplay/widgets/large_screen_view_container.dar
 import 'package:kmbal_ionicons/kmbal_ionicons.dart';
 import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
-import 'package:nipaplay/utils/globals.dart' as globals;
 import 'package:nipaplay/utils/app_accent_color.dart';
 
 /// 调试日志查看器页面
@@ -36,19 +36,20 @@ class DebugLogViewerPage extends StatefulWidget {
 
 class _DebugLogViewerPageState extends State<DebugLogViewerPage>
     with TickerProviderStateMixin {
-  late ScrollController _scrollController;
+  final _scrollController = DebugLogScrollController();
   late TextEditingController _searchController;
   late GlobalKey<State> _levelDropdownKey;
   late GlobalKey<State> _tagDropdownKey;
 
   bool _showTimestamp = true;
-  bool _autoScroll = false;
+  bool get _autoScroll => _scrollController.enabled;
   bool _isMoreOptionsHovered = false;
   bool _isMoreOptionsFocused = false;
   String _selectedLevel = '全部';
   String _selectedTag = '全部';
   String _searchQuery = '';
-  List<String> _availableTags = ['全部'];
+  final _logService = DebugLogService();
+  late final _view = DebugLogView(_logService);
   final List<String> _logLevels = ['全部', 'DEBUG', 'INFO', 'WARN', 'ERROR'];
 
   bool get _isLargeScreen => NipaplayLargeScreenModeScope.isActiveOf(context);
@@ -56,32 +57,27 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
   @override
   void initState() {
     super.initState();
-    _scrollController = ScrollController();
     _searchController = TextEditingController();
     _levelDropdownKey = GlobalKey();
     _tagDropdownKey = GlobalKey();
     _searchController.addListener(_onSearchChanged);
 
-    // 获取可用的标签
-    _updateAvailableTags();
+    _logService.addListener(_handleLogsUpdated);
 
     // 加载保存的设置
     _loadSettings();
   }
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-  }
-
-  @override
   void dispose() {
+    _logService.removeListener(_handleLogsUpdated);
     _searchController.dispose();
     _scrollController.dispose();
     super.dispose();
   }
 
   void _onSearchChanged() {
+    if (_searchQuery == _searchController.text) return;
     setState(() {
       _searchQuery = _searchController.text;
     });
@@ -98,49 +94,23 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
     if (mounted) {
       setState(() {
         _showTimestamp = showTimestamp;
-        _autoScroll = autoScroll;
+        _scrollController.enabled = autoScroll;
       });
     }
   }
 
-  void _updateAvailableTags() {
-    final logService = DebugLogService();
-    final tags =
-        logService.logEntries.map((entry) => entry.tag).toSet().toList();
-    tags.sort();
-
-    setState(() {
-      _availableTags = ['全部', ...tags];
-      if (!_availableTags.contains(_selectedTag)) {
-        _selectedTag = '全部';
-      }
-    });
+  void _handleLogsUpdated() {
+    if (_selectedTag != '全部' && !_logService.hasTag(_selectedTag)) {
+      setState(() => _selectedTag = '全部');
+    }
+    _scrollController.followLatest();
   }
 
-  List<LogEntry> _getFilteredLogs() {
-    final logService = DebugLogService();
-    var logs = logService.logEntries;
-
-    // 按级别过滤
-    if (_selectedLevel != '全部') {
-      logs = logs.where((log) => log.level == _selectedLevel).toList();
-    }
-
-    // 按标签过滤
-    if (_selectedTag != '全部') {
-      logs = logs.where((log) => log.tag == _selectedTag).toList();
-    }
-
-    // 按搜索关键词过滤
-    if (_searchQuery.isNotEmpty) {
-      logs = logs
-          .where((log) =>
-              log.message.toLowerCase().contains(_searchQuery.toLowerCase()))
-          .toList();
-    }
-
-    return logs;
-  }
+  List<LogEntry> _getFilteredLogs() => _view.entries(
+        level: _selectedLevel == '全部' ? null : _selectedLevel,
+        tag: _selectedTag == '全部' ? null : _selectedTag,
+        search: _searchQuery,
+      );
 
   Color _getLevelColor(String level) {
     switch (level) {
@@ -156,168 +126,76 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
     }
   }
 
-  /// 构建日志条目内容，支持不同设备的布局
-  Widget _buildLogEntryContent(LogEntry entry) {
+  Widget _buildLogEntryContent(LogEntry entry, {required bool compact}) {
     final colorScheme = Theme.of(context).colorScheme;
-    // 检查是否为手机设备
-    final screenSize = MediaQuery.of(context).size;
-    final shortestSide = screenSize.width < screenSize.height
-        ? screenSize.width
-        : screenSize.height;
-    final bool isRealPhone = globals.isPhone && shortestSide < 600;
-
-    if (isRealPhone) {
-      // 手机设备：垂直布局，时间-info-标签分三排显示在左侧
+    final timestamp = entry.timestamp;
+    final meta = [
+      if (_showTimestamp)
+        Text(
+          '${timestamp.hour.toString().padLeft(2, '0')}:'
+          '${timestamp.minute.toString().padLeft(2, '0')}:'
+          '${timestamp.second.toString().padLeft(2, '0')}',
+          style: TextStyle(
+            color: colorScheme.onSurface.withValues(alpha: 0.54),
+            fontSize: 12,
+            fontFamily: 'monospace',
+          ),
+        ),
+      _badge(entry.level, _getLevelColor(entry.level), Colors.white,
+          bold: true),
+      _badge(entry.tag, colorScheme.onSurface.withValues(alpha: 0.12),
+          colorScheme.onSurface.withValues(alpha: 0.8)),
+    ];
+    final message = Text(
+      entry.message,
+      style: TextStyle(
+        color: colorScheme.onSurface,
+        fontSize: 13,
+        fontFamily: 'monospace',
+      ),
+    );
+    if (compact) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: 8,
         children: [
-          // 第一行：时间戳
-          if (_showTimestamp)
-            Text(
-              '${entry.timestamp.hour.toString().padLeft(2, '0')}:'
-              '${entry.timestamp.minute.toString().padLeft(2, '0')}:'
-              '${entry.timestamp.second.toString().padLeft(2, '0')}',
-              style: TextStyle(
-                color: colorScheme.onSurface.withOpacity(0.54),
-                fontSize: 12,
-                fontFamily: 'monospace',
-              ),
-            ),
-
-          if (_showTimestamp) SizedBox(height: 4),
-
-          // 第二行：级别标签
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-            decoration: BoxDecoration(
-              color: _getLevelColor(entry.level),
-              borderRadius: BorderRadius.circular(3),
-            ),
-            child: Text(
-              entry.level,
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 10,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ),
-
-          SizedBox(height: 4),
-
-          // 第三行：标签
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-            decoration: BoxDecoration(
-              color: colorScheme.onSurface.withOpacity(0.2),
-              borderRadius: BorderRadius.circular(3),
-            ),
-            child: Text(
-              entry.tag,
-              style: TextStyle(
-                color: colorScheme.onSurface.withOpacity(0.7),
-                fontSize: 10,
-              ),
-            ),
-          ),
-
-          SizedBox(height: 8),
-
-          // 第四行：消息内容
-          Text(
-            entry.message,
-            style: TextStyle(
-              color: colorScheme.onSurface,
-              fontSize: 13,
-              fontFamily: 'monospace',
-            ),
-          ),
-        ],
-      );
-    } else {
-      // 非手机设备：保持原有的水平布局
-      return Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // 时间戳
-          if (_showTimestamp)
-            SizedBox(
-              width: 80,
-              child: Text(
-                '${entry.timestamp.hour.toString().padLeft(2, '0')}:'
-                '${entry.timestamp.minute.toString().padLeft(2, '0')}:'
-                '${entry.timestamp.second.toString().padLeft(2, '0')}',
-                style: TextStyle(
-                  color: colorScheme.onSurface.withOpacity(0.54),
-                  fontSize: 12,
-                  fontFamily: 'monospace',
-                ),
-              ),
-            ),
-
-          if (_showTimestamp) SizedBox(width: 8),
-
-          // 级别标签
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-            decoration: BoxDecoration(
-              color: _getLevelColor(entry.level),
-              borderRadius: BorderRadius.circular(3),
-            ),
-            child: Text(
-              entry.level,
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 10,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ),
-
-          SizedBox(width: 8),
-
-          // 标签
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-            decoration: BoxDecoration(
-              color: colorScheme.onSurface.withOpacity(0.2),
-              borderRadius: BorderRadius.circular(3),
-            ),
-            child: Text(
-              entry.tag,
-              style: TextStyle(
-                color: colorScheme.onSurface.withOpacity(0.7),
-                fontSize: 10,
-              ),
-            ),
-          ),
-
-          SizedBox(width: 8),
-
-          // 消息内容
-          Expanded(
-            child: Text(
-              entry.message,
-              style: TextStyle(
-                color: colorScheme.onSurface,
-                fontSize: 13,
-                fontFamily: 'monospace',
-              ),
-            ),
-          ),
+          Wrap(spacing: 8, runSpacing: 4, children: meta),
+          message,
         ],
       );
     }
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      spacing: 8,
+      children: [
+        ...meta.take(meta.length - 1),
+        Flexible(child: meta.last),
+        Expanded(flex: 3, child: message),
+      ],
+    );
   }
 
-  void _scrollToBottom() {
-    if (_scrollController.hasClients) {
-      _scrollController.animateTo(
-        _scrollController.position.maxScrollExtent,
-        duration: const Duration(milliseconds: 300),
-        curve: Curves.easeOut,
-      );
-    }
+  Widget _badge(String text, Color background, Color foreground,
+      {bool bold = false}) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: background,
+        borderRadius: BorderRadius.circular(3),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        child: Text(
+          text,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            color: foreground,
+            fontSize: 10,
+            fontWeight: bold ? FontWeight.bold : null,
+          ),
+        ),
+      ),
+    );
   }
 
   void _clearLogs() {
@@ -330,7 +208,8 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
         HoverScaleTextButton(
           onPressed: () => Navigator.pop(dialogContext),
           child: Text('取消',
-              style: TextStyle(color: colorScheme.onSurface.withOpacity(0.7))),
+              style: TextStyle(
+                  color: colorScheme.onSurface.withValues(alpha: 0.7))),
         ),
         HoverScaleTextButton(
           onPressed: () {
@@ -468,7 +347,7 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
           },
         ),
 
-        SizedBox(height: 12),
+        const SizedBox(height: 12),
 
         // 自动滚动开关
         _buildOptionItem(
@@ -478,20 +357,21 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
           switchValue: _autoScroll,
           onSwitchChanged: (value) {
             setState(() {
-              _autoScroll = value;
+              _scrollController.enabled = value;
             });
             SettingsStorage.saveBool('debug_log_auto_scroll', value);
             Navigator.pop(context);
           },
         ),
 
-        SizedBox(height: 20),
+        const SizedBox(height: 20),
 
         // 分隔线
         Divider(
-            color: Theme.of(context).colorScheme.onSurface.withOpacity(0.3)),
+            color:
+                Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.3)),
 
-        SizedBox(height: 12),
+        const SizedBox(height: 12),
 
         // 统计信息
         _buildOptionItem(
@@ -503,7 +383,7 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
           },
         ),
 
-        SizedBox(height: 12),
+        const SizedBox(height: 12),
 
         // 导出全部
         _buildOptionItem(
@@ -523,7 +403,7 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
 
         // PC端额外显示复制到剪贴板选项
         if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) ...[
-          SizedBox(height: 12),
+          const SizedBox(height: 12),
           _buildOptionItem(
             icon: Icons.content_copy,
             title: '复制到剪贴板',
@@ -534,7 +414,7 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
           ),
         ],
 
-        SizedBox(height: 12),
+        const SizedBox(height: 12),
 
         // 分享二维码选项
         _buildOptionItem(
@@ -550,7 +430,7 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
           },
         ),
 
-        SizedBox(height: 12),
+        const SizedBox(height: 12),
 
         // 清空日志
         _buildOptionItem(
@@ -565,7 +445,7 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
         ),
 
         // 添加底部边距，确保最后一项可以完全显示
-        SizedBox(height: 16),
+        const SizedBox(height: 16),
       ],
     );
   }
@@ -593,10 +473,11 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
             children: [
               Icon(
                 icon,
-                color: iconColor ?? colorScheme.onSurface.withOpacity(0.7),
+                color:
+                    iconColor ?? colorScheme.onSurface.withValues(alpha: 0.7),
                 size: 20,
               ),
-              SizedBox(width: 12),
+              const SizedBox(width: 12),
               Expanded(
                 child: Text(
                   title,
@@ -615,7 +496,7 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
               else
                 Icon(
                   Icons.chevron_right,
-                  color: colorScheme.onSurface.withOpacity(0.54),
+                  color: colorScheme.onSurface.withValues(alpha: 0.54),
                   size: 20,
                 ),
             ],
@@ -668,11 +549,11 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
                 backgroundColor: Colors.white,
               ),
             ),
-            SizedBox(height: 20),
+            const SizedBox(height: 20),
             Text(
               '日志将在1小时后自动删除',
               style: TextStyle(
-                color: colorScheme.onSurface.withOpacity(0.7),
+                color: colorScheme.onSurface.withValues(alpha: 0.7),
                 fontSize: 12,
               ),
             ),
@@ -699,11 +580,79 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
     }
   }
 
+  Widget _buildFilter({
+    required String label,
+    required bool compact,
+    required GlobalKey<State> dropdownKey,
+    required List<String> values,
+    required String selected,
+    required ValueChanged<String> onSelected,
+  }) {
+    final colors = Theme.of(context).colorScheme;
+    return BlurDropdown<String>(
+      dropdownKey: dropdownKey,
+      items: [
+        for (final value in values)
+          DropdownMenuItemData(
+            title: value,
+            value: value,
+            isSelected: value == selected,
+          ),
+      ],
+      onItemSelected: onSelected,
+      controlBuilder: (context, selection) {
+        final labelText = Text(label,
+            style: TextStyle(
+              color: colors.onSurface.withValues(alpha: .7),
+              fontSize: 13,
+            ));
+        final value = Row(children: [
+          Expanded(
+            child: Text(
+              selection,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: colors.onSurface, fontSize: 14),
+            ),
+          ),
+          const Icon(Icons.keyboard_arrow_down, size: 18),
+        ]);
+        return DecoratedBox(
+          decoration: BoxDecoration(
+            color: colors.onSurface.withValues(alpha: .06),
+            border: Border.all(color: colors.onSurface.withValues(alpha: .15)),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+            child: compact
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [labelText, value])
+                : Row(
+                    spacing: 8, children: [labelText, Expanded(child: value)]),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    return LayoutBuilder(builder: (context, constraints) {
+      final compact = constraints.maxWidth <
+          MediaQuery.textScalerOf(context).scale(14) * 36;
+      return NotificationListener<ScrollNotification>(
+        onNotification: _scrollController.onScroll,
+        child: _buildViewer(context, compact: compact),
+      );
+    });
+  }
+
+  Widget _buildViewer(BuildContext context, {required bool compact}) {
     final colorScheme = Theme.of(context).colorScheme;
     return ChangeNotifierProvider.value(
-      value: DebugLogService(),
+      value: _logService,
       child: Column(
         children: [
           // 工具栏
@@ -721,12 +670,13 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
                     decoration: InputDecoration(
                       hintText: '搜索日志内容...',
                       hintStyle: TextStyle(
-                          color: colorScheme.onSurface.withOpacity(0.54)),
+                          color: colorScheme.onSurface.withValues(alpha: 0.54)),
                       prefixIcon: Icon(Icons.search,
-                          color: colorScheme.onSurface.withOpacity(0.54)),
+                          color: colorScheme.onSurface.withValues(alpha: 0.54)),
                       border: OutlineInputBorder(
                         borderSide: BorderSide(
-                            color: colorScheme.onSurface.withOpacity(0.3)),
+                            color:
+                                colorScheme.onSurface.withValues(alpha: 0.3)),
                       ),
                       focusedBorder: OutlineInputBorder(
                         borderSide: BorderSide(
@@ -735,86 +685,38 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
                     ),
                   ),
                 ),
-                SizedBox(height: 12),
+                const SizedBox(height: 12),
 
                 // 过滤器和控制按钮
                 Row(
                   children: [
-                    // 级别过滤
                     Expanded(
-                      child: Row(
-                        children: [
-                          Text(
-                            '级别: ',
-                            style: TextStyle(
-                                color: colorScheme.onSurface.withOpacity(0.7),
-                                fontSize: 14),
-                          ),
-                          Consumer<DebugLogService>(
-                            builder: (context, logService, child) {
-                              return BlurDropdown<String>(
-                                dropdownKey: _levelDropdownKey,
-                                items: _logLevels
-                                    .map((level) => DropdownMenuItemData(
-                                          title: level,
-                                          value: level,
-                                          isSelected: _selectedLevel == level,
-                                        ))
-                                    .toList(),
-                                onItemSelected: (level) {
-                                  setState(() {
-                                    _selectedLevel = level;
-                                  });
-                                },
-                              );
-                            },
-                          ),
-                        ],
+                      child: _buildFilter(
+                        label: '级别',
+                        compact: compact,
+                        dropdownKey: _levelDropdownKey,
+                        values: _logLevels,
+                        selected: _selectedLevel,
+                        onSelected: (level) =>
+                            setState(() => _selectedLevel = level),
                       ),
                     ),
-
-                    SizedBox(width: 16),
-
-                    // 标签过滤
+                    const SizedBox(width: 12),
                     Expanded(
-                      child: Row(
-                        children: [
-                          Text(
-                            '标签: ',
-                            style: TextStyle(
-                                color: colorScheme.onSurface.withOpacity(0.7),
-                                fontSize: 14),
-                          ),
-                          Consumer<DebugLogService>(
-                            builder: (context, logService, child) {
-                              // 更新可用标签
-                              WidgetsBinding.instance.addPostFrameCallback((_) {
-                                _updateAvailableTags();
-                              });
-
-                              return BlurDropdown<String>(
-                                dropdownKey: _tagDropdownKey,
-                                items: _availableTags
-                                    .map((tag) => DropdownMenuItemData(
-                                          title: tag,
-                                          value: tag,
-                                          isSelected: _selectedTag == tag,
-                                        ))
-                                    .toList(),
-                                onItemSelected: (tag) {
-                                  setState(() {
-                                    _selectedTag = tag;
-                                  });
-                                },
-                              );
-                            },
-                          ),
-                        ],
+                      child: Selector<DebugLogService, List<String>>(
+                        selector: (_, logs) => logs.tags,
+                        builder: (context, tags, _) => _buildFilter(
+                          label: '标签',
+                          compact: compact,
+                          dropdownKey: _tagDropdownKey,
+                          values: ['全部', ...tags.where((tag) => tag != '全部')],
+                          selected: _selectedTag,
+                          onSelected: (tag) => setState(() => _selectedTag =
+                              _logService.hasTag(tag) ? tag : '全部'),
+                        ),
                       ),
                     ),
-
-                    SizedBox(width: 16),
-
+                    const SizedBox(width: 12),
                     // 选项按钮
                     KeyboardActivatable(
                       onActivate: () => _showMoreOptions(context),
@@ -857,29 +759,39 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
               return Container(
                 padding:
                     const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                color: colorScheme.onSurface.withOpacity(0.1),
-                child: Row(
+                color: colorScheme.onSurface.withValues(alpha: 0.1),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  alignment: WrapAlignment.spaceBetween,
                   children: [
-                    Icon(
-                      logService.isCollecting
-                          ? Icons.fiber_manual_record
-                          : Icons.stop,
-                      color:
-                          logService.isCollecting ? Colors.green : Colors.red,
-                      size: 12,
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      spacing: 8,
+                      children: [
+                        Icon(
+                          logService.isCollecting
+                              ? Icons.fiber_manual_record
+                              : Icons.stop,
+                          color: logService.isCollecting
+                              ? Colors.green
+                              : Colors.red,
+                          size: 12,
+                        ),
+                        Flexible(
+                            child: Text(
+                          logService.isCollecting ? '正在收集日志' : '日志收集已停止',
+                          style: TextStyle(
+                            color: colorScheme.onSurface.withValues(alpha: .7),
+                            fontSize: 12,
+                          ),
+                        )),
+                      ],
                     ),
-                    SizedBox(width: 8),
-                    Text(
-                      logService.isCollecting ? '正在收集日志' : '日志收集已停止',
-                      style: TextStyle(
-                          color: colorScheme.onSurface.withOpacity(0.7),
-                          fontSize: 12),
-                    ),
-                    const Spacer(),
                     Text(
                       '显示 ${filteredLogs.length}/${logService.logCount} 条',
                       style: TextStyle(
-                          color: colorScheme.onSurface.withOpacity(0.7),
+                          color: colorScheme.onSurface.withValues(alpha: 0.7),
                           fontSize: 12),
                     ),
                   ],
@@ -893,40 +805,37 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
             child: Consumer<DebugLogService>(
               builder: (context, logService, child) {
                 final filteredLogs = _getFilteredLogs();
-
-                // 自动滚动到底部
-                if (_autoScroll && filteredLogs.isNotEmpty) {
-                  WidgetsBinding.instance.addPostFrameCallback((_) {
-                    _scrollToBottom();
-                  });
-                }
+                final window = _scrollController.window(filteredLogs);
 
                 return filteredLogs.isEmpty
                     ? Center(
                         child: Text(
                           '暂无日志',
                           style: TextStyle(
-                              color: colorScheme.onSurface.withOpacity(0.54),
+                              color:
+                                  colorScheme.onSurface.withValues(alpha: 0.54),
                               fontSize: 16),
                         ),
                       )
-                    : ListView.builder(
+                    : CustomScrollView(
                         controller: _scrollController,
-                        itemCount: filteredLogs.length,
-                        itemBuilder: (context, index) {
-                          final entry = filteredLogs[index];
+                        center: window.center,
+                        anchor: window.anchor,
+                        slivers: window.slivers((context, entry) {
                           final entryContent = Container(
                             padding: const EdgeInsets.symmetric(
                                 horizontal: 16, vertical: 8),
                             decoration: BoxDecoration(
                               border: Border(
                                 bottom: BorderSide(
-                                  color: colorScheme.onSurface.withOpacity(0.1),
+                                  color: colorScheme.onSurface
+                                      .withValues(alpha: 0.1),
                                   width: 0.5,
                                 ),
                               ),
                             ),
-                            child: _buildLogEntryContent(entry),
+                            child:
+                                _buildLogEntryContent(entry, compact: compact),
                           );
                           if (_isLargeScreen) {
                             return Padding(
@@ -955,7 +864,8 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
                                 content: detailsContent,
                                 actionsBuilder: (dialogContext) => [
                                   HoverScaleTextButton(
-                                    onPressed: () => Navigator.pop(dialogContext),
+                                    onPressed: () =>
+                                        Navigator.pop(dialogContext),
                                     child: Text('关闭',
                                         style: TextStyle(
                                             color: colorScheme.onSurface)),
@@ -974,7 +884,7 @@ class _DebugLogViewerPageState extends State<DebugLogViewerPage>
                             },
                             child: entryContent,
                           );
-                        },
+                        }),
                       );
               },
             ),

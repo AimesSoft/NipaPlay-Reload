@@ -16,7 +16,7 @@ Map<String, dynamic> parseDandanplayComment(Map<String, dynamic> row) {
   final parts = (row['p'] as String).split(',');
   if (parts.length < 4) throw const FormatException('Invalid dandanplay p');
   final time = double.parse(parts[0]);
-  if (!time.isFinite || time < 0) {
+  if (!(time * 1000).isFinite || time < 0) {
     throw const FormatException('Invalid comment time');
   }
   final mode = int.parse(parts[1]), color = int.parse(parts[2]);

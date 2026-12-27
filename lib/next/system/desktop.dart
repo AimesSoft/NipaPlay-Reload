@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:nipa_harness/nipa_harness.dart';
 import 'package:nipaplay/services/system_share_service.dart';
+import 'package:nipaplay/utils/desktop_file_manager.dart';
 import 'package:path/path.dart' as p;
 import 'package:window_manager/window_manager.dart';
 import '../capabilities/classic_action.dart';
@@ -98,12 +99,7 @@ final class DesktopSystem extends WindowListener implements Capability {
                 throw const Failure(FailureCode.unavailable,
                     'Host has no desktop file manager.');
               final native = await media.authorizedPath(path);
-              final process = Platform.isMacOS
-                  ? await Process.run('/usr/bin/open', ['-R', native])
-                  : Platform.isWindows
-                      ? await Process.run('explorer.exe', ['/select,', native])
-                      : await Process.run('xdg-open', [p.dirname(native)]);
-              if (process.exitCode != 0)
+              if (!await revealDesktopFile(native))
                 throw const Failure(FailureCode.unavailable,
                     'System file manager rejected the request.');
               results.add({

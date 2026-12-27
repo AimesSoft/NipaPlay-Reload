@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:nipaplay/services/file_picker_service.dart';
 import 'package:nipaplay/utils/subtitle_parser.dart';
 import 'package:nipaplay/utils/subtitle_file_utils.dart';
+import 'package:nipaplay/utils/subtitle_preferences.dart';
 import 'package:nipaplay/services/remote_subtitle_service.dart';
 import 'package:nipaplay/utils/subtitle_language_utils.dart';
 
@@ -15,107 +16,131 @@ class SubtitleService {
   factory SubtitleService() => _instance;
   SubtitleService._internal();
 
-  // 外部字幕信息缓存
-  final Map<String, List<Map<String, dynamic>>> _externalSubtitlesCache = {};
+  // Cache only decoded preferences. Give every caller its own editable list
+  // and recheck the filesystem when displaying a menu.
+  final _externalSubtitlesCache = <String,
+      ({
+    String raw,
+    int? index,
+    ClassicSubtitlePreferences data,
+  })>{};
+  final _pendingWrites = <String, Future<bool>>{};
 
-  /// 获取视频文件的唯一标识
   String _getVideoHashKey(String videoPath) {
     if (kIsWeb) return p.basename(videoPath);
-
-    final file = File(videoPath);
-    if (file.existsSync()) {
-      final size = file.lengthSync();
-      final name = p.basename(videoPath);
-      return '$name-$size';
+    if (videoPath.contains('://')) {
+      final key = RemoteSubtitleService.instance.videoPreferenceKey(videoPath);
+      return sha1.convert(utf8.encode(key)).toString();
+    }
+    final stat = File(videoPath).statSync();
+    if (stat.type == FileSystemEntityType.file) {
+      return '${p.basename(videoPath)}-${stat.size}';
     }
     return sha1.convert(utf8.encode(videoPath)).toString();
   }
 
-  /// Read persisted choices without pruning files or updating the Classic cache.
-  Future<({List<Map<String, dynamic>> subtitles, int? activeIndex})>
-      readExternalSubtitlePreferences(String videoPath,
-          {int? knownSize}) async {
+  ClassicSubtitlePreferences _read(SharedPreferences prefs, String key) {
+    final stored = prefs.get('external_subtitles_$key');
+    final selected = prefs.get('last_active_subtitle_$key');
+    final raw = stored is String ? stored : '';
+    final index = selected is int ? selected : null;
+    var cached = _externalSubtitlesCache[key];
+    if (cached == null || cached.raw != raw || cached.index != index) {
+      cached = (
+        raw: raw,
+        index: index,
+        data: decodeClassicSubtitlePreferences(raw, index),
+      );
+      if (_externalSubtitlesCache.length >= 64) {
+        _externalSubtitlesCache.remove(_externalSubtitlesCache.keys.first);
+      }
+      _externalSubtitlesCache[key] = cached;
+    }
+    return (
+      subtitles: [
+        for (final row in cached.data.subtitles) Map<String, dynamic>.of(row)
+      ],
+      activeIndex: cached.data.activeIndex,
+    );
+  }
+
+  /// Read persisted choices without pruning files or updating menu state.
+  Future<ClassicSubtitlePreferences> readExternalSubtitlePreferences(
+      String videoPath,
+      {int? knownSize}) async {
     final prefs = await SharedPreferences.getInstance();
     final key = knownSize != null
         ? '${p.basename(videoPath)}-$knownSize'
         : _getVideoHashKey(videoPath);
-    final stored = prefs.getString('external_subtitles_$key');
-    return (
-      subtitles: stored == null
-          ? <Map<String, dynamic>>[]
-          : (json.decode(stored) as List)
-              .map((s) => Map<String, dynamic>.from(s as Map))
-              .toList(),
-      activeIndex: prefs.getInt('last_active_subtitle_$key'),
-    );
+    return _read(prefs, key);
   }
 
-  /// 加载指定视频的外部字幕列表
   Future<List<Map<String, dynamic>>> loadExternalSubtitles(
       String videoPath) async {
     if (kIsWeb) return [];
-
-    final videoHashKey = _getVideoHashKey(videoPath);
-
-    // 先检查缓存
-    if (_externalSubtitlesCache.containsKey(videoHashKey)) {
-      return _externalSubtitlesCache[videoHashKey]!;
-    }
-
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final subtitlesJson = prefs.getString('external_subtitles_$videoHashKey');
-
-      if (subtitlesJson != null) {
-        final List<dynamic> decoded = json.decode(subtitlesJson);
-        final subtitles =
-            decoded.map((item) => Map<String, dynamic>.from(item)).toList();
-
-        // 验证文件是否还存在
-        final validSubtitles = <Map<String, dynamic>>[];
-        for (final subtitle in subtitles) {
-          final path = subtitle['path'] as String;
-          if (File(path).existsSync()) {
-            final name =
-                await RemoteSubtitleService.instance.lookupDisplayName(path);
-            if (name != null) subtitle['name'] = name;
-            validSubtitles.add(subtitle);
-          }
-        }
-
-        // 更新缓存
-        _externalSubtitlesCache[videoHashKey] = validSubtitles;
-
-        // 如果有文件被移除，更新存储
-        if (validSubtitles.length != subtitles.length) {
-          await _saveExternalSubtitles(videoPath, validSubtitles);
-        }
-
-        return validSubtitles;
+      final saved = await readExternalSubtitlePreferences(videoPath);
+      final visible = <Map<String, dynamic>>[];
+      for (final row in saved.subtitles) {
+        final path = row['path'] as String;
+        if (!File(path).existsSync()) continue;
+        final name =
+            await RemoteSubtitleService.instance.lookupDisplayName(path);
+        row['name'] = name ?? row['name'] ?? p.basename(path);
+        row['type'] ??= p.extension(path).replaceFirst('.', '').toLowerCase();
+        visible.add(row);
       }
+      return visible;
     } catch (e) {
       debugPrint('加载外部字幕失败: $e');
+      return [];
     }
-
-    return [];
   }
 
-  /// 保存外部字幕列表
-  Future<void> _saveExternalSubtitles(
-      String videoPath, List<Map<String, dynamic>> subtitles) async {
-    if (kIsWeb) return;
-
+  /// A background download, a menu edit and a track switch may finish on
+  /// the same event loop turn. Always re-read after the previous edit and
+  /// keep the active index attached to the same path as rows move.
+  Future<bool> _edit(
+    String videoPath,
+    bool Function(List<Map<String, dynamic>>) change, {
+    String? primaryPath,
+  }) async {
+    if (kIsWeb || videoPath.isEmpty) return false;
+    final key = _getVideoHashKey(videoPath);
+    final previous = _pendingWrites[key] ?? Future.value(true);
+    final write = previous.then((_) async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final snapshot = _read(prefs, key);
+        final rows = snapshot.subtitles;
+        final prior = snapshot.activeIndex;
+        final preferred =
+            primaryPath ?? (prior == null ? null : rows[prior]['path']);
+        if (!change(rows)) return false;
+        var index = rows
+            .indexWhere((s) => s['path'] == preferred && s['isActive'] == true);
+        if (index < 0) index = rows.indexWhere((s) => s['isActive'] == true);
+        final listKey = 'external_subtitles_$key';
+        final activeKey = 'last_active_subtitle_$key';
+        final encoded = jsonEncode(rows);
+        final results = await Future.wait([
+          if (prefs.get(listKey) != encoded) prefs.setString(listKey, encoded),
+          if (index >= 0 && prefs.get(activeKey) != index)
+            prefs.setInt(activeKey, index),
+          if (index < 0 && prefs.containsKey(activeKey))
+            prefs.remove(activeKey),
+        ]);
+        return results.every((ok) => ok);
+      } catch (e) {
+        debugPrint('保存外部字幕失败: $e');
+        return false;
+      }
+    });
+    _pendingWrites[key] = write;
     try {
-      final videoHashKey = _getVideoHashKey(videoPath);
-      final prefs = await SharedPreferences.getInstance();
-
-      await prefs.setString(
-          'external_subtitles_$videoHashKey', json.encode(subtitles));
-
-      // 更新缓存
-      _externalSubtitlesCache[videoHashKey] = subtitles;
-    } catch (e) {
-      debugPrint('保存外部字幕失败: $e');
+      return await write;
+    } finally {
+      if (identical(_pendingWrites[key], write)) _pendingWrites.remove(key);
     }
   }
 
@@ -170,7 +195,7 @@ class SubtitleService {
 
       if (!supportedSubtitleExtensions.contains(extension)) {
         throw UnsupportedError(
-            '不支持的字幕格式，请选择 .srt, .ass, .ssa, .sub, .sup 或 .idx 文件');
+            '不支持的字幕格式，请选择 .srt、.vtt、.ass、.ssa、.sub、.sup 或 .idx 文件');
       }
       if (!isVobSubPairComplete(filePath)) {
         throw UnsupportedError('VobSub 字幕需要同名 .sub 与 .idx 成对选择');
@@ -196,133 +221,99 @@ class SubtitleService {
     }
   }
 
-  /// 添加外部字幕
   Future<bool> addExternalSubtitle(
-      String videoPath, Map<String, dynamic> subtitleInfo) async {
-    try {
-      final subtitles = await loadExternalSubtitles(videoPath);
+          String videoPath, Map<String, dynamic> subtitleInfo) =>
+      addExternalSubtitles(videoPath, [subtitleInfo]);
 
-      // 检查是否已经存在相同路径的字幕
-      final existingIndex =
-          subtitles.indexWhere((s) => s['path'] == subtitleInfo['path']);
-      if (existingIndex >= 0) {
-        // 已存在，更新信息
-        subtitles[existingIndex] = subtitleInfo;
-      } else {
-        // 新增字幕
-        subtitles.add(subtitleInfo);
-      }
-
-      await _saveExternalSubtitles(videoPath, subtitles);
-      return true;
-    } catch (e) {
-      debugPrint('添加外部字幕失败: $e');
-      return false;
-    }
-  }
-
-  /// 批量添加外部字幕，并可指定当前激活的字幕路径
   Future<bool> addExternalSubtitles(
     String videoPath,
     List<Map<String, dynamic>> subtitleInfos, {
     String? activePath,
-  }) async {
-    try {
-      final subtitles = await loadExternalSubtitles(videoPath);
+  }) =>
+      mergeExternalSubtitles(
+        videoPath,
+        subtitleInfos,
+        activePaths: activePath == null ? null : {activePath},
+        primaryPath: activePath,
+      );
 
-      if (activePath != null) {
-        for (final subtitle in subtitles) {
-          subtitle['isActive'] = false;
-        }
-      }
-
-      for (final subtitleInfo in subtitleInfos) {
-        final normalizedInfo = Map<String, dynamic>.from(subtitleInfo);
-        if (activePath != null) {
-          normalizedInfo['isActive'] = normalizedInfo['path'] == activePath;
-        }
-
-        final existingIndex =
-            subtitles.indexWhere((s) => s['path'] == normalizedInfo['path']);
-        if (existingIndex >= 0) {
-          subtitles[existingIndex] = {
-            ...subtitles[existingIndex],
-            ...normalizedInfo,
-          };
+  /// Merge by path so a stale menu cannot silently remove a newly arrived
+  /// candidate. Passing an active set also saves the complete overlay stack.
+  Future<bool> mergeExternalSubtitles(
+    String videoPath,
+    List<Map<String, dynamic>> subtitleInfos, {
+    Set<String>? activePaths,
+    String? primaryPath,
+    bool registerOnly = false,
+  }) {
+    final additions = [
+      for (final row in subtitleInfos) Map<String, dynamic>.of(row)
+    ];
+    final active = activePaths?.toSet();
+    return _edit(videoPath, (rows) {
+      final indices = {for (final (i, row) in rows.indexed) row['path']: i};
+      for (final row in additions) {
+        final path = row['path'];
+        if (path is! String || path.isEmpty) return false;
+        final index = indices[path];
+        if (index == null) {
+          indices[path] = rows.length;
+          rows.add(row);
         } else {
-          subtitles.add(normalizedInfo);
+          final old = rows[index];
+          if (registerOnly) row.remove('isActive');
+          if (old['addTime'] != null) row.remove('addTime');
+          rows[index] = {...old, ...row};
         }
       }
-
-      await _saveExternalSubtitles(videoPath, subtitles);
-
-      if (activePath != null) {
-        final activeIndex =
-            subtitles.indexWhere((s) => s['path'] == activePath);
-        await saveLastActiveSubtitleIndex(videoPath, activeIndex);
+      if (active != null) {
+        for (final row in rows) {
+          row['isActive'] = active.contains(row['path']);
+        }
       }
-
       return true;
-    } catch (e) {
-      debugPrint('批量添加外部字幕失败: $e');
-      return false;
-    }
+    }, primaryPath: primaryPath);
   }
 
-  /// 移除外部字幕
+  Future<bool> removeExternalSubtitleByPath(
+          String videoPath, String subtitlePath) =>
+      _edit(videoPath, (rows) {
+        final before = rows.length;
+        rows.removeWhere((s) => s['path'] == subtitlePath);
+        return rows.length != before;
+      });
+
   Future<bool> removeExternalSubtitle(String videoPath, int index) async {
-    try {
-      final subtitles = await loadExternalSubtitles(videoPath);
-
-      if (index >= 0 && index < subtitles.length) {
-        subtitles.removeAt(index);
-        await _saveExternalSubtitles(videoPath, subtitles);
-        return true;
-      }
-
-      return false;
-    } catch (e) {
-      debugPrint('移除外部字幕失败: $e');
-      return false;
-    }
+    final visible = await loadExternalSubtitles(videoPath);
+    if (index < 0 || index >= visible.length) return false;
+    return removeExternalSubtitleByPath(
+        videoPath, visible[index]['path'] as String);
   }
 
-  /// 设置外部字幕激活状态
   Future<bool> setExternalSubtitleActive(
       String videoPath, int index, bool isActive) async {
-    try {
-      final subtitles = await loadExternalSubtitles(videoPath);
-
-      // 先将所有字幕设为非激活
-      for (var subtitle in subtitles) {
-        subtitle['isActive'] = false;
-      }
-
-      // 设置指定字幕为激活状态
-      if (index >= 0 && index < subtitles.length) {
-        subtitles[index]['isActive'] = isActive;
-      }
-
-      await _saveExternalSubtitles(videoPath, subtitles);
-
-      if (isActive && index >= 0) {
-        await saveLastActiveSubtitleIndex(videoPath, index);
-      }
-
-      return true;
-    } catch (e) {
-      debugPrint('设置外部字幕激活状态失败: $e');
-      return false;
+    String? path;
+    if (isActive) {
+      final visible = await loadExternalSubtitles(videoPath);
+      if (index < 0 || index >= visible.length) return false;
+      path = visible[index]['path'] as String;
     }
+    return _edit(videoPath, (rows) {
+      if (path != null && !rows.any((s) => s['path'] == path)) return false;
+      for (final row in rows) {
+        row['isActive'] = row['path'] == path;
+      }
+      return true;
+    }, primaryPath: path);
   }
 
   /// 查找视频对应的默认字幕文件
-  String? findDefaultSubtitleFile(String videoPath) {
+  Future<String?> findDefaultSubtitleFile(String videoPath) async {
     if (kIsWeb) return null;
 
     try {
       final videoFile = File(videoPath);
-      if (!videoFile.existsSync()) return null;
+      if (!await videoFile.exists()) return null;
 
       final videoDir = videoFile.parent.path;
       final videoName = p.basenameWithoutExtension(videoPath);
@@ -333,7 +324,7 @@ class SubtitleService {
       for (final ext in subtitleExts) {
         final potentialPath = p.join(videoDir, '$videoName$ext');
         // .idx 无独立播放语义：同名 .sub 不存在时跳过
-        if (File(potentialPath).existsSync() &&
+        if (await File(potentialPath).exists() &&
             isVobSubPairComplete(potentialPath)) {
           return potentialPath;
         }
@@ -349,7 +340,7 @@ class SubtitleService {
   /// 解析字幕文件
   Future<List<SubtitleEntry>> parseSubtitleFile(String subtitlePath) async {
     try {
-      if (!File(subtitlePath).existsSync()) {
+      if (!await File(subtitlePath).exists()) {
         throw FileSystemException('字幕文件不存在', subtitlePath);
       }
       final extension = p.extension(subtitlePath).toLowerCase();

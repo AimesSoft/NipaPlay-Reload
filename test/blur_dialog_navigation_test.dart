@@ -4,6 +4,7 @@ import 'package:nipaplay/app/app_display_surface.dart';
 import 'package:nipaplay/app/app_display_surface_scope.dart';
 import 'package:nipaplay/providers/appearance_settings_provider.dart';
 import 'package:nipaplay/providers/bottom_bar_provider.dart';
+import 'package:nipaplay/themes/cupertino/widgets/cupertino_bottom_sheet.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/blur_dialog.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -81,4 +82,42 @@ void main() {
       });
     }
   }
+
+  testWidgets('the phone bar stays hidden until the last sheet closes',
+      (tester) async {
+    final navigator = GlobalKey<NavigatorState>();
+    final bar = BottomBarProvider();
+    addTearDown(bar.dispose);
+    final changes = <bool>[];
+    bar.addListener(() => changes.add(bar.isBottomBarVisible));
+    await tester.pumpWidget(ChangeNotifierProvider.value(
+      value: bar,
+      child: MaterialApp(
+        navigatorKey: navigator,
+        home: const Scaffold(body: Text('Player')),
+      ),
+    ));
+    final context = tester.element(find.text('Player'));
+    final outer = CupertinoBottomSheet.show<int>(
+      context: context,
+      title: 'One',
+      child: const Text('First'),
+    );
+    await tester.pumpAndSettle();
+    final inner = CupertinoBottomSheet.show<int>(
+      context: context,
+      title: 'Two',
+      child: const Text('Second'),
+    );
+    await tester.pumpAndSettle();
+    navigator.currentState!.pop(2);
+    await tester.pumpAndSettle();
+    expect(await inner, 2);
+    expect(bar.isBottomBarVisible, isFalse);
+    navigator.currentState!.pop(1);
+    await tester.pumpAndSettle();
+    expect(await outer, 1);
+    expect(changes, [false, true]);
+    expect(tester.takeException(), isNull);
+  });
 }

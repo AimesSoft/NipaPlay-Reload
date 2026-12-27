@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -557,6 +558,83 @@ void main() {
     expect(rebuilt.composed, isTrue);
     expect(_packedWork(await worker.works()).title, '改过的名字');
   });
+  test('activity pages preserve large scan receipts, cursors and warnings',
+      () async {
+    final files = List.generate(1500, (i) => 'file-$i');
+    final at = DateTime.utc(2026);
+    final scan = Job(
+      jobId: 'scan',
+      type: 'media.scan',
+      title: '扫描媒体库',
+      state: JobState.succeeded,
+      phase: 'done',
+      progress: JobProgress(completed: files.length, unit: 'files'),
+      createdAt: at,
+      updatedAt: at,
+      ownerDeviceId: 'owner',
+      revision: 0,
+      receipt: JobReceipt(
+          verification: VerificationLevel.verified,
+          details: {'fileIds': files}),
+    );
+    await jobs.commit(
+        scan,
+        JobEvent(
+            jobId: scan.jobId,
+            revision: 0,
+            kind: 'succeeded',
+            at: at,
+            snapshot: scan.toJson()),
+        expectedRevision: null);
+    final page = await worker.activityRowsPage((
+      ppath.join(root.path, 'repo'),
+      ppath.join(root.path, 'journal.jsonl'),
+      'owner',
+      const {},
+      const {}
+    ), 0, 2);
+    expect(page!.total, 2);
+    expect(page.warnings, contains('activity.journal_absent'));
+    const query = {'view': 'activity', 'limit': 1};
+    final first = await worker.query(query);
+    final second = await worker.query({...query, 'cursor': first['nextCursor']});
+    expect(second['nextCursor'], isNull);
+    expect(first['warnings'], page.warnings);
+    final rows = [...first['rows'] as List, ...second['rows'] as List];
+    expect(rows.map((row) => row['id']), page.rows.map((row) => row['id']));
+    for (final row in rows) {
+      expect(row['entityIds'], files);
+    }
+  });
+
+  test('exit fails a pending query and the next queued call can recover',
+      () async {
+    final reading = Completer<void>();
+    final release = Completer<void>();
+    ui.state.views['slow'] = StateView(
+        name: 'slow',
+        description: 'Waiting on a host read',
+        fields: const ObjectSchema({'id': StringSchema()}),
+        read: (_, __) async {
+          if (!reading.isCompleted) reading.complete();
+          await release.future;
+          return [];
+        });
+    final epoch = await worker.catalogueEpoch();
+    final pending = expectLater(worker.query({'view': 'slow'}), throwsStateError);
+    try {
+      await reading.future.timeout(const Duration(seconds: 5));
+      final queued = worker.catalogueEpoch();
+      worker.killWorkerForTest();
+      await pending.timeout(const Duration(seconds: 5));
+      expect(await queued.timeout(const Duration(seconds: 5)), epoch);
+    } finally {
+      // A late host response to the old port must leave the new worker alone.
+      release.complete();
+    }
+    expect(await worker.catalogueEpoch(), epoch);
+  });
+
   test('a worker that ends on its own is replaced by the next request',
       () async {
     await worker.build('one');

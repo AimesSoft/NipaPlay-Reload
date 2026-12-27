@@ -19,15 +19,19 @@ Future<void> waitForPlaybackReady(
   int maxPolls = 100,
   Duration pollInterval = const Duration(milliseconds: 100),
 }) async {
-  for (var poll = 0; poll < maxPolls; poll++) {
-    await Future<void>.delayed(pollInterval);
-    if (cancelled()) {
-      return;
-    }
+  // Already initialized controllers do not have a pending event. FVP can
+  // deliver its state event just after prepare, so check once more after
+  // yielding before falling back to the normal bounded polling interval.
+  bool finished() {
+    if (cancelled()) return true;
     final state = player.state;
-    if (state == PlaybackState.playing || state == PlaybackState.paused) {
-      return;
-    }
+    return state == PlaybackState.playing || state == PlaybackState.paused;
+  }
+
+  if (finished()) return;
+  for (var poll = 0; poll <= maxPolls; poll++) {
+    await Future<void>.delayed(poll == 0 ? Duration.zero : pollInterval);
+    if (finished()) return;
   }
   throw TimeoutException(
     '播放器未能开始解码媒体（state=${player.state.name}，'

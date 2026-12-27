@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui';
 
@@ -13,8 +14,8 @@ import 'package:nipaplay/utils/video_player_state.dart';
 import 'package:provider/provider.dart';
 
 class BlurSnackBar {
-  static OverlayEntry? _currentOverlayEntry;
-  static AnimationController? _controller; // 防止泄漏：保存当前动画控制器
+  // An overlay may belong to a nested navigator with its own lifetime.
+  static final _entries = Expando<OverlayEntry>();
 
   static bool _shouldUseGlassBackground(BuildContext context) {
     if (kIsWeb) return false;
@@ -35,11 +36,7 @@ class BlurSnackBar {
     Color? actionColor,
     Duration? duration,
   }) {
-    if (_currentOverlayEntry != null) {
-      _currentOverlayEntry!.remove();
-      _currentOverlayEntry = null;
-    }
-
+    if (!context.mounted) return;
     // context 可能是 Navigator 自己的 context（无 Overlay 祖先，如 PlaybackService
     // 传入的 navigatorKey.currentContext），用 maybeOf + 回退到 Navigator 内部 Overlay。
     final overlay =
@@ -48,10 +45,6 @@ class BlurSnackBar {
       debugPrint('[BlurSnackBar] 无可用 Overlay，放弃显示: $content');
       return;
     }
-    late final OverlayEntry overlayEntry;
-    late final Animation<double> animation;
-    late final Animation<Offset> slideAnimation;
-    late final Animation<double> scaleAnimation;
     bool useGlassBackground;
     final isPhoneSurface =
         AppDisplaySurfaceScope.of(context) == AppDisplaySurface.phone ||
@@ -62,195 +55,284 @@ class BlurSnackBar {
       useGlassBackground = false;
     }
 
-    void dismiss() {
-      _controller?.reverse().then((_) {
-        overlayEntry.remove();
-        if (_currentOverlayEntry == overlayEntry) {
-          _currentOverlayEntry = null;
-          _controller?.dispose();
-          _controller = null;
-        }
-      });
+    final previous = _entries[overlay];
+    previous?.remove();
+    previous?.dispose();
+
+    late final OverlayEntry entry;
+    bool current() => identical(_entries[overlay], entry);
+    void remove() {
+      if (!current()) return;
+      _entries[overlay] = null;
+      entry.remove();
+      entry.dispose();
     }
 
-    // 如有旧控制器，先释放
-    _controller?.dispose();
+    entry = OverlayEntry(
+      builder: (_) => _BlurSnackBar(
+        content: content,
+        actionText: actionText,
+        onAction: onAction,
+        actionColor: actionColor,
+        duration: duration ??
+            (actionText != null && onAction != null
+                ? const Duration(seconds: 4)
+                : const Duration(seconds: 2)),
+        useGlassBackground: useGlassBackground,
+        isPhoneSurface: isPhoneSurface,
+        current: current,
+        remove: remove,
+      ),
+    );
+    _entries[overlay] = entry;
+    overlay.insert(entry);
+  }
+}
+
+class _BlurSnackBar extends StatefulWidget {
+  const _BlurSnackBar({
+    required this.content,
+    required this.actionText,
+    required this.onAction,
+    required this.actionColor,
+    required this.duration,
+    required this.useGlassBackground,
+    required this.isPhoneSurface,
+    required this.current,
+    required this.remove,
+  });
+  final String content;
+  final String? actionText;
+  final VoidCallback? onAction;
+  final Color? actionColor;
+  final Duration duration;
+  final bool useGlassBackground, isPhoneSurface;
+  final bool Function() current;
+  final VoidCallback remove;
+
+  @override
+  State<_BlurSnackBar> createState() => _BlurSnackBarState();
+}
+
+class _BlurSnackBarState extends State<_BlurSnackBar>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  late final Animation<double> animation;
+  late final Animation<Offset> slideAnimation;
+  late final Animation<double> scaleAnimation;
+  late final Timer _timer;
+  bool _closing = false;
+
+  @override
+  void initState() {
+    super.initState();
     _controller = AnimationController(
       duration: const Duration(milliseconds: 300),
-      vsync: globals.navigatorKey.currentState ?? Navigator.of(context),
+      vsync: this,
     );
-
-    animation = CurvedAnimation(
-      parent: _controller!,
-      curve: Curves.easeInOut,
-    );
+    animation = _controller.drive(CurveTween(curve: Curves.easeInOut));
     slideAnimation = Tween<Offset>(
-      begin: const Offset(0.2, 0.2),
+      begin: const Offset(.2, .2),
       end: Offset.zero,
     ).animate(animation);
-    scaleAnimation = Tween<double>(
-      begin: 0.96,
-      end: 1.0,
-    ).animate(animation);
+    scaleAnimation = Tween<double>(begin: .96, end: 1).animate(animation);
+    _controller.forward();
+    _timer = Timer(widget.duration, dismiss);
+  }
 
-    overlayEntry = OverlayEntry(
-      builder: (context) {
-        final theme = Theme.of(context);
-        final isDark = theme.brightness == Brightness.dark;
-        final mediaQuery = MediaQuery.of(context);
-        final safePadding = mediaQuery.padding;
-        final baseBottomOffset = 16 + safePadding.bottom;
-        final size = mediaQuery.size;
-        final maxWidth = math.min(
-          360.0,
-          (size.width - safePadding.left - safePadding.right - 32.0)
-              .clamp(0.0, size.width)
-              .toDouble(),
-        );
-        final maxHeight = math.min(
-          160.0,
-          (size.height - safePadding.top - safePadding.bottom - 32.0)
-              .clamp(0.0, size.height)
-              .toDouble(),
-        );
-        final backgroundColor = useGlassBackground
-            ? (isDark
-                ? Colors.black.withValues(alpha: 0.42)
-                : Colors.white.withValues(alpha: 0.56))
-            : (isDark ? const Color(0xF2252527) : const Color(0xFAF7F7F8));
-        final borderColor = isDark
-            ? Colors.white.withValues(alpha: useGlassBackground ? 0.2 : 0.14)
-            : Colors.black.withValues(alpha: useGlassBackground ? 0.14 : 0.09);
-        final textColor = isDark
-            ? Colors.white.withValues(alpha: 0.92)
-            : Colors.black.withValues(alpha: 0.86);
-        final actionForeground = actionColor ?? textColor;
-        final shadowColor = isDark
-            ? Colors.black.withValues(alpha: 0.45)
-            : Colors.black.withValues(alpha: 0.16);
-        final radius = BorderRadius.circular(12);
+  bool dismiss() {
+    if (!mounted || _closing || !widget.current()) return false;
+    _closing = true;
+    _timer.cancel();
+    _controller.reverse().then((_) {
+      if (mounted) widget.remove();
+    });
+    return true;
+  }
 
-        final body = Container(
-          constraints: BoxConstraints(
-            maxWidth: maxWidth,
-            maxHeight: maxHeight,
-          ),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-          decoration: BoxDecoration(
-            color: backgroundColor,
-            borderRadius: radius,
-            border: Border.all(
-              color: borderColor,
-              width: 1,
+  @override
+  void dispose() {
+    _timer.cancel();
+    _controller.dispose();
+    widget.remove();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final useGlassBackground = widget.useGlassBackground;
+    final actionText = widget.actionText;
+    final onAction = widget.onAction;
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final mediaQuery = MediaQuery.of(context);
+    final safePadding = mediaQuery.padding;
+    final bottom = math.max(
+      (16 + safePadding.bottom) * (widget.isPhoneSurface ? 2 : 1),
+      mediaQuery.viewInsets.bottom + 16,
+    );
+    final size = mediaQuery.size;
+    final maxWidth = math.min(
+      360.0,
+      (size.width - safePadding.left - safePadding.right - 32.0)
+          .clamp(0.0, size.width)
+          .toDouble(),
+    );
+    final availableHeight =
+        math.max(0.0, size.height - safePadding.top - bottom - 16);
+    final stackAction = actionText != null &&
+        onAction != null &&
+        availableHeight >= 144 &&
+        (maxWidth < 280 ||
+            mediaQuery.textScaler.scale(14) > 18 ||
+            actionText.length > 10);
+    final maxHeight = math.min(stackAction ? 260.0 : 160.0, availableHeight);
+    final backgroundColor = useGlassBackground
+        ? (isDark
+            ? Colors.black.withValues(alpha: 0.42)
+            : Colors.white.withValues(alpha: 0.56))
+        : (isDark ? const Color(0xF2252527) : const Color(0xFAF7F7F8));
+    final borderColor = isDark
+        ? Colors.white.withValues(alpha: useGlassBackground ? 0.2 : 0.14)
+        : Colors.black.withValues(alpha: useGlassBackground ? 0.14 : 0.09);
+    final textColor = isDark
+        ? Colors.white.withValues(alpha: 0.92)
+        : Colors.black.withValues(alpha: 0.86);
+    final actionForeground = widget.actionColor ??
+        Color.lerp(textColor, theme.colorScheme.primary, .45)!;
+    final shadowColor = isDark
+        ? Colors.black.withValues(alpha: 0.45)
+        : Colors.black.withValues(alpha: 0.16);
+    final radius = BorderRadius.circular(12);
+
+    final action = actionText == null || onAction == null
+        ? null
+        : TextButton(
+            onPressed: () {
+              if (dismiss()) onAction();
+            },
+            style: TextButton.styleFrom(
+              foregroundColor: actionForeground,
+              backgroundColor:
+                  actionForeground.withValues(alpha: isDark ? .12 : .08),
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8)),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              minimumSize: Size.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              visualDensity: VisualDensity.compact,
             ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Flexible(
-                fit: FlexFit.loose,
-                child: Text(
-                  content,
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: textColor,
-                    fontSize: 14,
-                  ),
-                ),
-              ),
-              if (actionText != null && onAction != null) ...[
-                const SizedBox(width: 8),
-                TextButton(
-                  onPressed: () {
-                    dismiss();
-                    onAction();
-                  },
-                  style: TextButton.styleFrom(
-                    foregroundColor: actionForeground,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 6,
-                    ),
-                    minimumSize: const Size(0, 0),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  child: Text(actionText),
-                ),
-              ],
-              const SizedBox(width: 4),
-              IconButton(
-                icon: Icon(
-                  Icons.close,
-                  color: textColor.withValues(alpha: 0.75),
-                  size: 20,
-                ),
-                onPressed: dismiss,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(),
-                visualDensity: VisualDensity.compact,
-              ),
-            ],
-          ),
-        );
-
-        final card = DecoratedBox(
-          decoration: BoxDecoration(
-            borderRadius: radius,
-            boxShadow: [
-              BoxShadow(
-                color: shadowColor,
-                blurRadius: 14,
-                offset: const Offset(0, 6),
-              ),
-            ],
-          ),
-          child: useGlassBackground
-              ? ClipRRect(
-                  borderRadius: radius,
-                  child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-                    child: body,
-                  ),
-                )
-              : body,
-        );
-
-        return Positioned(
-          bottom: isPhoneSurface ? baseBottomOffset * 2 : baseBottomOffset,
-          right: 16 + safePadding.right,
-          child: FadeTransition(
-            opacity: animation,
-            child: SlideTransition(
-              position: slideAnimation,
-              child: ScaleTransition(
-                scale: scaleAnimation,
-                alignment: Alignment.bottomRight,
-                child: Material(
-                  type: MaterialType.transparency,
-                  child: card,
-                ),
-              ),
+            child: Text(
+              actionText,
+              maxLines: stackAction ? 2 : 1,
+              textAlign: TextAlign.center,
+              overflow: TextOverflow.ellipsis,
             ),
+          );
+    final message = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Flexible(
+          child: Text(
+            widget.content,
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(color: textColor, fontSize: 14),
           ),
-        );
-      },
+        ),
+        if (action != null && !stackAction) ...[
+          const SizedBox(width: 8),
+          ConstrainedBox(
+            constraints:
+                BoxConstraints(maxWidth: math.max(0, (maxWidth - 80) / 2)),
+            child: action,
+          ),
+        ],
+        const SizedBox(width: 4),
+        IconButton(
+          tooltip: Localizations.of<MaterialLocalizations>(
+                      context, MaterialLocalizations)
+                  ?.closeButtonTooltip ??
+              '关闭',
+          icon: Icon(
+            Icons.close,
+            color: textColor.withValues(alpha: 0.75),
+            size: 20,
+          ),
+          onPressed: dismiss,
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints(),
+          visualDensity: VisualDensity.compact,
+        ),
+      ],
     );
 
-    overlay.insert(overlayEntry);
-    _currentOverlayEntry = overlayEntry;
-    _controller!.forward();
+    final body = Container(
+      constraints: BoxConstraints(
+        maxWidth: maxWidth,
+        maxHeight: maxHeight,
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      decoration: BoxDecoration(
+        color: backgroundColor,
+        borderRadius: radius,
+        border: Border.all(
+          color: borderColor,
+          width: 1,
+        ),
+      ),
+      child: stackAction && action != null
+          ? Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Flexible(child: message),
+                const SizedBox(height: 4),
+                Flexible(child: action),
+              ],
+            )
+          : message,
+    );
 
-    final resolvedDuration = duration ??
-        (actionText != null && onAction != null
-            ? const Duration(seconds: 4)
-            : const Duration(seconds: 2));
+    final card = DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: radius,
+        boxShadow: [
+          BoxShadow(
+            color: shadowColor,
+            blurRadius: 14,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      child: useGlassBackground
+          ? ClipRRect(
+              borderRadius: radius,
+              child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+                child: body,
+              ),
+            )
+          : body,
+    );
 
-    Future.delayed(resolvedDuration, () {
-      if (overlayEntry.mounted) {
-        dismiss();
-      }
-    });
+    return Positioned(
+      bottom: bottom,
+      right: 16 + safePadding.right,
+      child: FadeTransition(
+        opacity: animation,
+        child: SlideTransition(
+          position: slideAnimation,
+          child: ScaleTransition(
+            scale: scaleAnimation,
+            alignment: Alignment.bottomRight,
+            child: Material(
+              type: MaterialType.transparency,
+              child: Semantics(liveRegion: true, child: card),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }

@@ -4,6 +4,8 @@ import './player_enums.dart';
 import './player_data_models.dart';
 import 'dart:async';
 
+Future<double?> probeLocalFrameRate(String path) async => null;
+
 class MdkPlayerAdapter implements AbstractPlayer {
   MdkPlayerAdapter({String? httpProxy});
 
@@ -104,10 +106,10 @@ class MdkPlayerAdapter implements AbstractPlayer {
   void setPlaybackRate(double rate) {}
 
   @override
-  void stepForward() {}
+  Future<int?> stepForward() async => null;
 
   @override
-  void stepBackward() {}
+  Future<int?> stepBackward() async => null;
 
   // 详细播放技术信息（不支持MDK的平台返回空）
   Map<String, dynamic> getDetailedMediaInfo() => const <String, dynamic>{};

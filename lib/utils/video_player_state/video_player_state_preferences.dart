@@ -1041,11 +1041,16 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
   }
 
   Future<void> applyAnime4KProfileToCurrentPlayer() async {
-    if (!_supportsAnime4KForCurrentPlayer()) {
+    final request = ++_anime4kSurfaceScaleRequestId;
+    final generation = _playbackGeneration;
+    final target = player;
+    bool current() =>
+        _ownsPlaybackCommand(target, generation) &&
+        request == _anime4kSurfaceScaleRequestId;
+    _needsAnime4KSurfaceScaleRefresh = false;
+    if (_isDisposed || !_supportsAnime4KForCurrentPlayer()) {
       _anime4kShaderPaths = const <String>[];
       _crtShaderPaths = const <String>[];
-      _needsAnime4KSurfaceScaleRefresh = false;
-      _anime4kSurfaceScaleRequestId++;
       return;
     }
 
@@ -1053,7 +1058,6 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
     final bool crtEnabled = _crtProfile != CrtProfile.off;
     final bool upscaleEnabled =
         _doubleResolutionPlaybackEnabled || anime4kEnabled;
-    final bool canAdjustSurface = hasVideo;
 
     try {
       final List<String> shaderPaths = <String>[];
@@ -1062,6 +1066,7 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
             await Anime4KShaderManager.getShaderPathsForProfile(
           _anime4kProfile,
         );
+        if (!current()) return;
         _anime4kShaderPaths = List.unmodifiable(anime4kPaths);
         shaderPaths.addAll(anime4kPaths);
       } else {
@@ -1071,55 +1076,25 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
       if (crtEnabled) {
         final List<String> crtPaths =
             await CrtShaderManager.getShaderPathsForProfile(_crtProfile);
+        if (!current()) return;
         _crtShaderPaths = List.unmodifiable(crtPaths);
         shaderPaths.addAll(crtPaths);
       } else {
         _crtShaderPaths = const <String>[];
       }
 
-      if (shaderPaths.isEmpty) {
-        _applyAnime4KMpvTuning(enable: false);
-        try {
-          player.setProperty('glsl-shaders', '');
-        } catch (e) {
-          debugPrint('[VideoPlayerState] 清除着色器失败: $e');
-        }
-        if (canAdjustSurface) {
-          await _updateAnime4KSurfaceScale(enable: upscaleEnabled);
-          await _logCurrentVideoDimensions(context: 'Shaders off');
-          _requestAnime4KSurfaceScaleRefreshIfNeeded(upscaleEnabled);
-        } else {
-          _needsAnime4KSurfaceScaleRefresh = upscaleEnabled;
-          _anime4kSurfaceScaleRequestId++;
-        }
-        return;
-      }
-
-      final String propertyValue = Anime4KShaderManager.buildMpvShaderList(
-        shaderPaths,
-      );
-      _applyAnime4KMpvTuning(enable: anime4kEnabled);
-      player.setProperty('glsl-shaders', propertyValue);
-      debugPrint('[VideoPlayerState] mpv 着色器已应用: $propertyValue');
-      try {
-        final String? currentValue = player.getProperty('glsl-shaders');
-        debugPrint(
-          '[VideoPlayerState] mpv 当前播放器属性: ${currentValue ?? '<null>'}',
-        );
-      } catch (e) {
-        debugPrint('[VideoPlayerState] 读取 mpv 属性失败: $e');
-      }
-      if (canAdjustSurface) {
+      _applyAnime4KMpvTuning(enable: anime4kEnabled && shaderPaths.isNotEmpty);
+      final shaders = shaderPaths.isEmpty
+          ? ''
+          : Anime4KShaderManager.buildMpvShaderList(shaderPaths);
+      target.setProperty('glsl-shaders', shaders);
+      if (hasVideo) {
         await _updateAnime4KSurfaceScale(enable: upscaleEnabled);
-        if (anime4kEnabled) {
-          await _logCurrentVideoDimensions(
-            context: 'Anime4K ${_anime4kProfile.name}',
-          );
+        if (current()) {
+          _requestAnime4KSurfaceScaleRefreshIfNeeded(upscaleEnabled);
         }
-        _requestAnime4KSurfaceScaleRefreshIfNeeded(upscaleEnabled);
       } else {
         _needsAnime4KSurfaceScaleRefresh = upscaleEnabled;
-        _anime4kSurfaceScaleRequestId++;
       }
     } catch (e) {
       debugPrint('[VideoPlayerState] 应用着色器失败: $e');
@@ -1153,22 +1128,6 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
     });
   }
 
-  Future<void> _logCurrentVideoDimensions({String context = ''}) async {
-    try {
-      final _VideoDimensionSnapshot snapshot = await _collectVideoDimensions();
-
-      final String contextLabel = context.isEmpty ? '' : ' [$context]';
-      final String srcLabel = snapshot.hasSource
-          ? '${snapshot.srcWidth}x${snapshot.srcHeight}'
-          : '未知';
-      final String dispLabel = snapshot.hasDisplay
-          ? '${snapshot.displayWidth}x${snapshot.displayHeight}'
-          : '未知';
-    } catch (e) {
-      debugPrint('[VideoPlayerState] Anime4K 分辨率日志失败: $e');
-    }
-  }
-
   double _resolveVideoSurfaceScaleFactor() {
     if (_anime4kProfile != Anime4KProfile.off) {
       return _anime4kScaleFactorForProfile(_anime4kProfile);
@@ -1176,72 +1135,51 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
     return _doubleResolutionPlaybackEnabled ? 2.0 : 1.0;
   }
 
-  Future<void> _updateAnime4KSurfaceScale({
-    required bool enable,
-    int retry = 0,
-  }) async {
-    const int maxRetry = 10;
-
-    try {
-      if (!hasVideo) {
-        return;
+  Future<void> _updateAnime4KSurfaceScale({required bool enable}) async {
+    final request = _anime4kSurfaceScaleRequestId;
+    final target = player;
+    final generation = _playbackGeneration;
+    bool current() =>
+        hasVideo &&
+        _ownsPlaybackCommand(target, generation) &&
+        request == _anime4kSurfaceScaleRequestId;
+    final factor = _resolveVideoSurfaceScaleFactor();
+    // The source dimensions may lag the first frame. A single retry loop
+    // replaces the nested polls for diagnostics and output dimensions.
+    const maxRetry = 10;
+    for (var attempt = 0; attempt <= maxRetry; attempt++) {
+      if (attempt > 0) {
+        await Future<void>.delayed(
+            Duration(milliseconds: attempt <= 4 ? 200 : 1000));
       }
-      if (!enable) {
-        await player.setVideoSurfaceSize();
-        return;
-      }
-
-      final double factor = _resolveVideoSurfaceScaleFactor();
-      if (factor <= 1.0) {
-        await player.setVideoSurfaceSize();
-        return;
-      }
-
-      final _VideoDimensionSnapshot snapshot = await _collectVideoDimensions();
-      if (!snapshot.hasSource) {
-        if (retry < maxRetry) {
-          await Future.delayed(const Duration(milliseconds: 200));
-          await _updateAnime4KSurfaceScale(enable: enable, retry: retry + 1);
-        } else {
-          debugPrint(
-            '[VideoPlayerState] Anime4K 源分辨率未知，无法调整纹理尺寸 (已重试${maxRetry}次)',
-          );
+      if (!current()) return;
+      try {
+        if (!enable || factor <= 1.0) {
+          await target.setVideoSurfaceSize();
+          return;
+        }
+        final snapshot = await target.videoSurfaceDimensions();
+        if (!current()) return;
+        if (snapshot == null) continue;
+        final width = (snapshot.width * factor).round();
+        final height = (snapshot.height * factor).round();
+        if (!kIsWeb && Platform.isWindows && (width > 4096 || height > 4096)) {
+          debugPrint('[VideoPlayerState] Windows 纹理尺寸过大，跳过放大: ${width}x$height');
+          await target.setVideoSurfaceSize();
+          return;
+        }
+        if (snapshot.displayWidth != width || snapshot.displayHeight != height) {
+          await target.setVideoSurfaceSize(width: width, height: height);
         }
         return;
-      }
-
-      final int targetWidth = (snapshot.srcWidth! * factor).round();
-      final int targetHeight = (snapshot.srcHeight! * factor).round();
-
-      if (!kIsWeb && Platform.isWindows) {
-        const int maxDimension = 4096;
-        if (targetWidth > maxDimension || targetHeight > maxDimension) {
-          debugPrint(
-            '[VideoPlayerState] Windows Anime4K 目标尺寸过大，跳过放大以避免黑屏: ${targetWidth}x${targetHeight}',
-          );
-          await player.setVideoSurfaceSize();
+      } catch (error) {
+        if (attempt == maxRetry) {
+          debugPrint('[VideoPlayerState] 调整 Anime4K 纹理尺寸失败: $error');
           return;
         }
       }
-
-      if (snapshot.displayWidth == targetWidth &&
-          snapshot.displayHeight == targetHeight) {
-        // 已经是目标尺寸
-        return;
-      }
-
-      await player.setVideoSurfaceSize(
-        width: targetWidth,
-        height: targetHeight,
-      );
-    } catch (e) {
-      if (retry < maxRetry) {
-        await Future.delayed(const Duration(milliseconds: 200));
-        await _updateAnime4KSurfaceScale(enable: enable, retry: retry + 1);
-      } else {
-        debugPrint('[VideoPlayerState] 调整 Anime4K 纹理尺寸失败: $e');
-      }
     }
+    debugPrint('[VideoPlayerState] Anime4K 源分辨率未知，无法调整纹理尺寸');
   }
 
   void _requestAnime4KSurfaceScaleRefreshIfNeeded(bool upscaleEnabled) {
@@ -1299,106 +1237,6 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
 
       unawaited(_updateAnime4KSurfaceScale(enable: upscaleEnabled));
     });
-  }
-
-  Future<_VideoDimensionSnapshot> _collectVideoDimensions({
-    int attempts = 6,
-    Duration interval = const Duration(milliseconds: 200),
-  }) async {
-    int? srcWidth;
-    int? srcHeight;
-    int? dispWidth;
-    int? dispHeight;
-
-    Map<String, dynamic> _toStringKeyedMap(dynamic raw) {
-      if (raw is Map) {
-        return raw.map(
-          (dynamic key, dynamic value) => MapEntry(key.toString(), value),
-        );
-      }
-      return <String, dynamic>{};
-    }
-
-    int? _toInt(dynamic value) {
-      if (value == null) return null;
-      if (value is int) return value;
-      if (value is double) return value.round();
-      if (value is String) {
-        final String trimmed = value.trim();
-        final int? parsedInt = int.tryParse(trimmed);
-        if (parsedInt != null) {
-          return parsedInt;
-        }
-        final double? parsedDouble = double.tryParse(trimmed);
-        if (parsedDouble != null) {
-          return parsedDouble.round();
-        }
-        final String digitsOnly = trimmed.replaceAll(RegExp(r'[^0-9.-]'), '');
-        final int? fallbackInt = int.tryParse(digitsOnly);
-        if (fallbackInt != null) {
-          return fallbackInt;
-        }
-        final double? fallbackDouble = double.tryParse(digitsOnly);
-        if (fallbackDouble != null) {
-          return fallbackDouble.round();
-        }
-      }
-      return null;
-    }
-
-    for (int attempt = 0; attempt < attempts; attempt++) {
-      if (attempt > 0) {
-        await Future.delayed(interval);
-      }
-
-      final Map<String, dynamic> info =
-          await player.getDetailedMediaInfoAsync();
-
-      final Map<String, dynamic> mpvProps = _toStringKeyedMap(
-        info['mpvProperties'],
-      );
-      final Map<String, dynamic> videoParams = _toStringKeyedMap(
-        info['videoParams'],
-      );
-
-      srcWidth = _toInt(mpvProps['video-params/w']) ??
-          _toInt(videoParams['width']) ??
-          srcWidth;
-      srcHeight = _toInt(mpvProps['video-params/h']) ??
-          _toInt(videoParams['height']) ??
-          srcHeight;
-
-      dispWidth = _toInt(mpvProps['dwidth']) ??
-          _toInt(mpvProps['video-out-params/w']) ??
-          _toInt(mpvProps['video-params/dw']) ??
-          dispWidth;
-      dispHeight = _toInt(mpvProps['dheight']) ??
-          _toInt(mpvProps['video-out-params/h']) ??
-          _toInt(mpvProps['video-params/dh']) ??
-          dispHeight;
-
-      if (srcWidth != null &&
-          srcHeight != null &&
-          dispWidth != null &&
-          dispHeight != null) {
-        break;
-      }
-    }
-
-    if ((srcWidth == null || srcHeight == null) &&
-        player.mediaInfo.video != null &&
-        player.mediaInfo.video!.isNotEmpty) {
-      final codec = player.mediaInfo.video!.first.codec;
-      srcWidth ??= codec.width;
-      srcHeight ??= codec.height;
-    }
-
-    return _VideoDimensionSnapshot(
-      srcWidth: srcWidth,
-      srcHeight: srcHeight,
-      displayWidth: dispWidth,
-      displayHeight: dispHeight,
-    );
   }
 
   double _anime4kScaleFactorForProfile(Anime4KProfile profile) {
@@ -1520,11 +1358,6 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
     );
   }
 
-  bool _isSupportedDanmakuFontExtension(String path) {
-    final ext = p.extension(path).toLowerCase();
-    return ext == '.ttf' || ext == '.otf' || ext == '.ttc' || ext == '.otc';
-  }
-
   String _buildDanmakuRuntimeFontFamilyName(
     String filePath,
     int length,
@@ -1549,6 +1382,9 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
         stat.size,
         stat.modified,
       );
+      if (_danmakuFontFamily == family && _danmakuFontFilePath == filePath) {
+        return family;
+      }
       final bytes = await file.readAsBytes();
       if (bytes.isEmpty) {
         return null;
@@ -1556,7 +1392,7 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
 
       final loader = FontLoader(family);
       loader.addFont(
-        Future<ByteData>.value(ByteData.sublistView(Uint8List.fromList(bytes))),
+        Future<ByteData>.value(ByteData.sublistView(bytes)),
       );
       await loader.load();
       return family;
@@ -1566,32 +1402,9 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
     }
   }
 
-  Future<String?> _persistDanmakuFontFile(String sourcePath) async {
-    if (kIsWeb) return null;
-    try {
-      final sourceFile = File(sourcePath);
-      if (!await sourceFile.exists()) return null;
-      final bytes = await sourceFile.readAsBytes();
-      if (bytes.isEmpty) return null;
-
-      // 与字幕字体共用一个字体库目录（subtitle_fonts）：弹幕/字幕/外挂
-      // 字幕三处设置导入的字体集中于此，各选择器都能看到同一份字体库。
-      final baseDir = await StorageService.getAppStorageDirectory();
-      final fontsDir = Directory(p.join(baseDir.path, 'subtitle_fonts'));
-      await fontsDir.create(recursive: true);
-
-      final fileName = p.basename(sourcePath);
-      final destPath = p.join(fontsDir.path, fileName);
-      final destFile = File(destPath);
-      if (!await destFile.exists() ||
-          await destFile.length() != bytes.length) {
-        await destFile.writeAsBytes(bytes, flush: true);
-      }
-      return destPath;
-    } catch (e) {
-      debugPrint('[VideoPlayerState] 缓存弹幕字体失败: $e');
-      return null;
-    }
+  Future<Directory> _fontLibrary() async {
+    final baseDir = await StorageService.getAppStorageDirectory();
+    return Directory(p.join(baseDir.path, 'subtitle_fonts'));
   }
 
   Future<void> _loadDanmakuDisplayEffectSettings() async {
@@ -1618,8 +1431,15 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
           );
 
     var effectiveFontPath = loadedFontFilePath;
+    // iOS 更新应用后容器的绝对路径可能变化，按库中原文件名恢复。
+    if (effectiveFontPath.isNotEmpty &&
+        p.basename(p.dirname(effectiveFontPath)) == 'subtitle_fonts' &&
+        !await File(effectiveFontPath).exists()) {
+      final library = await _fontLibrary();
+      effectiveFontPath = p.join(library.path, p.basename(effectiveFontPath));
+    }
     if (effectiveFontPath.isNotEmpty) {
-      if (!_isSupportedDanmakuFontExtension(effectiveFontPath)) {
+      if (!isFontFile(effectiveFontPath)) {
         effectiveFontPath = '';
         loadedFontFamily = '';
       } else {
@@ -1688,31 +1508,43 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
     _notifyListeners();
   }
 
+  Future<bool> applyDanmakuFontFromLibrary(String name) async {
+    final path = await findFontPath((await _fontLibrary()).path, name);
+    return path != null && await importDanmakuFontFile(path);
+  }
+
   Future<bool> importDanmakuFontFile(String sourcePath) async {
-    final resolvedPath = sourcePath.trim();
-    if (resolvedPath.isEmpty ||
-        !_isSupportedDanmakuFontExtension(resolvedPath)) {
+    try {
+      return (await importDanmakuFonts([sourcePath])).paths.isNotEmpty;
+    } catch (e) {
+      debugPrint('[VideoPlayerState] 导入弹幕字体失败: $e');
       return false;
     }
+  }
 
-    final persistedPath = await _persistDanmakuFontFile(resolvedPath);
-    if (persistedPath == null) {
-      return false;
-    }
-
+  /// 多选时保留全部文件，与之前一样应用最后一个有效字体，只更新一次渲染器。
+  Future<FontImportResult> importDanmakuFonts(Iterable<String> paths) async {
+    if (kIsWeb || _isDisposed) return const FontImportResult([]);
+    final result = await importFontFiles(await _fontLibrary(), paths);
+    if (result.paths.isEmpty || _isDisposed) return result;
+    final persistedPath = result.paths.last;
     final runtimeFamily = await _loadDanmakuRuntimeFont(persistedPath);
-    if (runtimeFamily == null) {
-      return false;
+    if (runtimeFamily == null) throw const FormatException('弹幕字体加载失败');
+    if (_isDisposed ||
+        (_danmakuFontFilePath == persistedPath &&
+            _danmakuFontFamily == runtimeFamily)) {
+      return result;
     }
-
     _danmakuFontFilePath = persistedPath;
     _danmakuFontFamily = runtimeFamily;
     final prefs = await SharedPreferences.getInstance();
-    await SettingsAccess.persist(SettingsKeys.danmakuFontFilePath, () => prefs.setString(SettingsKeys.danmakuFontFilePath, persistedPath));
-    await SettingsAccess.persist(SettingsKeys.danmakuFontFamily, () => prefs.setString(SettingsKeys.danmakuFontFamily, runtimeFamily));
+    await SettingsAccess.persist(SettingsKeys.danmakuFontFilePath,
+        () => prefs.setString(SettingsKeys.danmakuFontFilePath, persistedPath));
+    await SettingsAccess.persist(SettingsKeys.danmakuFontFamily,
+        () => prefs.setString(SettingsKeys.danmakuFontFamily, runtimeFamily));
     _syncErikaDanmakuConfig();
     _notifyListeners();
-    return true;
+    return result;
   }
 
   Future<void> resetDanmakuFont() async {
@@ -1946,6 +1778,16 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
                 prefs.getString(_externalSubtitleFontNameKey) ?? '';
         _subtitleFontName = prefs.getString(_subtitleFontNameKey) ?? '';
     _subtitleFontDir = prefs.getString(_subtitleFontDirKey) ?? '';
+    if (_subtitleFontDir.isNotEmpty &&
+        p.basename(_subtitleFontDir) == 'subtitle_fonts' &&
+        !await Directory(_subtitleFontDir).exists()) {
+      final library = await _fontLibrary();
+      if (await library.exists()) {
+        _subtitleFontDir = library.path;
+        await SettingsAccess.persist(_subtitleFontDirKey,
+            () => prefs.setString(_subtitleFontDirKey, library.path), migration: true);
+      }
+    }
     _subtitleOverrideMode = SubtitleStyleOverrideMode.values[(prefs.getInt(
             _subtitleOverrideModeKey,
           ) ??
@@ -2216,47 +2058,53 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
   /// 列出 subtitle_fonts 字体库中的字体文件名（不含扩展名），用于选择字体样式。
   Future<List<String>> listSubtitleFonts() async {
     try {
-      final baseDir = await StorageService.getAppStorageDirectory();
-      final fontsDir = Directory(p.join(baseDir.path, 'subtitle_fonts'));
-      if (!await fontsDir.exists()) return const [];
-      final names = <String>[];
-      await for (final entity in fontsDir.list()) {
-        if (entity is File) {
-          final ext = p.extension(entity.path).toLowerCase();
-          if (ext == '.ttf' || ext == '.otf' || ext == '.ttc') {
-            names.add(p.basenameWithoutExtension(entity.path));
-          }
-        }
-      }
-      names.sort();
-      return names;
+      final library = await _fontLibrary();
+      if (!await library.exists()) return const [];
+      final files = await listFontFiles(library);
+      return files
+          .map((file) => p.basenameWithoutExtension(file.path))
+          .toSet()
+          .toList()
+        ..sort();
     } catch (e) {
       debugPrint('[VideoPlayerState] 列出字体库失败: $e');
       return const [];
     }
   }
 
-  /// 清空 subtitle_fonts 字体缓存目录并重置字体设置（导入/远程下载的字体全删）。
-  Future<void> clearSubtitleFontCache() async {
+  /// 仅清除共享字体库中的字体，不递归删除同目录的其他文件。
+  Future<bool> clearSubtitleFontCache() async {
+    if (_isDisposed || kIsWeb) return false;
     try {
-      final baseDir = await StorageService.getAppStorageDirectory();
-      final fontsDir = Directory(p.join(baseDir.path, 'subtitle_fonts'));
-      if (await fontsDir.exists()) {
-        await fontsDir.delete(recursive: true);
+      final library = await _fontLibrary();
+      if (await library.exists()) {
+        for (final file in await listFontFiles(library)) {
+          await file.delete();
+        }
       }
       VideoPlayerState._registeredSubtitleRuntimeFontPaths
-          .removeWhere((path) => p.isWithin(fontsDir.path, path));
+          .removeWhere((path) => p.isWithin(library.path, path));
+      if (_danmakuFontFilePath.isNotEmpty &&
+          p.isWithin(library.path, _danmakuFontFilePath)) {
+        await resetDanmakuFont();
+      }
       _subtitleFontDir = '';
       _subtitleFontName = '';
       _externalSubtitleFontName = '';
       final prefs = await SharedPreferences.getInstance();
-      await SettingsAccess.persist(_subtitleFontDirKey, () => prefs.setString(_subtitleFontDirKey, ''));
-      await SettingsAccess.persist(_subtitleFontNameKey, () => prefs.setString(_subtitleFontNameKey, ''));
-      await SettingsAccess.persist(_externalSubtitleFontNameKey, () => prefs.setString(_externalSubtitleFontNameKey, ''));
+      for (final key in [
+        _subtitleFontDirKey,
+        _subtitleFontNameKey,
+        _externalSubtitleFontNameKey
+      ]) {
+        await SettingsAccess.persist(key, () => prefs.setString(key, ''));
+      }
       await applySubtitleStylePreference();
       _notifyListeners();
+      return true;
     } catch (e) {
       debugPrint('[VideoPlayerState] 清除字幕字体缓存失败: $e');
+      return false;
     }
   }
 
@@ -2267,6 +2115,15 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
         .contains(filePath)) {
       return p.basenameWithoutExtension(filePath);
     }
+    return VideoPlayerState._loadingSubtitleFonts.putIfAbsent(
+      filePath,
+      () => _loadSubtitleRuntimeFont(filePath).whenComplete(() {
+        VideoPlayerState._loadingSubtitleFonts.remove(filePath);
+      }),
+    );
+  }
+
+  Future<String?> _loadSubtitleRuntimeFont(String filePath) async {
     try {
       final file = File(filePath);
       if (!await file.exists()) return null;
@@ -2275,7 +2132,7 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
       if (bytes.isEmpty) return null;
       final loader = FontLoader(family);
       loader.addFont(
-        Future<ByteData>.value(ByteData.sublistView(Uint8List.fromList(bytes))),
+        Future<ByteData>.value(ByteData.sublistView(bytes)),
       );
       await loader.load();
       VideoPlayerState._registeredSubtitleRuntimeFontPaths.add(filePath);
@@ -2305,49 +2162,27 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
 
     var missing = 0;
     final checkedPaths = <String>{};
-    Future<void> registerNames(String dir, List<String> names) async {
-      for (final family in names) {
-        File? match;
-        for (final extension in const <String>['.ttf', '.otf', '.ttc']) {
-          final file = File(p.join(dir, '$family$extension'));
-          if (file.existsSync()) {
-            match = file;
-            break;
+    try {
+      final library = (await _fontLibrary()).path;
+      Future<void> registerNames(String dir, List<String> names) async {
+        for (final family in names) {
+          var path = await findFontPath(dir, family);
+          if (path == null && dir != library) {
+            path = await findFontPath(library, family);
           }
-        }
-        if (match == null) {
-          missing++;
-          continue;
-        }
-        if (!checkedPaths.add(match.path)) {
-          continue;
-        }
-        if (VideoPlayerState._registeredSubtitleRuntimeFontPaths
-            .contains(match.path)) {
-          continue;
-        }
-        final registered = await _registerSubtitleRuntimeFont(match.path);
-        if (registered == null) {
-          missing++;
+          if (path == null) {
+            missing++;
+            continue;
+          }
+          if (!checkedPaths.add(path)) continue;
+          if (await _registerSubtitleRuntimeFont(path) == null) missing++;
         }
       }
-    }
 
-    final internalDir = _subtitleFontDir.trim();
-    if (internalDir.isNotEmpty && internalNames.isNotEmpty) {
-      await registerNames(internalDir, internalNames);
-    }
-    if (externalNames.isNotEmpty) {
-      try {
-        final baseDir = await StorageService.getAppStorageDirectory();
-        await registerNames(
-          p.join(baseDir.path, 'subtitle_fonts'),
-          externalNames,
-        );
-      } catch (e) {
-        missing += externalNames.length;
-        debugPrint('[VideoPlayerState] 外挂字幕字体目录不可用: $e');
-      }
+      await registerNames(_subtitleFontDir.trim(), internalNames);
+      await registerNames(library, externalNames);
+    } catch (e) {
+      debugPrint('[VideoPlayerState] 字幕字体目录不可用: $e');
     }
     if (missing > 0 && !VideoPlayerState._subtitleFontRegistrationWarned) {
       VideoPlayerState._subtitleFontRegistrationWarned = true;
@@ -2358,28 +2193,36 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
     }
   }
 
+  /// 未选中的字体只加入库。大量字体一次性注册进引擎后无法按文件释放。
+  Future<FontImportResult> importSubtitleFonts(
+    Iterable<String> paths, {
+    bool applyName = false,
+  }) async {
+    if (kIsWeb || _isDisposed) return const FontImportResult([]);
+    final library = await _fontLibrary();
+    final result = await importFontFiles(library, paths);
+    if (result.paths.isEmpty || _isDisposed) return result;
+
+    final prefs = await SharedPreferences.getInstance();
+    if (_isDisposed) return result;
+    _subtitleFontDir = library.path;
+    await SettingsAccess.persist(_subtitleFontDirKey,
+        () => prefs.setString(_subtitleFontDirKey, library.path));
+    if (applyName) {
+      _subtitleFontName = p.basenameWithoutExtension(result.paths.last);
+      await SettingsAccess.persist(_subtitleFontNameKey,
+          () => prefs.setString(_subtitleFontNameKey, _subtitleFontName));
+    }
+    await ensureSelectedSubtitleFontsRegistered();
+    await applySubtitleStylePreference();
+    _notifyListeners();
+    return result;
+  }
+
   Future<void> importSubtitleFontFile(String sourcePath,
       {bool applyName = true}) async {
-    if (sourcePath.isEmpty) return;
     try {
-      final baseDir = await StorageService.getAppStorageDirectory();
-      final fontsDir = Directory(p.join(baseDir.path, 'subtitle_fonts'));
-      await fontsDir.create(recursive: true);
-      final fileName = p.basename(sourcePath);
-      final destPath = p.join(fontsDir.path, fileName);
-      await File(sourcePath).copy(destPath);
-      await _registerSubtitleRuntimeFont(destPath);
-      _subtitleFontDir = fontsDir.path;
-      if (applyName) {
-        _subtitleFontName = p.basenameWithoutExtension(destPath);
-      }
-      final prefs = await SharedPreferences.getInstance();
-      await SettingsAccess.persist(_subtitleFontDirKey, () => prefs.setString(_subtitleFontDirKey, _subtitleFontDir));
-      if (applyName) {
-        await SettingsAccess.persist(_subtitleFontNameKey, () => prefs.setString(_subtitleFontNameKey, _subtitleFontName));
-      }
-      await applySubtitleStylePreference();
-      _notifyListeners();
+      await importSubtitleFonts([sourcePath], applyName: applyName);
     } catch (e) {
       debugPrint('[VideoPlayerState] 导入字幕字体失败: $e');
     }
@@ -2388,50 +2231,10 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
   Future<int> importSubtitleFontDirectory(String sourceDirPath) async {
     if (sourceDirPath.isEmpty) return 0;
     try {
-      final baseDir = await StorageService.getAppStorageDirectory();
-      final fontsDir = Directory(p.join(baseDir.path, 'subtitle_fonts'));
-      await fontsDir.create(recursive: true);
-
-      final sourceDir = Directory(sourceDirPath);
-      final List<File> fontFiles = [];
-
-      await for (final entity in sourceDir.list()) {
-        if (entity is File) {
-          final ext = p.extension(entity.path).toLowerCase();
-          if (ext == '.ttf' || ext == '.otf' || ext == '.ttc') {
-            fontFiles.add(entity);
-          }
-        }
-      }
-
-      if (fontFiles.isEmpty) {
-        debugPrint('[VideoPlayerState] 未在目录中找到字体文件');
-        return 0;
-      }
-
-      await for (final entity in fontsDir.list()) {
-        if (entity is File) {
-          await entity.delete();
-        }
-      }
-
-      int copiedCount = 0;
-      for (final file in fontFiles) {
-        final fileName = p.basename(file.path);
-        final destPath = p.join(fontsDir.path, fileName);
-        await file.copy(destPath);
-        await _registerSubtitleRuntimeFont(destPath);
-        copiedCount++;
-      }
-
-      _subtitleFontDir = fontsDir.path;
-      final prefs = await SharedPreferences.getInstance();
-      await SettingsAccess.persist(_subtitleFontDirKey, () => prefs.setString(_subtitleFontDirKey, _subtitleFontDir));
-      await applySubtitleStylePreference();
-      _notifyListeners();
-      debugPrint(
-          '[VideoPlayerState] 成功从 $sourceDirPath 导入了 $copiedCount 个字体文件到 $fontsDir.path');
-      return copiedCount;
+      final sources = await listFontFiles(Directory(sourceDirPath));
+      final result =
+          await importSubtitleFonts(sources.map((file) => file.path));
+      return result.paths.length;
     } catch (e) {
       debugPrint('[VideoPlayerState] 导入字幕字体目录失败: $e');
       return -1;
@@ -2506,8 +2309,7 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
           bool hasFontFiles = false;
           await for (final entity in fontsDir.list()) {
             if (entity is File) {
-              final ext = p.extension(entity.path).toLowerCase();
-              if (ext == '.ttf' || ext == '.otf' || ext == '.ttc') {
+              if (isFontFile(entity.path)) {
                 hasFontFiles = true;
                 break;
               }
@@ -2634,7 +2436,8 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
         final prefs = await SharedPreferences.getInstance();
         final savedFontDir = prefs.getString(_subtitleFontDirKey) ?? '';
         if (savedFontDir.isNotEmpty &&
-            savedFontDir.contains('subtitle_fonts')) {
+            p.basename(savedFontDir) == 'subtitle_fonts' &&
+            await Directory(savedFontDir).exists()) {
           effectiveFontDir = savedFontDir;
           _subtitleFontDir = savedFontDir;
         } else {
@@ -2648,8 +2451,7 @@ extension VideoPlayerStatePreferences on VideoPlayerState {
               bool hasFontFiles = false;
               await for (final entity in cacheFontsDir.list()) {
                 if (entity is File) {
-                  final ext = p.extension(entity.path).toLowerCase();
-                  if (ext == '.ttf' || ext == '.otf' || ext == '.ttc') {
+                  if (isFontFile(entity.path)) {
                     hasFontFiles = true;
                     break;
                   }

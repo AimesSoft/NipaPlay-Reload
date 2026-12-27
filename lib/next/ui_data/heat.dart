@@ -13,10 +13,59 @@ final class EpisodeHeat {
   const EpisodeHeat(this.store);
   final DanmakuStore store;
 
-  Future<List<JsonMap>> tracks(String id, {LibraryReads? reads}) =>
-      reads == null
-          ? _tracks(id)
-          : reads.once(('tracks', id), () => _tracks(id));
+  Future<List<JsonMap>> tracks(String id, {LibraryReads? reads}) async {
+    if (reads == null) return _tracks(id);
+    if (!reads.hasEpisode(id)) {
+      return reads.once(('tracks', id), () => _tracks(id));
+    }
+    final indexed = await reads.once('episode tracks', _catalogueTracks);
+    return indexed[id] ?? const [];
+  }
+
+  /// Limit a catalogue pass to active tracks. Look up file links only if any
+  /// file has a binding, and put each episode's own tracks before its files.
+  Future<Map<String, List<JsonMap>>> _catalogueTracks() async {
+    final episodes = <String, List<JsonMap>>{};
+    final files = <String, List<JsonMap>>{};
+    final rows = await store.db.rawQuery('''
+      SELECT b.*, e.kind AS target_kind FROM danmaku_bindings b
+      JOIN media_entities e ON e.id=b.entity_id AND e.revision=b.entity_revision
+      WHERE b.status='accepted' AND b.cache_key IS NOT NULL
+      ORDER BY b.entity_id, b.created_at, b.id
+    ''');
+    for (final row in rows) {
+      final id = row['entity_id'] as String;
+      final binding = store.decodeBinding(row)..remove('target_kind');
+      if (row['target_kind'] == 'episode') {
+        (episodes[id] ??= []).add({...binding, 'start': 0, 'end': null});
+      } else if (row['target_kind'] == 'file') {
+        (files[id] ??= []).add(binding);
+      }
+    }
+    if (files.isEmpty) return episodes;
+    final links = await store.db.rawQuery('''
+      SELECT fe.episode_id, fe.start_ms, fe.end_ms,
+             COALESCE(a.file_id, fe.file_id) AS target,
+             (SELECT COUNT(*) FROM media_file_episodes x
+              WHERE x.file_id=fe.file_id) AS episode_count
+      FROM media_file_episodes fe LEFT JOIN media_file_aliases a ON a.old_id=fe.file_id
+      ORDER BY fe.episode_id, fe.file_id
+    ''');
+    for (final link in links) {
+      final bindings = files[link['target']];
+      if (bindings == null || !_hasRange(link)) continue;
+      (episodes[link['episode_id'] as String] ??= []).addAll([
+        for (final binding in bindings)
+          {...binding, 'start': link['start_ms'] ?? 0, 'end': link['end_ms']}
+      ]);
+    }
+    return episodes;
+  }
+
+  // Multi-episode files need a known episode range.
+  static bool _hasRange(JsonMap link) =>
+      link['episode_count'] == 1 ||
+      (link['start_ms'] != null && link['end_ms'] != null);
 
   /// The danmaku tracks of an episode and of its files, in three queries:
   /// the files it is in, those entities' revisions, their bindings.
@@ -61,12 +110,7 @@ final class EpisodeHeat {
           continue;
         }
         final link = links.where((l) => l['file_id'] == target).firstOrNull;
-        // Multi-episode files need a known episode range.
-        if (link != null &&
-            link['episode_count'] != 1 &&
-            (link['start_ms'] == null || link['end_ms'] == null)) {
-          continue;
-        }
+        if (link != null && !_hasRange(link)) continue;
         tracks.add({
           ...binding,
           'start': link?['start_ms'] ?? 0,

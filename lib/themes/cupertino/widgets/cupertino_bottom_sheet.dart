@@ -5,6 +5,7 @@ import 'package:nipaplay/app/app_display_surface_scope.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:provider/provider.dart';
 import 'package:nipaplay/providers/bottom_bar_provider.dart';
+import 'package:nipaplay/utils/modal_route.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/large_screen_mode_scope.dart';
 
 class CupertinoBottomSheetOption<T> {
@@ -84,10 +85,12 @@ class CupertinoBottomSheet extends StatelessWidget {
     }
 
     try {
-      final result = await showCupertinoModalPopup<T>(
-        context: context,
+      final route = CupertinoModalPopupRoute<T>(
         barrierDismissible: barrierDismissible,
-        barrierColor: barrierColor ?? kCupertinoModalBarrierColor,
+        barrierColor: CupertinoDynamicColor.resolve(
+          barrierColor ?? kCupertinoModalBarrierColor,
+          context,
+        ),
         builder: (BuildContext context) => AppDisplaySurfaceScope(
           surface: displaySurface,
           child: CupertinoBottomSheet(
@@ -100,7 +103,7 @@ class CupertinoBottomSheet extends StatelessWidget {
           ),
         ),
       );
-      return result;
+      return await pushModalRoute(context, route);
     } finally {
       // 恢复底部导航栏显示
       if (hideBottomBar) {
@@ -700,12 +703,14 @@ class CupertinoBottomSheetPageNavigator extends StatelessWidget {
       child: MediaQuery.removePadding(
         context: context,
         removeTop: true,
-        child: Navigator(
-          key: controller.navigatorKey,
-          observers: <NavigatorObserver>[controller.observer],
-          onGenerateInitialRoutes: (_, __) => <Route<void>>[
-            CupertinoPageRoute<void>(builder: rootPageBuilder),
-          ],
+        child: NativeViewRouteScope(
+          child: Navigator(
+            key: controller.navigatorKey,
+            observers: <NavigatorObserver>[controller.observer],
+            onGenerateInitialRoutes: (_, __) => <Route<void>>[
+              CupertinoPageRoute<void>(builder: rootPageBuilder),
+            ],
+          ),
         ),
       ),
     );
@@ -755,6 +760,8 @@ typedef CupertinoBottomSheetSliversBuilder = List<Widget> Function(
 class CupertinoBottomSheetContentLayout extends StatelessWidget {
   final ScrollController? controller;
   final ScrollPhysics? physics;
+  final Key? center;
+  final double anchor;
   final Color? backgroundColor;
   final double floatingTitleOpacity;
   final CupertinoBottomSheetSliversBuilder sliversBuilder;
@@ -763,6 +770,8 @@ class CupertinoBottomSheetContentLayout extends StatelessWidget {
     super.key,
     this.controller,
     this.physics,
+    this.center,
+    this.anchor = 0,
     this.backgroundColor,
     this.floatingTitleOpacity = 1.0,
     required this.sliversBuilder,
@@ -792,6 +801,8 @@ class CupertinoBottomSheetContentLayout extends StatelessWidget {
       color: effectiveBackground,
       child: CustomScrollView(
         controller: controller,
+        center: center,
+        anchor: anchor,
         physics: physics ??
             const BouncingScrollPhysics(
               parent: AlwaysScrollableScrollPhysics(),

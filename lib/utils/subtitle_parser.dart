@@ -5,6 +5,20 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'package:nipaplay/cpp_native/nipaplay_native.dart';
 import 'package:nipaplay/utils/legacy_charset_decoder.dart';
+import 'package:nipaplay/utils/webvtt.dart';
+
+const _isolateThresholdBytes = 50 * 1024;
+
+SubtitleParseResult _parseWebVttBytes(Uint8List bytes) {
+  final text = utf8.decode(bytes);
+  // Some media servers return SRT even when the selected track ends in .vtt.
+  final webVtt = text.trimLeft().startsWith('WEBVTT');
+  return SubtitleParseResult(
+    entries: SubtitleParser.parseSrt(webVtt ? convertWebVttToSrt(text) : text),
+    format: webVtt ? SubtitleFormat.vtt : SubtitleFormat.srt,
+    encoding: 'utf-8',
+  );
+}
 
 // [FIX-SUBTITLE-ISO] 顶层函数供 compute() 在 worker isolate 执行 C++ 字幕解析，
 // 避免在主线程同步解析大字幕文件（如 412KB/2431 条目 ASS）阻塞 53ms 导致掉帧。
@@ -44,6 +58,7 @@ class SubtitleParseResult {
 enum SubtitleFormat {
   ass,
   srt,
+  vtt,
   subViewer,
   microdvd,
   unknown,
@@ -523,6 +538,7 @@ class SubtitleParser {
   }
 
   static SubtitleFormat _detectFormat(String content, String filePath) {
+    if (content.trimLeft().startsWith('WEBVTT')) return SubtitleFormat.vtt;
     if (_assEventHeaderPattern.hasMatch(content) ||
         _assDialoguePattern.hasMatch(content)) {
       return SubtitleFormat.ass;
@@ -779,6 +795,14 @@ class SubtitleParser {
   static Future<SubtitleParseResult> parseSubtitleFile(String filePath,
       {bool allowUnknownFormat = false}) async {
     try {
+      // Native SRT detection can accept only a subset of WebVTT cues. Convert
+      // first so MM:SS.mmm timestamps and optional cue identifiers survive.
+      if (filePath.toLowerCase().endsWith('.vtt')) {
+        final bytes = await File(filePath).readAsBytes();
+        return bytes.length < _isolateThresholdBytes
+            ? _parseWebVttBytes(bytes)
+            : await compute(_parseWebVttBytes, bytes);
+      }
       // ── 优先尝试 C++ FFI 路径 ──
       // C++ 一次完成编码检测 + 转换 + 格式识别 + 解析，
       // 避免 Dart 侧 charset_converter + 正则匹配的多步开销
@@ -793,9 +817,8 @@ class SubtitleParser {
             // 开销，直接在主线程执行；大字幕走 isolate 避免 53ms 阻塞。
             // 50KB 阈值参考：实测 412KB 阻塞 53ms，线性推算 50KB≈6ms，isolate 启动
             // 约 1-2ms + 数据拷贝，主线程 6ms 可接受且无 isolate 冷启动延迟。
-            const int isolateThresholdBytes = 50 * 1024;
             Map<String, dynamic>? nativeResult;
-            if (bytes.length < isolateThresholdBytes) {
+            if (bytes.length < _isolateThresholdBytes) {
               nativeResult =
                   NativeSubtitleParser.parseBytes(bytes, hintPath: filePath);
             } else {
@@ -851,6 +874,9 @@ class SubtitleParser {
           break;
         case SubtitleFormat.srt:
           entries = parseSrt(decoded.text);
+          break;
+        case SubtitleFormat.vtt:
+          entries = parseSrt(convertWebVttToSrt(decoded.text));
           break;
         case SubtitleFormat.subViewer:
           entries = parseSubViewer(decoded.text);

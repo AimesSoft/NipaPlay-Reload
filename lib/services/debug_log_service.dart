@@ -63,6 +63,15 @@ class DebugLogService extends ChangeNotifier {
   static const int _maxLogEntries = 5000;
   final Queue<LogEntry> _logEntries = Queue<LogEntry>();
 
+  final _tagCounts = <String, int>{};
+  List<String>? _sortedTags;
+
+  /// Stable while only the number of entries within existing tags changes.
+  List<String> get tags =>
+      _sortedTags ??= List.unmodifiable(_tagCounts.keys.toList()..sort());
+
+  bool hasTag(String tag) => _tagCounts.containsKey(tag);
+
   /// 获取所有日志条目
   List<LogEntry> get logEntries => _logEntries.toList();
 
@@ -144,10 +153,19 @@ class DebugLogService extends ChangeNotifier {
   /// 添加日志条目
   void _addLogEntry(LogEntry entry) {
     _logEntries.add(entry);
+    final count = _tagCounts[entry.tag] ?? 0;
+    if (count == 0) _sortedTags = null;
+    _tagCounts[entry.tag] = count + 1;
 
-    // 限制日志数量，移除最旧的条目
-    while (_logEntries.length > _maxLogEntries) {
-      _logEntries.removeFirst();
+    if (_logEntries.length > _maxLogEntries) {
+      final oldest = _logEntries.removeFirst();
+      final remaining = _tagCounts[oldest.tag]! - 1;
+      if (remaining > 0) {
+        _tagCounts[oldest.tag] = remaining;
+      } else {
+        _tagCounts.remove(oldest.tag);
+        _sortedTags = null;
+      }
     }
 
     _revision++;
@@ -210,6 +228,8 @@ class DebugLogService extends ChangeNotifier {
   /// 清空所有日志
   void clearLogs() {
     _logEntries.clear();
+    _tagCounts.clear();
+    _sortedTags = null;
     _revision++;
     _scheduleNotification();
     addLog('日志已清空', level: 'INFO', tag: 'LogService');
@@ -263,9 +283,8 @@ class DebugLogService extends ChangeNotifier {
     }
 
     // 按标签统计
-    for (final entry in _logEntries) {
-      final tagKey = 'tag_${entry.tag}';
-      stats[tagKey] = (stats[tagKey] ?? 0) + 1;
+    for (final entry in _tagCounts.entries) {
+      stats['tag_${entry.key}'] = entry.value;
     }
 
     stats['total'] = _logEntries.length;
@@ -278,7 +297,35 @@ class DebugLogService extends ChangeNotifier {
     _disposed = true;
     stopCollecting();
     _logEntries.clear();
+    _tagCounts.clear();
+    _sortedTags = null;
     unawaited(_entries.close());
     super.dispose();
+  }
+}
+
+/// One viewer's snapshot, shared by the counter, list and scroll logic.
+/// Each filter change scans the bounded history once without copying it first.
+class DebugLogView {
+  DebugLogView(this.service);
+
+  final DebugLogService service;
+  (int, String?, String?, String)? _key;
+  List<LogEntry> _snapshot = const [];
+
+  List<LogEntry> entries({String? level, String? tag, String search = ''}) {
+    final query = search.toLowerCase();
+    final key = (service.revision, level, tag, query);
+    if (key == _key) return _snapshot;
+    final matches = level == null && tag == null && query.isEmpty
+        ? service.logEntries
+        : service._logEntries
+            .where((entry) =>
+                (level == null || entry.level == level) &&
+                (tag == null || entry.tag == tag) &&
+                (query.isEmpty || entry.message.toLowerCase().contains(query)))
+            .toList(growable: false);
+    _key = key;
+    return _snapshot = UnmodifiableListView(matches);
   }
 }

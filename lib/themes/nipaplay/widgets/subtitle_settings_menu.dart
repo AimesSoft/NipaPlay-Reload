@@ -1,9 +1,8 @@
-import 'package:file_selector/file_selector.dart';
-import 'dart:io' as io;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import 'package:nipaplay/player_menu/font_picker.dart';
 import 'package:nipaplay/player_menu/player_menu_pane_controllers.dart';
 import 'package:nipaplay/utils/video_player_state.dart';
 import 'base_settings_menu.dart';
@@ -45,8 +44,12 @@ class _SubtitleSettingsMenuState extends State<SubtitleSettingsMenu> {
   String? _fontImportMessage;
   Future<List<String>>? _fontLibraryFuture;
 
-  void _refreshFontLibrary() {
+  Future<void> _clearFontLibrary(VideoPlayerState videoState) async {
+    final message = await clearPlayerFontLibrary(
+        context, videoState.clearSubtitleFontCache);
+    if (!mounted || message == null) return;
     setState(() {
+      _fontImportMessage = message;
       _fontLibraryFuture = null;
     });
   }
@@ -86,128 +89,37 @@ class _SubtitleSettingsMenuState extends State<SubtitleSettingsMenu> {
     }
   }
 
-  /// 多选中的字体名集合（点击 toggle；再点取消）。
-  /// 初始化自持久化的 subtitleFontName：否则重开菜单后所有芯片都无高亮，
-  /// 且下一次 toggle 会把之前的多选结果整体覆盖丢失。
-  late final Set<String> _selectedFonts;
+  Set<String> _selectedFonts(VideoPlayerState videoState) =>
+      videoState.subtitleFontName
+          .split(',')
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toSet();
 
-  @override
-  void initState() {
-    super.initState();
-    final videoState = Provider.of<VideoPlayerState>(context, listen: false);
-    _selectedFonts = videoState.subtitleFontName
-        .split(',')
-        .map((e) => e.trim())
-        .where((e) => e.isNotEmpty)
-        .toSet();
-  }
-
-  void _toggleFontSelection(
-      VideoPlayerState videoState, String name) {
-    setState(() {
-      if (!_selectedFonts.remove(name)) {
-        _selectedFonts.add(name);
-      }
-    });
-    // 多选字体用英文逗号自动隔开；取消则删除对应项
-    final joined = _selectedFonts.join(', ');
+  void _toggleFontSelection(VideoPlayerState videoState, String name) {
+    final selected = _selectedFonts(videoState);
+    if (!selected.remove(name)) selected.add(name);
+    final joined = selected.join(', ');
     _fontNameController.text = joined;
     videoState.setSubtitleFontName(joined);
   }
 
-  Future<void> _pickFontFile(VideoPlayerState videoState) async {
-    // 多选导入：导入后不自动套用字体名，由用户从字体库列表自由选择
-    final files = await openFiles(
-      acceptedTypeGroups: [
-        XTypeGroup(
-          label: 'Font',
-          extensions: const ['ttf', 'otf', 'ttc'],
-          uniformTypeIdentifiers: const [
-            'public.truetype-font',
-            'public.opentype-font',
-            'public.font',
-            'public.data',
-            'public.item',
-          ],
-        ),
-      ],
+  Future<void> _pickFonts(VideoPlayerState videoState,
+      {bool folder = false}) async {
+    final message = await pickPlayerFonts(
+      folder: folder,
+      importFiles: videoState.importSubtitleFonts,
     );
-    if (files.isEmpty) return;
-    var count = 0;
-    for (final f in files) {
-      await videoState.importSubtitleFontFile(f.path, applyName: false);
-      count++;
-    }
-    if (!mounted) return;
+    if (!mounted || message == null) return;
     setState(() {
-      _fontImportMessage = '已导入 $count 个字体文件';
+      _fontImportMessage = message;
+      _fontLibraryFuture = null;
     });
-    _refreshFontLibrary();
-  }
-
-  Future<void> _pickFontDirectory(VideoPlayerState videoState) async {
-    // iOS 上 file_selector 的 getDirectoryPath 不受支持，改为多选字体文件
-    if (io.Platform.isIOS) {
-      final files = await openFiles(
-        acceptedTypeGroups: [
-          XTypeGroup(
-            label: 'Font',
-            extensions: const ['ttf', 'otf', 'ttc'],
-            uniformTypeIdentifiers: const [
-              'public.truetype-font',
-              'public.opentype-font',
-              'public.font',
-              'public.data',
-              'public.item'
-            ],
-          ),
-        ],
-      );
-      if (files.isEmpty) return;
-      var count = 0;
-      for (final f in files) {
-        // 多选导入：不自动套用当前字体名，让用户从字体库列表自由选择
-        await videoState.importSubtitleFontFile(f.path, applyName: false);
-        count++;
-      }
-      if (!mounted) return;
-      setState(() {
-        _fontImportMessage = '已导入 $count 个字体文件';
-      });
-      _refreshFontLibrary();
-      return;
-    }
-    final directory = await getDirectoryPath();
-    if (directory == null) return;
-    final count = await videoState.importSubtitleFontDirectory(directory);
-    if (!mounted) return;
-    if (count > 0) {
-      setState(() {
-        _fontImportMessage = '已从该文件夹导入 $count 个字体文件';
-      });
-    } else if (count == 0) {
-      setState(() {
-        _fontImportMessage = '未在目录中找到字体文件';
-      });
-    }
-    _refreshFontLibrary();
   }
 
   double _currentSubtitleDelayDisplayValue(VideoPlayerState videoState) {
     // 全局字幕延迟（对 MKV 内嵌/ASS 生效）；SRT 独立偏移走 _srtDelayController 区块
     return _subtitleDelayPreviewValue ?? videoState.subtitleDelaySeconds;
-  }
-
-  String _getFontDirDisplayText(VideoPlayerState videoState) {
-    final fontDir = videoState.subtitleFontDir;
-    if (fontDir.isEmpty) return '未导入过字体文件，使用默认设置';
-
-    // 根据路径特征动态推断来源
-    if (fontDir.contains('subtitle_fonts')) {
-      return '当前字体目录: $fontDir [字体库]';
-    } else {
-      return '当前字体目录: $fontDir [本地fonts]';
-    }
   }
 
   void _syncSubtitleDelayController(VideoPlayerState videoState) {
@@ -799,6 +711,7 @@ class _SubtitleSettingsMenuState extends State<SubtitleSettingsMenu> {
 
   Widget _buildFontSection(VideoPlayerState videoState) {
     final menuColors = PlayerMenuTheme.colorsOf(context);
+    final selected = _selectedFonts(videoState);
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       child: Column(
@@ -865,14 +778,14 @@ class _SubtitleSettingsMenuState extends State<SubtitleSettingsMenu> {
                                 name,
                                 style: TextStyle(
                                   fontSize: 12,
-                                  color: _selectedFonts.contains(name)
+                                  color: selected.contains(name)
                                       ? menuColors.accent
                                       : menuColors.foreground,
                                 ),
                               ),
                               backgroundColor: menuColors.controlBackground,
                               side: BorderSide(
-                                color: _selectedFonts.contains(name)
+                                color: selected.contains(name)
                                     ? menuColors.accent
                                     : menuColors.controlBorder,
                               ),
@@ -888,58 +801,40 @@ class _SubtitleSettingsMenuState extends State<SubtitleSettingsMenu> {
             },
           ),
           const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: BlurButton(
-                  text: '选择字体文件',
-                  icon: Icons.font_download_outlined,
-                  onTap: () => _pickFontFile(videoState),
-                  expandHorizontally: true,
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: BlurButton(
-                  text: '导入字体文件夹',
-                  icon: Icons.folder_outlined,
-                  onTap: () => _pickFontDirectory(videoState),
-                  expandHorizontally: true,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: BlurButton(
-                  text: '清除字体设置',
-                  icon: Icons.clear,
-                  onTap: () {
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final actionWidth = (constraints.maxWidth - 8) / 2;
+              final sideBySide = actionWidth >=
+                  MediaQuery.textScalerOf(context).scale(14) * 7 + 40;
+              Widget action(String label, IconData icon, VoidCallback onTap) =>
+                  SizedBox(
+                    width: sideBySide ? actionWidth : constraints.maxWidth,
+                    child: BlurButton(
+                      text: label,
+                      icon: icon,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 10),
+                      onTap: onTap,
+                      expandHorizontally: true,
+                    ),
+                  );
+              return Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  action('选择字体文件', Icons.font_download_outlined,
+                      () => _pickFonts(videoState)),
+                  action('导入字体文件夹', Icons.folder_outlined,
+                      () => _pickFonts(videoState, folder: true)),
+                  action('清除字体设置', Icons.clear, () {
                     videoState.setSubtitleFontName('');
                     videoState.setSubtitleFontDir('');
-                  },
-                  expandHorizontally: true,
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: BlurButton(
-                  text: '清理字体缓存',
-                  icon: Icons.cleaning_services_outlined,
-                  onTap: () async {
-                    await videoState.clearSubtitleFontCache();
-                    if (!mounted) return;
-                    setState(() {
-                      _fontImportMessage = '已清空字体库（subtitle_fonts 目录）';
-                    });
-                    _refreshFontLibrary();
-                  },
-                  expandHorizontally: true,
-                ),
-              ),
-            ],
+                  }),
+                  action('清空字体库', Icons.cleaning_services_outlined,
+                      () => _clearFontLibrary(videoState)),
+                ],
+              );
+            },
           ),
           if (_fontImportMessage != null) ...[
             const SizedBox(height: 4),
@@ -948,7 +843,7 @@ class _SubtitleSettingsMenuState extends State<SubtitleSettingsMenu> {
           if (videoState.subtitleFontDir.isNotEmpty) ...[
             const SizedBox(height: 4),
             SettingsHintText(
-              _getFontDirDisplayText(videoState),
+              '字体来源为${playerFontDirectoryLabel(videoState.subtitleFontDir)}',
             ),
           ],
           const SizedBox(height: 4),

@@ -2,25 +2,21 @@ import 'package:flutter/foundation.dart';
 
 /// 控制底部导航栏显示状态的 Provider
 class BottomBarProvider extends ChangeNotifier {
-  bool _useNativeBottomBar = true;
-  bool _isBottomBarVisible = true;
+  final bool _useNativeBottomBar = true;
+  int _coveringSheets = 0;
 
   bool get useNativeBottomBar => _useNativeBottomBar;
-  bool get isBottomBarVisible => _isBottomBarVisible;
+  bool get isBottomBarVisible => _coveringSheets == 0;
 
-  /// 显示底部导航栏
+  // Nested sheets can close in either order. Only the last one restores the bar.
   void showBottomBar() {
-    if (!_isBottomBarVisible) {
-      _isBottomBarVisible = true;
-      notifyListeners();
-    }
+    if (_coveringSheets == 0) return;
+    _coveringSheets--;
+    if (isBottomBarVisible && hasListeners) notifyListeners();
   }
 
-  /// 隐藏底部导航栏
   void hideBottomBar() {
-    if (_isBottomBarVisible) {
-      _isBottomBarVisible = false;
-      notifyListeners();
-    }
+    _coveringSheets++;
+    if (_coveringSheets == 1 && hasListeners) notifyListeners();
   }
 }

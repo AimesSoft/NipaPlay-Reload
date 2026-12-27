@@ -7,6 +7,7 @@ const Map<String, int> subtitleExtensionMatchScore = <String, int>{
   '.ass': 70,
   '.ssa': 60,
   '.srt': 50,
+  '.vtt': 45,
   '.sub': 35,
   '.sup': 20,
   '.idx': 20,
@@ -16,6 +17,7 @@ const Set<String> supportedSubtitleExtensions = <String>{
   '.ass',
   '.ssa',
   '.srt',
+  '.vtt',
   '.sub',
   '.sup',
   '.idx',
@@ -40,6 +42,7 @@ const int _fallbackNumberMatchBonus = 15;
 const Set<String> _subtitleNoiseTokens = <String>{
   'ass',
   'srt',
+  'vtt',
   'ssa',
   'sub',
   'sup',
@@ -117,42 +120,61 @@ bool isVobSubBinaryFile(String path) {
 }
 
 /// Candidate matching must reject other episodes even when a series title matches.
-bool subtitleMatchesVideo(String videoName, String subtitleName) {
-  (int?, int?) episode(String name) {
-    final serial =
-        RegExp(r's(\d+)e(\d+)', caseSensitive: false).firstMatch(name);
-    if (serial != null) return (int.parse(serial[1]!), int.parse(serial[2]!));
-    final tokens = extractSubtitleMatchTokens(name);
-    final numbers = tokens.where((t) => RegExp(r'^\d+$').hasMatch(t)).toList();
-    final number = pickLikelyEpisodeNumber(numbers);
-    return (null, number == null ? null : int.tryParse(number));
+/// The season, episode and title need parsing once per filename, even
+/// when checking a directory against every episode in a season.
+final class SubtitleMatchName {
+  static final _serial = RegExp(r's(\d+)e(\d+)', caseSensitive: false);
+  static final _numeric = RegExp(r'^\d+$');
+  static final _nonTitle = RegExp(r'^\d+$|^s\d+e\d+$');
+  static final _digits = RegExp(r'\d+');
+
+  final String value;
+  final int? season;
+  final int? episode;
+  final Set<String> _title;
+  late final numbers =
+      _digits.allMatches(value).map((match) => match[0]!).toList();
+
+  SubtitleMatchName._(this.value, this.season, this.episode, this._title);
+
+  factory SubtitleMatchName(String value) {
+    final tokens = extractSubtitleMatchTokens(value);
+    final serial = _serial.firstMatch(value);
+    final season = serial == null ? null : int.tryParse(serial[1]!);
+    final number = serial == null
+        ? pickLikelyEpisodeNumber(tokens.where(_numeric.hasMatch).toList())
+        : serial[2];
+    return SubtitleMatchName._(
+      value,
+      season,
+      number == null ? null : int.tryParse(number),
+      tokens.where((token) => !_nonTitle.hasMatch(token)).toSet(),
+    );
   }
 
-  final videoEpisode = episode(videoName), subEpisode = episode(subtitleName);
-  if (videoEpisode.$2 != null &&
-      subEpisode.$2 != null &&
-      videoEpisode.$2 != subEpisode.$2) return false;
-  if (videoEpisode.$1 != null &&
-      subEpisode.$1 != null &&
-      videoEpisode.$1 != subEpisode.$1) return false;
-  Set<String> titleTokens(String name) => extractSubtitleMatchTokens(name)
-      .where((t) => !RegExp(r'^\d+$|^s\d+e\d+$').hasMatch(t))
-      .toSet();
-  final videoTitle = titleTokens(videoName),
-      subTitle = titleTokens(subtitleName);
-  if (videoTitle.isNotEmpty &&
-      subTitle.isNotEmpty &&
-      videoTitle.intersection(subTitle).isEmpty) return false;
-  final numbers =
-      RegExp(r'(\d+)').allMatches(videoName).map((m) => m[0]!).toList();
-  return computeLocalSubtitleMatchScore(
-          videoName: videoName,
-          subtitleName: subtitleName,
+  bool matches(SubtitleMatchName subtitle) {
+    if (episode != null &&
+        subtitle.episode != null &&
+        episode != subtitle.episode) return false;
+    if (season != null &&
+        subtitle.season != null &&
+        season != subtitle.season) return false;
+    if (_title.isNotEmpty &&
+        subtitle._title.isNotEmpty &&
+        !_title.any(subtitle._title.contains)) return false;
+    return computeLocalSubtitleMatchScore(
+          videoName: value,
+          subtitleName: subtitle.value,
           extension: '',
           videoNumbers: numbers,
-          episodeNumber: videoEpisode.$2?.toString()) >=
-      minReliableLocalSubtitleMatchScore;
+          episodeNumber: episode?.toString(),
+        ) >=
+        minReliableLocalSubtitleMatchScore;
+  }
 }
+
+bool subtitleMatchesVideo(String videoName, String subtitleName) =>
+    SubtitleMatchName(videoName).matches(SubtitleMatchName(subtitleName));
 
 /// Locate a companion without assuming lowercase extensions on case-sensitive disks.
 String? vobSubCompanionPath(String path, String extension) {
@@ -174,18 +196,26 @@ String canonicalSubtitlePath(String path) => isVobSubBinaryFile(path)
     ? (vobSubCompanionPath(path, '.idx') ?? path)
     : path;
 
+bool isReadableVobSubIndex(String path) {
+  try {
+    return File(path).lengthSync() > 0;
+  } on FileSystemException {
+    return false;
+  }
+}
+
 /// Both VobSub members must exist. A MicroDVD text .sub needs no companion.
 bool isVobSubPairComplete(String subtitlePath) {
   final ext = p.extension(subtitlePath).toLowerCase();
   if (ext == '.idx') {
     final subPath = vobSubCompanionPath(subtitlePath, '.sub');
-    return File(subtitlePath).existsSync() &&
+    return isReadableVobSubIndex(subtitlePath) &&
         subPath != null &&
         isVobSubBinaryFile(subPath);
   }
   if (ext == '.sub' && isVobSubBinaryFile(subtitlePath)) {
     final idx = vobSubCompanionPath(subtitlePath, '.idx');
-    return idx != null && File(idx).lengthSync() > 0;
+    return idx != null && isReadableVobSubIndex(idx);
   }
   return true;
 }

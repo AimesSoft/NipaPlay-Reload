@@ -5,18 +5,12 @@ import 'package:nipaplay/utils/player_event_log.dart';
 import 'package:provider/provider.dart';
 import 'base_settings_menu.dart';
 import 'player_menu_theme.dart';
-import 'dart:io' if (dart.library.io) 'dart:io';
 import 'package:path/path.dart' as p;
-import 'package:shared_preferences/shared_preferences.dart';
-import 'dart:convert';
-import 'package:crypto/crypto.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/blur_snackbar.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/blur_dialog.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/hover_scale_text_button.dart';
 import 'blur_button.dart';
-import 'package:nipaplay/services/file_picker_service.dart';
 import 'package:nipaplay/services/remote_subtitle_service.dart';
-import 'package:nipaplay/utils/subtitle_file_utils.dart';
 import 'package:nipaplay/utils/subtitle_language_utils.dart';
 import 'package:flutter/foundation.dart';
 import 'package:nipaplay/models/emby_media_selection.dart';
@@ -41,242 +35,86 @@ class _SubtitleTracksMenuState extends State<SubtitleTracksMenu> {
   List<Map<String, dynamic>> _externalSubtitles = [];
   bool _isLoading = false;
   bool _isPickingRemote = false;
-  VideoPlayerState? _videoPlayerState; // Add this member variable
+  late final VideoPlayerState _videoPlayerState;
+  int _menuRead = 0;
 
   @override
   void initState() {
     super.initState();
+    _videoPlayerState = context.read<VideoPlayerState>();
+    _videoPlayerState.subtitleManager.externalTracksChanged
+        .addListener(_loadExternalSubtitles);
     _loadExternalSubtitles();
-
-    // 设置自动加载字幕的回调
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return; // Add mounted check
-      _videoPlayerState =
-          Provider.of<VideoPlayerState>(context, listen: false); // Assign here
-      _videoPlayerState!.onExternalSubtitleAutoLoaded =
-          _handleAutoLoadedSubtitle;
-
-      // 检查当前是否有激活的外部字幕
-      _checkCurrentExternalSubtitle(_videoPlayerState!);
-    });
   }
 
   @override
   void dispose() {
-    // 清除回调
-    // Use the stored _videoPlayerState to clear the callback
-    _videoPlayerState?.onExternalSubtitleAutoLoaded = null;
+    _videoPlayerState.subtitleManager.externalTracksChanged
+        .removeListener(_loadExternalSubtitles);
     super.dispose();
   }
 
-  // 从SharedPreferences加载已保存的外部字幕信息
   Future<void> _loadExternalSubtitles() async {
-    if (kIsWeb) {
-      setState(() => _isLoading = false);
+    if (kIsWeb || !mounted) return;
+    final revision = ++_menuRead;
+    final videoState = _videoPlayerState;
+    final video = videoState.currentVideoPath;
+    if (video == null) {
+      setState(() => _externalSubtitles = []);
       return;
     }
-    if (!mounted) return; // Add mounted check
-    setState(() => _isLoading = true);
-
     try {
-      final videoState = Provider.of<VideoPlayerState>(context, listen: false);
-      if (videoState.currentVideoPath == null) {
-        if (mounted) setState(() => _isLoading = false); // Add mounted check
+      final stored = await SubtitleService().loadExternalSubtitles(video);
+      if (!mounted || revision != _menuRead || videoState.currentVideoPath != video) {
         return;
       }
-
-      final prefs = await SharedPreferences.getInstance();
-      final videoHashKey = _getVideoHashKey(videoState.currentVideoPath!);
-      final subtitlesJson = prefs.getString('external_subtitles_$videoHashKey');
-
-      if (subtitlesJson != null) {
-        final List<dynamic> decoded = json.decode(subtitlesJson);
-        _externalSubtitles =
-            decoded.map((item) => Map<String, dynamic>.from(item)).toList();
-        // 清理旧缓存残留：hash 文件名时代保存的路径（95042d....srt 等）
-        // 文件已不存在，过滤掉避免轨道列表出现不明字幕。
-        final staleCount = _externalSubtitles.length;
-        _externalSubtitles.removeWhere((s) {
-          final path = s['path'] as String?;
-          return path == null || path.isEmpty || !File(path).existsSync();
-        });
-        if (_externalSubtitles.length != staleCount) {
-          await _saveExternalSubtitles(videoState.currentVideoPath ?? '');
-        }
-      }
-
-      for (final entry in _externalSubtitles) {
-        final path = entry['path'] as String?;
-        if (path == null) continue;
-        final name =
-            await RemoteSubtitleService.instance.lookupDisplayName(path);
-        if (name != null) entry['name'] = name;
-      }
-      // 合并当前已激活的外部字幕：自动加载挂载的不在持久化列表里，
-      // 不合并的话轨道列表看不到自动加载的 ass/srt（"没自动加载到字幕轨道"）。
-      for (final path in videoState.activeExternalSubtitlePaths) {
-        if (_externalSubtitles.any((s) => s['path'] == path)) continue;
-        _externalSubtitles.add(<String, dynamic>{
+      final entries = [for (final item in stored) Map<String, dynamic>.of(item)];
+      // A newly activated track can be visible before its preferences have
+      // finished saving. Never write an incomplete menu back over the store.
+      final current = videoState.getActiveExternalSubtitlePath();
+      final active = {
+        ...videoState.activeExternalSubtitlePaths,
+        if (current != null && current.isNotEmpty) current,
+      };
+      for (final path in active) {
+        if (entries.any((s) => s['path'] == path)) continue;
+        entries.add({
           'path': path,
-          'name': p.basename(path),
+          'name': videoState.subtitleManager.displayNameForPath(path),
           'type': p.extension(path).replaceAll('.', ''),
           'addTime': DateTime.now().millisecondsSinceEpoch,
           'isActive': true,
         });
       }
+      setState(() => _externalSubtitles = entries);
     } catch (e) {
-      // print('加载外部字幕失败: $e');
       debugPrint('加载外部字幕失败: $e');
-    } finally {
-      if (mounted) setState(() => _isLoading = false); // Add mounted check
     }
   }
 
-  // 计算视频文件的唯一标识
-  String _getVideoHashKey(String videoPath) {
-    if (kIsWeb) return p.basename(videoPath);
-    // 使用文件路径和大小作为标识
-    final file = File(videoPath);
-    if (file.existsSync()) {
-      final size = file.lengthSync();
-      final name = p.basename(videoPath);
-      return '$name-$size';
-    }
-    return sha1.convert(utf8.encode(videoPath)).toString();
-  }
-
-  // 保存外部字幕信息到SharedPreferences。
-  // videoPath 由调用方显式传入：iPad 大屏模式下菜单面板可能已随弹窗页面
-  // 路由卸载，挂载流程的持久化不能依赖 Provider.of(context)（否则面板
-  // 卸载时保存被跳过，字幕轨道列表读到空——"挂载成功但列表空"的根因）。
-  Future<void> _saveExternalSubtitles(String videoPath) async {
-    if (kIsWeb || videoPath.isEmpty) return;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final videoHashKey = _getVideoHashKey(videoPath);
-
-      final videoState = _videoPlayerState;
-      if (videoState != null && videoState.currentVideoPath == videoPath) {
-        for (final entry in _externalSubtitles) {
-          entry['isActive'] =
-              videoState.activeExternalSubtitlePaths.contains(entry['path']);
-        }
-      }
-      await prefs.setString(
-          'external_subtitles_$videoHashKey', json.encode(_externalSubtitles));
-
-      // 直写 prefs 绕过了 SubtitleService 的内存缓存，失效它保证
-      // Cupertino 面板下次读取到最新列表（避免陈旧列表/按索引删错）。
-      SubtitleService().clearCache(videoPath);
-
-      // 获取当前激活的字幕索引
-      final activeTrackIndex = _getActiveExternalSubtitleIndex();
-      if (activeTrackIndex >= 0) {
-        await prefs.setInt(
-            'last_active_subtitle_$videoHashKey', activeTrackIndex);
-      }
-    } catch (e) {
-      debugPrint('保存外部字幕失败: $e');
-    }
-  }
-
-  // 获取当前激活的外部字幕索引
-  int _getActiveExternalSubtitleIndex() {
-    return _externalSubtitles.indexWhere((s) => s['isActive'] == true);
-  }
-
-  // 加载外部字幕文件
   Future<void> _loadExternalSubtitle(BuildContext context) async {
-    if (_isLoading || _isPickingRemote) return;
-    if (kIsWeb) {
-      BlurSnackBar.show(context, 'Web平台不支持加载本地字幕文件');
+    if (_isLoading || _isPickingRemote || kIsWeb) return;
+    final videoState = _videoPlayerState;
+    final video = videoState.currentVideoPath;
+    if (video == null || video.isEmpty) {
+      BlurSnackBar.show(context, '没有正在播放的视频文件');
       return;
     }
-    final videoState = Provider.of<VideoPlayerState>(context, listen: false);
+    final generation = videoState.playbackGeneration;
+    setState(() => _isLoading = true);
     try {
-      if (mounted) {
-        setState(() => _isLoading = true);
-      }
-
-      // 使用FilePickerService选择字幕文件
-      final filePickerService = FilePickerService();
-      var filePath = await filePickerService.pickSubtitleFile();
-
-      if (filePath == null) {
-        if (mounted) {
-          setState(() => _isLoading = false);
-        }
-        return;
-      }
-
-      final fileName = p.basename(filePath);
-
-      // 检查是否是有效的字幕文件
-      final extension = p.extension(filePath).toLowerCase();
-      if (!supportedSubtitleExtensions.contains(extension)) {
-        if (context.mounted) {
-          BlurSnackBar.show(
-              context, '不支持的字幕格式，请选择 .srt, .ass, .ssa, .sub 或 .sup 或 .idx 文件');
-          setState(() => _isLoading = false);
-        }
-        return;
-      }
-
-      if (!isVobSubPairComplete(filePath)) {
-        throw StateError('VobSub 字幕需要同名 .sub 与 .idx 文件');
-      }
-      filePath = canonicalSubtitlePath(filePath);
-      // 检查是否已经添加过相同路径的字幕
-      final existingIndex =
-          _externalSubtitles.indexWhere((s) => s['path'] == filePath);
-      if (existingIndex >= 0) {
-        // 已存在，直接应用这个字幕
-        _applyExternalSubtitle(videoState, filePath, existingIndex);
-        if (mounted && context.mounted) {
-          BlurSnackBar.show(context, '已切换到字幕: $fileName');
-        }
-        if (mounted) {
-          setState(() => _isLoading = false);
-        }
-        return;
-      }
-
-      // 创建新的字幕信息
-      final subtitleInfo = {
-        'path': filePath,
-        'name': fileName,
-        'type': p.extension(filePath).toLowerCase().substring(1),
-        'addTime': DateTime.now().millisecondsSinceEpoch,
-        'isActive': false
-      };
-
-      // 添加到列表
-      _externalSubtitles.add(subtitleInfo);
-      if (mounted) {
-        setState(() {
-          _isLoading = false;
-        });
-      }
-
-      // 应用这个字幕
-      _applyExternalSubtitle(
-        videoState,
-        filePath,
-        _externalSubtitles.length - 1,
-      );
-
-      // 保存字幕列表
-      await _saveExternalSubtitles(videoState.currentVideoPath ?? '');
-      if (mounted && context.mounted) {
-        BlurSnackBar.show(context, '已加载字幕文件: $fileName');
+      final entry = await SubtitleService().pickAndLoadSubtitleFile();
+      if (entry == null || generation != videoState.playbackGeneration) return;
+      final loaded = await videoState.mountPickedSubtitle(video, entry);
+      if (loaded && mounted && context.mounted) {
+        BlurSnackBar.show(context, '已加载字幕文件: ${entry['name']}');
       }
     } catch (e) {
-      if (mounted) {
-        setState(() => _isLoading = false);
-      }
       if (mounted && context.mounted) {
         BlurSnackBar.show(context, '加载字幕文件失败: $e');
       }
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
     }
   }
 
@@ -294,6 +132,10 @@ class _SubtitleTracksMenuState extends State<SubtitleTracksMenu> {
       return;
     }
 
+    final generation = videoState.playbackGeneration;
+    bool isCurrent() => !videoState.isDisposed &&
+        generation == videoState.playbackGeneration &&
+        videoState.currentVideoPath == videoPath;
     _isPickingRemote = true;
     try {
       if (mounted) setState(() => _isLoading = true);
@@ -302,6 +144,7 @@ class _SubtitleTracksMenuState extends State<SubtitleTracksMenu> {
           .listCandidatesForVideo(videoPath);
       if (mounted) setState(() => _isLoading = false);
 
+      if (!isCurrent()) return;
       if (candidates.isEmpty) {
         if (context.mounted) {
           BlurSnackBar.show(context, '当前远程目录未找到字幕文件');
@@ -397,63 +240,25 @@ class _SubtitleTracksMenuState extends State<SubtitleTracksMenu> {
       // 所有 UI 操作（setState/SnackBar）按 mounted 逐点保护。
       if (mounted) setState(() => _isLoading = true);
       var loadedCount = 0;
+      final seen = <String>{};
       for (final candidate in selected) {
+        if (!isCurrent()) return;
         final cachedPath = await RemoteSubtitleService.instance
             .ensureSubtitleCached(candidate, allCandidates: candidates);
-        if (videoState.currentVideoPath != videoPath) return;
-        final existingIndex =
-            _externalSubtitles.indexWhere((s) => s['path'] == cachedPath);
-        if (existingIndex >= 0) {
-          // 列表已存在（可能由自动检测加入但未真正挂载/或曾被删除标记）：
-          // 重新挂载到播放器，而不是跳过——否则「挂载选中」看起来无效果
-          loadedCount++;
-          await _remountExternalSubtitle(videoState, existingIndex);
-          continue;
-        }
-        final subtitleInfo = <String, dynamic>{
-          'path': cachedPath,
-          'name': candidate.name,
-          'type': candidate.extension.substring(1),
-          'addTime': DateTime.now().millisecondsSinceEpoch,
-          'isActive': false,
-          'remoteSource': candidate.sourceLabel,
-          if (candidate is WebDavRemoteSubtitleCandidate) ...{
-            'remoteType': 'webdav',
-            'remoteConn': candidate.connection.name,
-            'remotePath': candidate.remotePath,
-          },
-          if (candidate is SmbRemoteSubtitleCandidate) ...{
-            'remoteType': 'smb',
-            'remoteConn': candidate.connection.name,
-            'remotePath': candidate.smbPath,
-          },
-        };
-        _externalSubtitles.add(subtitleInfo);
-        if (mounted) setState(() {});
-        loadedCount++;
+        if (!isCurrent()) return;
+        if (!seen.add(cachedPath)) continue;
+        final loaded = await videoState.mountPickedSubtitle(
+          videoPath,
+          candidate.menuEntry(cachedPath),
+          stack: true,
+        );
+        if (loaded) loadedCount++;
       }
-      // 多挂：本次选中的全部叠加激活（ASS/SRT 同等对待，逐条进栈），
-      // 不再对 ASS 单独 forceSet（那会清空整个叠层栈，导致先挂的字幕消失）
-      for (final candidate in selected) {
-        final cached = await RemoteSubtitleService.instance
-            .ensureSubtitleCached(candidate, allCandidates: candidates);
-        if (videoState.currentVideoPath != videoPath) return;
-        await videoState.addExternalSubtitleToStack(cached,
-            displayName: candidate.name);
-        final idx = _externalSubtitles.indexWhere((s) => s['path'] == cached);
-        if (idx >= 0) _externalSubtitles[idx]['isActive'] = true;
-      }
-      for (final entry in _externalSubtitles) {
-        entry['isActive'] =
-            videoState.activeExternalSubtitlePaths.contains(entry['path']);
-      }
-      if (mounted) setState(() {});
+      if (!isCurrent()) return;
       logPlayerEvent(
         'Subtitle',
         '远程字幕挂载完成: $loadedCount 个，已应用叠层/内核轨',
       );
-      // 持久化不依赖面板存活（iPad 大屏模式下面板可能已卸载）。
-      await _saveExternalSubtitles(videoPath);
       if (mounted && context.mounted) {
         BlurSnackBar.show(context, '已加载 $loadedCount 个字幕');
       }
@@ -466,48 +271,6 @@ class _SubtitleTracksMenuState extends State<SubtitleTracksMenu> {
     } finally {
       _isPickingRemote = false;
       if (mounted) setState(() => _isLoading = false);
-    }
-  }
-
-  // 重新挂载列表已有条目（existingIndex 分支使用）：
-  // SRT/VTT 走叠层叠加挂载，其余走内核轨单挂，保证「挂载选中」对已有字幕也生效。
-  // videoState 由调用方传入：菜单面板卸载后 Provider.of 会抛错，挂载不能依赖它。
-  Future<void> _remountExternalSubtitle(
-    VideoPlayerState videoState,
-    int index,
-  ) async {
-    if (index < 0 || index >= _externalSubtitles.length) return;
-    final subPath = _externalSubtitles[index]['path'] as String?;
-    if (subPath == null || subPath.isEmpty) return;
-    await videoState.addExternalSubtitleToStack(subPath);
-    _externalSubtitles[index]['isActive'] = true;
-    if (mounted) setState(() {});
-  }
-
-  // 应用外部字幕
-  void _applyExternalSubtitle(
-    VideoPlayerState videoState,
-    String filePath,
-    int index,
-  ) {
-    try {
-      // 将所有字幕设为非激活
-      for (var subtitle in _externalSubtitles) {
-        subtitle['isActive'] = false;
-      }
-
-      // 设置当前字幕为激活
-      if (index >= 0 && index < _externalSubtitles.length) {
-        _externalSubtitles[index]['isActive'] = true;
-      }
-
-      // 使用强制设置外部字幕的方法，确保它会被标记为手动设置，优先于内嵌字幕
-      videoState.forceSetExternalSubtitle(filePath);
-
-      if (mounted) setState(() {}); // Add mounted check
-    } catch (e) {
-      // print('应用外部字幕失败: $e');
-      debugPrint('应用外部字幕失败: $e');
     }
   }
 
@@ -570,112 +333,13 @@ class _SubtitleTracksMenuState extends State<SubtitleTracksMenu> {
   Future<void> _removeExternalSubtitle(BuildContext context, int index) async {
     if (index < 0 || index >= _externalSubtitles.length) return;
 
-    final subtitleInfo = _externalSubtitles[index];
-    final fileName = subtitleInfo['name'];
-    final videoState = Provider.of<VideoPlayerState>(context, listen: false);
-
-    // 如果当前字幕是激活的，取消挂载（只卸外部字幕，内嵌轨保持原状；
-    // SRT 走叠层不动内嵌，ASS/SSA 才清内核轨）
-    final filePath = subtitleInfo['path'] as String;
-    if (videoState.activeExternalSubtitlePaths.contains(filePath)) {
-      await videoState.removeExternalSubtitle(filePath);
-      subtitleInfo['isActive'] = false;
+    final subtitle = _externalSubtitles[index];
+    await _videoPlayerState.removeSubtitleMenuEntry(subtitle['path'] as String);
+    if (!mounted) return;
+    await _loadExternalSubtitles();
+    if (mounted && context.mounted) {
+      BlurSnackBar.show(context, '已移除字幕: ${subtitle['name']}');
     }
-
-    // 从列表中移除
-    setState(() {
-      _externalSubtitles.removeAt(index);
-    });
-
-    // 保存更新后的列表
-    await _saveExternalSubtitles(videoState.currentVideoPath ?? '');
-    if (context.mounted) {
-      BlurSnackBar.show(context, '已移除字幕: $fileName');
-    }
-  }
-
-  // 处理自动加载的字幕
-  void _handleAutoLoadedSubtitle(String path, String fileName) {
-    // 检查是否已经添加过相同路径的字幕
-    final existingIndex =
-        _externalSubtitles.indexWhere((s) => s['path'] == path);
-    if (existingIndex >= 0) {
-      // 已存在，直接更新激活状态
-      if (!mounted) return; // Add mounted check
-      setState(() {
-        for (var subtitle in _externalSubtitles) {
-          subtitle['isActive'] = false;
-        }
-        _externalSubtitles[existingIndex]['isActive'] = true;
-      });
-      return;
-    }
-
-    // 创建新的字幕信息
-    final subtitleInfo = {
-      'path': path,
-      'name': fileName,
-      'type': p.extension(path).toLowerCase().substring(1),
-      'addTime': DateTime.now().millisecondsSinceEpoch,
-      'isActive': true
-    };
-
-    // 添加到列表并更新UI
-    if (!mounted) return; // Add mounted check
-    setState(() {
-      // 将所有字幕设为非激活
-      for (var subtitle in _externalSubtitles) {
-        subtitle['isActive'] = false;
-      }
-      _externalSubtitles.add(subtitleInfo);
-    });
-
-    // 保存字幕列表
-    if (context.mounted) {
-      final videoPath = Provider.of<VideoPlayerState>(context, listen: false)
-              .currentVideoPath ??
-          '';
-      // 该函数为 void 回调,与原实现一致采用 fire-and-forget
-      _saveExternalSubtitles(videoPath);
-    }
-  }
-
-  // 检查当前是否有激活的外部字幕
-  void _checkCurrentExternalSubtitle(VideoPlayerState videoState) {
-    // 获取当前外部字幕路径
-    final currentPath = videoState.getActiveExternalSubtitlePath();
-    if (currentPath == null || currentPath.isEmpty) return;
-
-    // 检查是否已经在列表中
-    final existingIndex =
-        _externalSubtitles.indexWhere((s) => s['path'] == currentPath);
-    if (existingIndex >= 0) {
-      // 已存在，直接更新激活状态
-      setState(() {
-        for (var subtitle in _externalSubtitles) {
-          subtitle['isActive'] = false;
-        }
-        _externalSubtitles[existingIndex]['isActive'] = true;
-      });
-      return;
-    }
-
-    // 不在列表中，添加到列表
-    final fileName = currentPath.split('/').last;
-    final subtitleInfo = {
-      'path': currentPath,
-      'name': fileName,
-      'type': p.extension(currentPath).toLowerCase().substring(1),
-      'addTime': DateTime.now().millisecondsSinceEpoch,
-      'isActive': true
-    };
-
-    setState(() {
-      _externalSubtitles.add(subtitleInfo);
-    });
-
-    // 保存字幕列表
-    _saveExternalSubtitles(videoState.currentVideoPath ?? '');
   }
 
   @override
@@ -817,6 +481,7 @@ class _SubtitleTracksMenuState extends State<SubtitleTracksMenu> {
                           // 已激活点击 = 移出叠加（保留在列表，随时可再点激活）
                           final filePath = subtitle['path'] as String;
                           await videoState.removeExternalSubtitle(filePath);
+                          if (!mounted) return;
                           setState(() {
                             subtitle['isActive'] = false;
                           });
@@ -828,6 +493,7 @@ class _SubtitleTracksMenuState extends State<SubtitleTracksMenu> {
                           // 多选开关：加入叠加，不影响已激活的其他字幕
                           await videoState.addExternalSubtitleToStack(filePath,
                               displayName: fileName);
+                          if (!mounted) return;
                           setState(() {
                             subtitle['isActive'] = true;
                           });
@@ -838,9 +504,6 @@ class _SubtitleTracksMenuState extends State<SubtitleTracksMenu> {
                             );
                           }
                         }
-                        // 取消/激活都持久化，否则重开菜单/切后台回来打勾状态回滚
-                        await _saveExternalSubtitles(
-                            videoState.currentVideoPath ?? '');
                       },
                       child: Container(
                         padding: const EdgeInsets.symmetric(

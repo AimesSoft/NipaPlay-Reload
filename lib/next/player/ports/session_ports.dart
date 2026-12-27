@@ -729,7 +729,7 @@ final class SessionControls
     final subtitles = await SubtitleService().loadExternalSubtitles(s.path);
     final index = subtitles.indexWhere((subtitle) => subtitle['path'] == path);
     if (index >= 0 &&
-        !await SubtitleService().removeExternalSubtitle(s.path, index)) {
+        !await SubtitleService().removeExternalSubtitleByPath(s.path, path)) {
       throw const Failure(FailureCode.unavailable,
           'The shared subtitle list could not be updated.');
     }

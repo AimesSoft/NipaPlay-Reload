@@ -13,6 +13,13 @@ abstract interface class KernelFrameStep {
   Future<SeekOutcome> stepFrame(int delta);
 }
 
+/// Seek-only kernels may need to determine frame timing lazily. A network
+/// stream without frame metadata can still decline the request.
+abstract interface class KernelFrameTiming {
+  Future<double?> frameRateForStep();
+  bool get seeksToFirstFrameAtOrAfter;
+}
+
 /// A kernel that gives back the picture it has drawn, with what it draws
 /// itself (its subtitles) in it.
 abstract interface class KernelPictureSnapshot {

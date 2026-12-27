@@ -125,11 +125,8 @@ class _CupertinoDanmakuListPaneState extends State<CupertinoDanmakuListPane> {
     return (double.tryParse(timeStr) ?? 0) * 1000 ~/ 1;
   }
 
-  bool _isDanmakuVisible(Map<String, dynamic> danmaku) {
-    final text = danmaku['content']?.toString() ?? '';
-    return !widget.videoState.danmakuBlockWords
-        .any((word) => text.contains(word));
-  }
+  bool _isDanmakuVisible(Map<String, dynamic> danmaku) =>
+      !widget.videoState.shouldBlockDanmaku(danmaku);
 
   String _formatTime(int timeMs) {
     final totalSeconds = timeMs ~/ 1000;

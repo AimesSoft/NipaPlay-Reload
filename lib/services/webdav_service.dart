@@ -100,18 +100,17 @@ class WebDAVConnection {
     // 纯公网连接（url 为空）把公网地址纳入 id 种子，避免同用户名的不同
     // 公网连接派生出相同 id，导致按 id 解析媒体路径时错配到另一个连接。
     // 旧数据 url 恒非空，沿用原种子保证升级后 id 不变。
-    final idSeed = rawUrl.trim().isNotEmpty
-        ? 'nipaplay:webdav:$rawUrl|${json['username'] ?? ''}'
-        : 'nipaplay:webdav:wan:$wanUrl|${json['username'] ?? ''}';
+    final wanOnly = rawUrl.trim().isEmpty;
 
     return WebDAVConnection(
       id: savedId?.isNotEmpty == true
           ? savedId
           : credentialReference(json['password'])?.key ??
-          const Uuid().v5(
-              '6ba7b811-9dad-11d1-80b4-00c04fd430c8',
-              idSeed,
-            ),
+              _deriveLegacyConnectionId(
+                wanOnly ? wanUrl : rawUrl,
+                json['username'] ?? '',
+                wanOnly: wanOnly,
+              ),
       name: json['name'] ?? '',
       url: url,
       wanUrl: wanUrl,
@@ -127,10 +126,12 @@ class WebDAVConnection {
   /// 历史版本对没有持久化 id 的连接按 url|username 派生确定性 v5 id。
   /// 连接删除重建后只剩新的随机 v4 id，而旧媒体库条目/观看记录仍引用
   /// 旧派生 id，因此解析失败时要按同一规则重绑回现有连接。
-  static String _deriveLegacyConnectionId(String url, String username) {
+  static String _deriveLegacyConnectionId(String url, String username,
+      {bool wanOnly = false}) {
+    final prefix = wanOnly ? 'nipaplay:webdav:wan' : 'nipaplay:webdav';
     return const Uuid().v5(
       '6ba7b811-9dad-11d1-80b4-00c04fd430c8',
-      'nipaplay:webdav:$url|$username',
+      '$prefix:$url|$username',
     );
   }
 
@@ -885,15 +886,49 @@ class WebDAVService {
     return '${origin.toString()}$encodedPath';
   }
 
+  /// A loopback stream stores its opaque file path in the query. The
+  /// listener port can change on every launch, so it is not a media ID.
+  static ({String connectionName, String relativePath})? parseProxyPath(
+      String value) {
+    if (!value.contains('/webdav/stream?')) return null;
+    final uri = Uri.tryParse(value);
+    if (uri == null ||
+        uri.scheme != 'http' ||
+        uri.userInfo.isNotEmpty ||
+        !const {'127.0.0.1', 'localhost', '::1'}.contains(uri.host) ||
+        uri.path != '/webdav/stream') {
+      return null;
+    }
+    final refs = uri.queryParametersAll['conn'];
+    final files = uri.queryParametersAll['path'];
+    if (refs == null || refs.length != 1 || files == null || files.length != 1) {
+      return null;
+    }
+    final ref = refs.single.trim();
+    final file = files.single;
+    if (ref.isEmpty ||
+        ref.contains('/') ||
+        file.trim().isEmpty ||
+        file.contains('://')) {
+      return null;
+    }
+    return (connectionName: ref, relativePath: file);
+  }
+
   WebDAVResolvedFile? resolveFileUrl(String fileUrl) {
     final trimmed = fileUrl.trim();
     if (trimmed.isEmpty) return null;
+    final proxy = parseProxyPath(trimmed);
+    if (proxy != null) {
+      return _resolveReference(proxy.connectionName, proxy.relativePath);
+    }
 
     final fileUri = Uri.tryParse(trimmed);
     if (fileUri == null || fileUri.scheme.isEmpty || fileUri.host.isEmpty) {
       return null;
     }
 
+    final filePath = _collapseSlashes(fileUri.path.isEmpty ? '/' : fileUri.path);
     WebDAVConnection? bestConnection;
     int bestScore = -1;
 
@@ -913,8 +948,6 @@ class WebDAVService {
 
         final basePath = _ensureTrailingSlash(
             _collapseSlashes(baseUri.path.isEmpty ? '/' : baseUri.path));
-        final filePath =
-            _collapseSlashes(fileUri.path.isEmpty ? '/' : fileUri.path);
         if (!filePath.startsWith(basePath)) continue;
 
         final score = basePath.length;
@@ -927,10 +960,10 @@ class WebDAVService {
 
     if (bestConnection == null) return null;
 
-    final normalizedPath = toConnectionRelativePath(
-      bestConnection,
-      fileUri.path,
-    );
+    // Strip the base that matched this history URL. The preferred route
+    // may have switched since then and can use a different server root.
+    final normalizedPath =
+        _normalizeFilePath(filePath.substring(bestScore), false);
     return WebDAVResolvedFile(
         connection: bestConnection, relativePath: normalizedPath);
   }
@@ -968,20 +1001,19 @@ class WebDAVService {
   }
 
   WebDAVConnection? getConnectionByIdOrName(String reference) {
-    try {
-      return _connections.firstWhere(
-        (connection) =>
-            connection.id == reference || connection.name == reference,
-      );
-    } catch (_) {
-      return _rebindConnectionByLegacyId(reference);
+    WebDAVConnection? byName;
+    for (final connection in _connections) {
+      if (connection.id == reference) return connection;
+      if (connection.name == reference) byName ??= connection;
     }
+    return byName ?? _rebindConnectionByLegacyId(reference);
   }
 
   /// 连接被删除重建后 id 会换成新的随机 v4，旧条目引用的派生 id 直接
   /// 查不到连接。按 url|username 的派生规则把旧 id 重绑回现有连接；
   /// 同时检查内网/公网地址及末尾斜杠，兼容旧公网 url 迁移到 wanUrl。
   WebDAVConnection? _rebindConnectionByLegacyId(String reference) {
+    if (reference.length != 36 || reference[14] != '5') return null;
     for (final connection in _connections) {
       final urlCandidates = <String>{};
       for (final url in [connection.url, connection.wanUrl]) {
@@ -995,10 +1027,9 @@ class WebDAVService {
       }
       for (final url in urlCandidates) {
         if (WebDAVConnection._deriveLegacyConnectionId(
-              url,
-              connection.username,
-            ) ==
-            reference) {
+                    url, connection.username) == reference ||
+            WebDAVConnection._deriveLegacyConnectionId(
+                    url, connection.username, wanOnly: true) == reference) {
           return connection;
         }
       }
@@ -1018,7 +1049,11 @@ class WebDAVService {
 
     final connectionName = pathWithoutScheme.substring(0, firstSlashIndex);
     final relativePath = pathWithoutScheme.substring(firstSlashIndex);
+    return _resolveReference(connectionName, relativePath);
+  }
 
+  WebDAVResolvedFile? _resolveReference(
+      String connectionName, String relativePath) {
     final connection = getConnectionByIdOrName(connectionName);
     if (connection == null) return null;
 

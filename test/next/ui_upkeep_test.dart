@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart' show Material, MaterialApp;
 import 'package:flutter/widgets.dart' hide Action;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nipa_harness/nipa_harness.dart' hide Invocation;
 import 'package:nipa_harness/nipa_harness.dart' as h show Invocation;
 import 'package:nipaplay/next/ui/data/gui_calls.dart';
+import 'package:nipaplay/next/ui/data/settings_data.dart';
 import 'package:nipaplay/next/system/storage.dart';
 import 'package:nipaplay/next/ui/data/upkeep.dart';
 import 'package:nipaplay/next/ui/dev/fake_settings.dart';
@@ -14,6 +17,95 @@ import 'package:nipaplay/next/ui/settings/section_misc.dart';
 /// the kinds a person knows, cleared with the plan they were shown; a
 /// check for updates that failed says so; sync and folders as they are.
 void main() {
+  Future<void> about(WidgetTester tester, GuiCalls calls, {bool? auto}) async {
+    final settings = FakeSettings();
+    final model = SettingsModel(settings);
+    if (auto != null) {
+      model.all = [
+        UiSetting(
+          key: 'general.autoCheckUpdates',
+          kind: UiSettingKind.toggle,
+          title: '自动检查更新',
+          value: auto,
+        ),
+      ];
+    }
+    addTearDown(model.dispose);
+    await tester.pumpWidget(MaterialApp(
+      home: Material(
+        child: SingleChildScrollView(
+          child: AboutSection(
+            data: settings,
+            upkeep: NextUpkeep(calls),
+            model: model,
+          ),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+  }
+
+  for (final auto in [true, false]) {
+    testWidgets('About honors auto check setting when no result exists ($auto)',
+        (tester) async {
+      var requests = 0;
+      final harness = Harness([
+        _Capability([
+          _Action('app.update.status', (_) => {'result': null}),
+          _Action('app.update.check', (_) {
+            requests++;
+            return {'hasUpdate': false};
+          }),
+        ]),
+      ]);
+      await about(tester, GuiCalls(() async => harness), auto: auto);
+      expect(requests, auto ? 1 : 0);
+      if (!auto) {
+        await tester.tap(find.text('检查更新'));
+        await tester.pumpAndSettle();
+        expect(requests, 1);
+      }
+      expect(find.text('已是最新'), findsOneWidget);
+    });
+  }
+
+  testWidgets('About distinguishes an earlier failed check from no update',
+      (tester) async {
+    final world = _World()
+      ..checked = {
+        'hasUpdate': null,
+        'error': {'code': 'update_check_failed'},
+      };
+    await about(tester, world.calls);
+    expect(find.text('没能检查'), findsOneWidget);
+    expect(find.text('已是最新'), findsNothing);
+  });
+
+  testWidgets('a late previous result cannot replace a fresh manual check',
+      (tester) async {
+    final previous = Completer<Harness>();
+    final manual = Harness([
+      _Capability([
+        _Action('app.update.check', (_) => {'hasUpdate': false}),
+      ]),
+    ]);
+    var first = true;
+    await about(tester, GuiCalls(() async {
+      if (!first) return manual;
+      first = false;
+      return previous.future;
+    }));
+    await tester.tap(find.text('检查更新'));
+    await tester.pumpAndSettle();
+    expect(find.text('已是最新'), findsOneWidget);
+    final stale = _World()
+      ..checked = {'hasUpdate': true, 'latestVersion': '2.0.1'};
+    previous.complete(stale.harness);
+    await tester.pumpAndSettle();
+    expect(find.text('已是最新'), findsOneWidget);
+    expect(find.textContaining('有新版本'), findsNothing);
+  });
+
   test('GUI cleanup categories use only backend disposable cache kinds', () {
     for (final group in UiCacheKind.all) {
       expect(group.$3, everyElement(isIn(SystemStorage.disposable)));

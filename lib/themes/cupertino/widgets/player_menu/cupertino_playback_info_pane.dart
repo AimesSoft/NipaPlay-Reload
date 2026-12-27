@@ -1,3 +1,4 @@
+import 'package:nipaplay/utils/playback_source_info.dart';
 import 'package:nipaplay/themes/cupertino/cupertino_imports.dart';
 import 'package:nipaplay/themes/cupertino/widgets/cupertino_bottom_sheet.dart';
 import 'package:nipaplay/themes/cupertino/widgets/player_menu/adaptive_player_menu_primitives.dart';
@@ -32,6 +33,9 @@ class CupertinoPlaybackInfoPane extends StatelessWidget {
     final String? danmakuEpisodeId = dandanTrack?['episodeId']?.toString() ??
         videoState.episodeId?.toString();
 
+    final path = videoState.currentVideoPath;
+    final info = playbackSourceInfo(path);
+    final session = videoState.currentPlaybackSession;
     final List<_InfoRow> rows = [
       _InfoRow('作品标题', videoState.animeTitle ?? '未知'),
       _InfoRow('剧集标题', videoState.episodeTitle ?? '未知'),
@@ -53,7 +57,10 @@ class CupertinoPlaybackInfoPane extends StatelessWidget {
       _InfoRow('当前位置', _formatDuration(videoState.position)),
       _InfoRow('总时长', _formatDuration(videoState.duration)),
       _InfoRow('播放速度', '${videoState.playbackRate}x'),
-      _InfoRow('当前源', videoState.currentVideoPath ?? '未知'),
+      _InfoRow('当前源', playbackSourceLabel(path) ?? '未知'),
+      _InfoRow('播放内核', videoState.playerCoreName),
+      _InfoRow('来源类型', info.protocol ?? info.type),
+      if (session != null) _InfoRow('转码状态', playbackTranscodeLabel(session)),
     ];
 
     return CupertinoBottomSheetContentLayout(

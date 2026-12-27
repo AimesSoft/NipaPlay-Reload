@@ -13,8 +13,11 @@ Future<JsonMap> sendSessionDanmaku(SessionPlayback playback,
   final session = playback.session;
   final snapshot = playback.port.snapshot();
   final episodeId = snapshot.episodeId;
-  if (session == null || session.phase.value.done || !playback.hasVideo ||
-      episodeId == null) {
+  if (session == null ||
+      session.phase.value.done ||
+      !playback.hasVideo ||
+      episodeId == null ||
+      episodeId <= 0) {
     throw const Failure(FailureCode.unavailable,
         'An identified internal video is required.');
   }
@@ -23,7 +26,7 @@ Future<JsonMap> sendSessionDanmaku(SessionPlayback playback,
         'Complete Dandanplay login through accounts.login first.');
   }
   final id = session.id;
-  final time = playback.position.inSeconds.toDouble();
+  final time = playback.position.inMilliseconds / 1000;
   final result = await DanmakuMatchingService.instance.sendDanmaku(
       episodeId: episodeId,
       time: time,
@@ -36,7 +39,8 @@ Future<JsonMap> sendSessionDanmaku(SessionPlayback playback,
   }
   // The answer may come after the video was closed or replaced.
   final echo = playback.session?.id == id &&
-      !(playback.session?.phase.value.done ?? true);
+      !(playback.session?.phase.value.done ?? true) &&
+      playback.port.snapshot().episodeId == episodeId;
   if (echo) {
     playback.danmaku.echo(Map<String, dynamic>.from(result['danmaku'] as Map));
   }

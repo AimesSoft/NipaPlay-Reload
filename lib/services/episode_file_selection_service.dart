@@ -4,6 +4,7 @@ import 'package:nipaplay/models/episode_file_candidate.dart';
 import 'package:nipaplay/models/playable_item.dart';
 import 'package:nipaplay/models/watch_history_model.dart';
 import 'package:nipaplay/providers/watch_history_provider.dart';
+import 'package:nipaplay/services/episode_history.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/episode_file_selection_dialog.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/blur_snackbar.dart';
 import 'package:nipaplay/utils/media_identity_resolver.dart';
@@ -20,11 +21,14 @@ class EpisodeFileSelectionService {
     Future<List<WatchHistoryItem>> Function(int, int)? loadMatches,
     Future<WatchHistoryItem?> Function(String)? loadHistory,
     Future<bool> Function(WatchHistoryItem)? clearMatch,
+    EpisodeFileCheck isAvailable = isEpisodeFileAvailable,
   })  : _loadMatches =
             loadMatches ?? WatchHistoryManager.getMatchedItemsForEpisode,
         _loadHistory = loadHistory ?? WatchHistoryManager.getHistoryItem,
+        _isAvailable = isAvailable,
         _clearMatch = clearMatch ?? WatchHistoryManager.clearMatchInfoForFile;
 
+  final EpisodeFileCheck _isAvailable;
   final Future<List<WatchHistoryItem>> Function(int, int) _loadMatches;
   final Future<WatchHistoryItem?> Function(String) _loadHistory;
   final Future<bool> Function(WatchHistoryItem) _clearMatch;
@@ -132,20 +136,23 @@ class EpisodeFileSelectionService {
 
     final matches = await loadMatches();
     if (cancelled()) return null;
+    bool eligible(WatchHistoryItem match) =>
+        match.animeId == animeId &&
+        match.episodeId == episodeId &&
+        match.animeName.trim().isNotEmpty &&
+        match.filePath.trim().isNotEmpty &&
+        inScope(match);
+    final scoped = matches.where(eligible).toList(growable: false);
+    final available =
+        await availableEpisodeFiles(scoped, isAvailable: _isAvailable);
+    if (cancelled()) return null;
     final byIdentity = <String, EpisodeFileCandidate>{};
-    for (final match in matches) {
-      if (match.animeId != animeId ||
-          match.episodeId != episodeId ||
-          match.animeName.trim().isEmpty ||
-          match.filePath.trim().isEmpty ||
-          !inScope(match)) {
-        continue;
-      }
+    for (final match in available) {
       final candidate = EpisodeFileCandidate(match);
       byIdentity.putIfAbsent(candidate.identity, () => candidate);
     }
     if (byIdentity.isEmpty) {
-      if (scope != null) {
+      if (scope != null || scoped.isNotEmpty) {
         onUnavailable?.call();
         return null;
       }
@@ -164,7 +171,7 @@ class EpisodeFileSelectionService {
     final selected =
         await choose(byIdentity.values.toList(), (candidate) async {
       // A stable URI and an old proxy URL can refer to the same video file.
-      final aliases = matches.where((match) =>
+      final aliases = scoped.where((match) =>
           EpisodeFileCandidate(match).identity == candidate.identity);
       for (final alias in aliases) {
         if (!await _clearMatch(alias)) return false;
@@ -181,11 +188,14 @@ class EpisodeFileSelectionService {
     final remaining = await loadMatches();
     if (cancelled()) return null;
     for (final match in remaining) {
-      if (match.animeId == animeId &&
-          match.episodeId == episodeId &&
-          match.animeName.trim().isNotEmpty &&
-          inScope(match) &&
+      if (eligible(match) &&
           EpisodeFileCandidate(match).identity == selected.identity) {
+        final exists = await _isAvailable(match.filePath);
+        if (cancelled()) return null;
+        if (!exists) {
+          onUnavailable?.call();
+          return null;
+        }
         return EpisodeFileCandidate(match).toPlayable(requested);
       }
     }

@@ -6,8 +6,10 @@ import 'package:flutter/services.dart' show PlatformException;
 
 import 'package:nipa_harness/nipa_harness.dart';
 import 'package:video_player/video_player.dart';
+import 'package:nipaplay/player_abstraction/video_player_frame_rate.dart';
 
 import '../core/arbiter.dart';
+import '../features/kernel_features.dart';
 import 'adapter_driver.dart';
 import 'driver.dart';
 import 'native.dart';
@@ -24,7 +26,8 @@ import 'versions.dart';
 /// plays what it plays.
 const _avFoundationCannot = {'mkv', 'webm', 'avi', 'flv', 'wmv', 'rmvb', 'ogv'};
 
-final class VideoPlayerDriver extends AdapterDriver implements StateNative {
+final class VideoPlayerDriver extends AdapterDriver
+    implements StateNative, KernelFrameTiming {
   factory VideoPlayerDriver(KernelLease lease, KernelConfig config) {
     requireLease(lease, 'video_player');
     return VideoPlayerDriver._(config);
@@ -34,6 +37,17 @@ final class VideoPlayerDriver extends AdapterDriver implements StateNative {
 
   VideoPlayerController? _controller;
   bool _completed = false;
+  Future<double?>? _frameRate;
+
+  @override
+  bool get seeksToFirstFrameAtOrAfter => false;
+
+  @override
+  Future<double?> frameRateForStep() {
+    final controller = _controller;
+    if (controller == null || fenced) return Future.value();
+    return _frameRate ??= videoPlayerFrameRate(controller);
+  }
 
   @override
   KernelId get kernel => KernelId.videoPlayer;

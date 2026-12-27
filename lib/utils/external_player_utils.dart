@@ -31,6 +31,7 @@ Future<String?> resolveExternalPlayerMediaPath(PlayableItem item) async {
     if (resolved != null &&
         service.allAddressesUnreachable(resolved.connection.id)) {
       // Do not reuse an actualPlayUrl generated before the failed recheck.
+      await resolved.connection.resolvePassword();
       return service.getFileUrl(resolved.connection, resolved.relativePath);
     }
   }
@@ -44,6 +45,12 @@ Future<String?> resolveExternalPlayerMediaPath(PlayableItem item) async {
     finalPath = item.videoPath;
   }
 
+  if (WebDAVService.parseProxyPath(finalPath) != null) {
+    final locator = MediaSourceUtils.isNewWebDavPath(item.videoPath)
+        ? item.videoPath
+        : finalPath;
+    return MediaSourceUtils.resolveWebDavPathToUrlInitialized(locator);
+  }
   if (MediaSourceUtils.isNewWebDavPath(finalPath)) {
     return MediaSourceUtils.resolveWebDavPathToUrlInitialized(finalPath);
   }

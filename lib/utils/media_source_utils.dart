@@ -256,6 +256,16 @@ class MediaSourceUtils {
     return (connectionName: connectionName, relativePath: relativePath);
   }
 
+  static String? restoreWebDavProxyPath(String filePath) {
+    final proxy = WebDAVService.parseProxyPath(filePath);
+    if (proxy == null) return null;
+    final resolved = WebDAVService.instance.resolveMediaPath(filePath);
+    return buildWebDavPath(
+      resolved?.connection.id ?? proxy.connectionName,
+      resolved?.relativePath ?? proxy.relativePath,
+    );
+  }
+
   /// 将旧的 WebDAV 完整 URL 转换为新格式
   /// 旧格式: http://user:pass@host:port/path/to/file.mp4
   /// 新格式: webdav://connectionName/path/to/file.mp4
@@ -270,6 +280,8 @@ class MediaSourceUtils {
             );
     }
     if (!isWebDavPath(oldPath)) return null;
+    final restored = restoreWebDavProxyPath(oldPath);
+    if (restored != null) return restored;
 
     try {
       // 1. 精确匹配：host/port 完全一致
@@ -281,6 +293,7 @@ class MediaSourceUtils {
       // 2. 降级匹配：地址已变更，通过 URL path 前缀和用户名来识别连接
       final fileUri = Uri.tryParse(oldPath);
       if (fileUri == null || fileUri.host.isEmpty) return null;
+      if (fileUri.path == '/webdav/stream') return null;
 
       final connections = WebDAVService.instance.connections;
       if (connections.isEmpty) return null;
@@ -347,8 +360,10 @@ class MediaSourceUtils {
   /// 从文件 URL path 中提取相对于连接 base URL 的路径
   /// 返回 null 如果文件路径不是连接路径的子路径
   static String? _extractRelativePath(String filePath, String baseUrl) {
+    // An unconfigured LAN/WAN address must not match every remote path.
+    if (baseUrl.trim().isEmpty) return null;
     final baseUri = Uri.tryParse(baseUrl);
-    if (baseUri == null) return null;
+    if (baseUri == null || baseUri.host.isEmpty) return null;
 
     var basePath = baseUri.path.trim();
     if (basePath.isEmpty) basePath = '/';
@@ -486,7 +501,8 @@ class MediaSourceUtils {
 
   /// Resolve stable remote-library paths while leaving regular URLs alone.
   static Future<void> prepareRemotePath(String filePath) async {
-    if (isNewWebDavPath(filePath)) {
+    if (isNewWebDavPath(filePath) ||
+        WebDAVService.parseProxyPath(filePath) != null) {
       await WebDAVService.instance.initialize();
       final resolved = WebDAVService.instance.resolveMediaPath(filePath);
       if (resolved != null) {

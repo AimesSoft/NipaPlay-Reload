@@ -1,15 +1,32 @@
-import 'package:nipaplay/next/settings/registry.dart';
 import 'dart:convert';
-import 'package:http/http.dart' as http;
-import 'package:package_info_plus/package_info_plus.dart';
+
 import 'package:flutter/foundation.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import 'package:http/http.dart' as http;
 import 'package:nipaplay/constants/settings_keys.dart';
+import 'package:nipaplay/next/settings/registry.dart';
 import 'package:nipaplay/services/web_remote_access_service.dart';
+import 'package:nipaplay/utils/app_build_info.dart';
+import 'package:pub_semver/pub_semver.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+String _tagVersion(String value) =>
+    value.trim().replaceFirst(RegExp(r'^[vV]'), '');
+
+/// Build identifiers distinguish artifacts, not newer public versions.
+Version? releaseVersion(String value) {
+  try {
+    final tag = _tagVersion(value);
+    final version = Version.parse(tag);
+    return version.build.isEmpty
+        ? version
+        : Version.parse(tag.split('+').first);
+  } on FormatException {
+    return null;
+  }
+}
 
 class UpdateService {
-  static const String _repoUrl =
-      'https://api.github.com/repos/AimesSoft/NipaPlay-Reload/releases/latest';
+  static Future<UpdateInfo>? _checking;
   static const bool _defaultAutoCheckEnabled = true;
 
   static Future<bool> isAutoCheckEnabled() async {
@@ -20,7 +37,10 @@ class UpdateService {
     final legacy =
         prefs.getBool(SettingsKeys.legacyAutoCheckUpdatesOnAboutPage);
     if (legacy != null) {
-      await SettingsAccess.persist(SettingsKeys.autoCheckUpdatesInBackground, () => prefs.setBool(SettingsKeys.autoCheckUpdatesInBackground, legacy));
+      await SettingsAccess.persist(
+          SettingsKeys.autoCheckUpdatesInBackground,
+          () =>
+              prefs.setBool(SettingsKeys.autoCheckUpdatesInBackground, legacy));
       return legacy;
     }
 
@@ -29,123 +49,54 @@ class UpdateService {
 
   static Future<void> setAutoCheckEnabled(bool enabled) async {
     final prefs = await SharedPreferences.getInstance();
-    await SettingsAccess.persist(SettingsKeys.autoCheckUpdatesInBackground, () => prefs.setBool(SettingsKeys.autoCheckUpdatesInBackground, enabled));
-    await SettingsAccess.persist(SettingsKeys.legacyAutoCheckUpdatesOnAboutPage, () => prefs.remove(SettingsKeys.legacyAutoCheckUpdatesOnAboutPage));
+    await SettingsAccess.persist(
+        SettingsKeys.autoCheckUpdatesInBackground,
+        () =>
+            prefs.setBool(SettingsKeys.autoCheckUpdatesInBackground, enabled));
+    await SettingsAccess.persist(SettingsKeys.legacyAutoCheckUpdatesOnAboutPage,
+        () => prefs.remove(SettingsKeys.legacyAutoCheckUpdatesOnAboutPage));
     debugPrint('自动检测更新已${enabled ? "开启" : "关闭"}');
   }
 
-  static Future<UpdateInfo> checkForUpdates() async {
+  /// Manual and background checks can overlap while About is opening.
+  static Future<UpdateInfo> checkForUpdates() =>
+      _checking ??= _checkStable().whenComplete(() => _checking = null);
+
+  static Future<UpdateInfo> _checkStable() async {
+    var current = '';
     try {
-      //debugPrint('UpdateService: 开始检查更新');
-      // 获取当前版本
-      final packageInfo = await PackageInfo.fromPlatform();
-      final currentVersion = packageInfo.version;
-      //debugPrint('UpdateService: 当前版本 = $currentVersion');
-
-      // 获取最新版本
-      //debugPrint('UpdateService: 正在请求GitHub API...');
-      final response = await http.get(
-        WebRemoteAccessService.proxyUri(Uri.parse(_repoUrl)),
-        headers: {'Accept': 'application/vnd.github.v3+json'},
-      ).timeout(const Duration(seconds: 10));
-
-      //debugPrint('UpdateService: API响应状态码 = ${response.statusCode}');
-
-      if (response.statusCode == 200) {
-        final data = json.decode(response.body);
-        final latestVersion = data['tag_name'] as String?;
-        final releaseUrl = data['html_url'] as String?;
-        final releaseName = data['name'] as String?;
-        final releaseBody = data['body'] as String?;
-        final publishedAt = data['published_at'] as String?;
-
-        //debugPrint('UpdateService: 最新版本标签 = $latestVersion');
-        //debugPrint('UpdateService: 发布页面链接 = $releaseUrl');
-
-        if (latestVersion != null) {
-          // 移除版本号前的 'v' 前缀（如果有的话）
-          final cleanLatestVersion = latestVersion.startsWith('v')
-              ? latestVersion.substring(1)
-              : latestVersion;
-
-          //debugPrint('UpdateService: 清理后的最新版本 = $cleanLatestVersion');
-
-          final hasUpdate =
-              _compareVersions(currentVersion, cleanLatestVersion) < 0;
-          //debugPrint('UpdateService: 版本比较结果 = ${hasUpdate ? "有更新" : "无更新"}');
-
-          return UpdateInfo(
-            currentVersion: currentVersion,
-            latestVersion: cleanLatestVersion,
-            hasUpdate: hasUpdate,
-            releaseUrl: releaseUrl ?? '',
-            releaseName: releaseName ?? '',
-            releaseNotes: releaseBody ?? '',
-            publishedAt: publishedAt ?? '',
-          );
-        }
+      current = await loadAppVersion();
+      final bytes = await fetchReleaseBytes(latestOnly: true);
+      final data = jsonDecode(utf8.decode(bytes));
+      if (data is! Map<String, Object?> ||
+          data['draft'] == true ||
+          data['prerelease'] == true) {
+        throw const FormatException('Expected a published stable release');
       }
-
-      //debugPrint('UpdateService: 无法获取版本信息，状态码=${response.statusCode}');
-      return UpdateInfo(
-        currentVersion: currentVersion,
-        latestVersion: currentVersion,
-        hasUpdate: false,
-        releaseUrl: '',
-        releaseName: '',
-        releaseNotes: '',
-        publishedAt: '',
-        error: '无法获取版本信息',
-      );
-    } catch (e) {
-      //debugPrint('UpdateService: 检查更新时发生异常: $e');
-      final packageInfo = await PackageInfo.fromPlatform();
-      return UpdateInfo(
-        currentVersion: packageInfo.version,
-        latestVersion: packageInfo.version,
-        hasUpdate: false,
-        releaseUrl: '',
-        releaseName: '',
-        releaseNotes: '',
-        publishedAt: '',
-        error: '检查更新失败: $e',
-      );
+      return UpdateInfo.fromRelease(current, data, stableOnly: true);
+    } catch (_) {
+      return UpdateInfo.failed(current, '无法获取版本信息');
     }
   }
 
-  /// 比较版本号，返回 -1 表示 version1 < version2，0 表示相等，1 表示 version1 > version2
-  static int _compareVersions(String version1, String version2) {
-    //debugPrint('UpdateService: 比较版本 $version1 vs $version2');
-    final v1Parts =
-        version1.split('.').map((e) => int.tryParse(e) ?? 0).toList();
-    final v2Parts =
-        version2.split('.').map((e) => int.tryParse(e) ?? 0).toList();
-
-    //debugPrint('UpdateService: 版本1解析结果: $v1Parts');
-    //debugPrint('UpdateService: 版本2解析结果: $v2Parts');
-
-    // 补齐较短的版本号
-    while (v1Parts.length < v2Parts.length) {
-      v1Parts.add(0);
-    }
-    while (v2Parts.length < v1Parts.length) {
-      v2Parts.add(0);
-    }
-
-    for (int i = 0; i < v1Parts.length; i++) {
-      //debugPrint('UpdateService: 比较第${i+1}位: ${v1Parts[i]} vs ${v2Parts[i]}');
-      if (v1Parts[i] < v2Parts[i]) {
-        //debugPrint('UpdateService: version1 < version2');
-        return -1;
+  static Future<Uint8List> fetchReleaseBytes({required bool latestOnly}) async {
+    const releases =
+        'https://api.github.com/repos/AimesSoft/NipaPlay-Reload/releases';
+    final endpoint =
+        Uri.parse(latestOnly ? '$releases/latest' : '$releases?per_page=100');
+    final client = http.Client();
+    try {
+      final response = await client.get(
+        WebRemoteAccessService.proxyUri(endpoint),
+        headers: {'Accept': 'application/vnd.github+json'},
+      ).timeout(Duration(seconds: latestOnly ? 10 : 15));
+      if (response.statusCode != 200) {
+        throw const FormatException('Release lookup failed');
       }
-      if (v1Parts[i] > v2Parts[i]) {
-        //debugPrint('UpdateService: version1 > version2');
-        return 1;
-      }
+      return response.bodyBytes;
+    } finally {
+      client.close();
     }
-
-    //debugPrint('UpdateService: 版本相等');
-    return 0;
   }
 }
 
@@ -159,7 +110,7 @@ class UpdateInfo {
   final String publishedAt;
   final String? error;
 
-  UpdateInfo({
+  const UpdateInfo({
     required this.currentVersion,
     required this.latestVersion,
     required this.hasUpdate,
@@ -169,4 +120,51 @@ class UpdateInfo {
     required this.publishedAt,
     this.error,
   });
+
+  factory UpdateInfo.failed(String current, String message) => UpdateInfo(
+        currentVersion: current,
+        latestVersion: current,
+        hasUpdate: false,
+        releaseUrl: '',
+        releaseName: '',
+        releaseNotes: '',
+        publishedAt: '',
+        error: message,
+      );
+
+  factory UpdateInfo.fromRelease(String current, Map<String, Object?> data,
+      {required bool stableOnly}) {
+    final tag = data['tag_name'] as String;
+    final installed = releaseVersion(current);
+    final latest = releaseVersion(tag);
+    if (installed == null ||
+        latest == null ||
+        (stableOnly && latest.isPreRelease)) {
+      throw const FormatException('Invalid version for release channel');
+    }
+    return UpdateInfo(
+      currentVersion: current,
+      latestVersion: _tagVersion(tag),
+      hasUpdate: latest > installed,
+      releaseUrl: _releaseUrl(data['html_url']),
+      releaseName: data['name'] as String? ?? '',
+      releaseNotes: data['body'] as String? ?? '',
+      publishedAt: data['published_at'] as String? ?? '',
+    );
+  }
+
+  static String _releaseUrl(Object? value) {
+    if (value is! String) return '';
+    final url = Uri.tryParse(value);
+    return url != null &&
+            url.scheme == 'https' &&
+            url.host == 'github.com' &&
+            url.port == 443 &&
+            url.userInfo.isEmpty &&
+            url.path.startsWith('/AimesSoft/NipaPlay-Reload/releases/') &&
+            !url.hasQuery &&
+            !url.hasFragment
+        ? value
+        : '';
+  }
 }

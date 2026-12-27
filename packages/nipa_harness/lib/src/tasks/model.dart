@@ -282,6 +282,14 @@ final class Job implements JsonEncodable {
 }
 
 final class JobEvent implements JsonEncodable {
+  // Job owns an immutable public snapshot. Observers and storage can share it
+  // without walking a potentially large receipt again on every commit.
+  JobEvent._fromJob(Job job, this.kind)
+      : jobId = job.jobId,
+        revision = job.revision,
+        at = job.updatedAt,
+        snapshot = job.toJson();
+
   JobEvent(
       {required this.jobId,
       required this.revision,

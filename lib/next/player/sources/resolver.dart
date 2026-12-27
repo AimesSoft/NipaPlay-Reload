@@ -6,6 +6,7 @@ import 'package:nipaplay/models/playable_item.dart';
 import 'package:nipaplay/models/playback_detail_context.dart';
 import 'details.dart';
 import 'package:nipaplay/utils/media_source_utils.dart';
+import 'package:nipaplay/utils/media_identity_resolver.dart';
 
 import '../kernel/driver.dart';
 
@@ -33,6 +34,23 @@ class NextSourceResolver {
 
   Future<SourcePlan> resolve(PlayableItem item,
       {Duration? start, bool direct = false}) async {
+    final restored = MediaSourceUtils.restoreWebDavProxyPath(item.videoPath);
+    if (restored != null) {
+      await MediaSourceUtils.prepareRemotePath(restored);
+      final path = MediaSourceUtils.migrateWebDavPath(restored) ?? restored;
+      final key = MediaIdentityResolver.forPath(path);
+      item = PlayableItem(
+        videoPath: path,
+        mediaKey: key,
+        mediaLibraryScope: item.mediaLibraryScope,
+        title: item.title,
+        subtitle: item.subtitle,
+        animeId: item.animeId,
+        episodeId: item.episodeId,
+        historyItem: item.historyItem?.copyWith(filePath: path, mediaKey: key),
+        detailContext: item.detailContext,
+      );
+    }
     final special = await specialSource?.call(item);
     if (special != null) return special;
     final path = item.videoPath;
@@ -59,7 +77,7 @@ class NextSourceResolver {
     }
     String actual = item.actualPlayUrl ?? path;
     if (MediaSourceUtils.isNewWebDavPath(path)) {
-      await MediaSourceUtils.prepareRemotePath(path);
+      if (restored == null) await MediaSourceUtils.prepareRemotePath(path);
       actual = MediaSourceUtils.resolveWebDavPathToUrl(path) ?? '';
     } else if (MediaSourceUtils.isNewSmbPath(path)) {
       await MediaSourceUtils.prepareRemotePath(path);

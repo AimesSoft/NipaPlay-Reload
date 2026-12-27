@@ -126,7 +126,10 @@ final class NextFeatureOperations implements Capability {
     final episode = snapshot.episodeId;
     final port = playback.danmakuPort();
     final target = port.target;
-    if (!playback.hasVideo || episode == null || target == null) {
+    if (!playback.hasVideo ||
+        episode == null ||
+        episode <= 0 ||
+        target == null) {
       throw const Failure(FailureCode.unavailable,
           'An identified internal video with a danmaku timeline is required.');
     }
@@ -146,8 +149,9 @@ final class NextFeatureOperations implements Capability {
       throw const Failure(FailureCode.unavailable,
           'The server did not acknowledge the comment.');
     }
-    final same = snapshot.sessionId == playback.snapshot().sessionId;
-    final echo = same &&
+    final current = playback.snapshot();
+    final echo = snapshot.sessionId == current.sessionId &&
+        episode == current.episodeId &&
         port.install(target, {
           'id': 'sent:${DateTime.now().microsecondsSinceEpoch}',
           'title': '发送的弹幕',

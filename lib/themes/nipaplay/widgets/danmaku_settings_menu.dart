@@ -14,13 +14,12 @@ import 'blur_dropdown.dart';
 import 'fluent_settings_switch.dart';
 import 'settings_slider.dart';
 import 'package:nipaplay/services/manual_danmaku_matcher.dart';
-import 'package:nipaplay/utils/storage_service.dart';
-import 'package:nipaplay/utils/danmaku_history_sync.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/blur_snackbar.dart';
 import 'package:nipaplay/providers/ui_theme_provider.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/text_input_dialog.dart';
 import 'package:nipaplay/utils/globals.dart' as globals;
 import 'package:file_selector/file_selector.dart';
+import 'package:nipaplay/player_menu/font_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:nipaplay/plugins/danmaku/titan_danmaku_settings.dart';
 import 'package:nipaplay/plugins/models/plugin_danmaku_renderer.dart';
@@ -297,86 +296,22 @@ class _DanmakuSettingsMenuState extends State<DanmakuSettingsMenu> {
   Future<List<String>>? _danmakuFontLibraryFuture;
 
   Future<void> _applyDanmakuFontFromLibrary(
-      VideoPlayerState videoState, String name, List<String> allNames) async {
-    // listSubtitleFonts 返回去掉扩展名的名称；按字体库目录拼回真实文件
-    try {
-      final baseDir = await StorageService.getAppStorageDirectory();
-      final fontsDir = Directory(p.join(baseDir.path, 'subtitle_fonts'));
-      if (await fontsDir.exists()) {
-        await for (final entity in fontsDir.list()) {
-          if (entity is! File) continue;
-          if (p.basenameWithoutExtension(entity.path) == name) {
-            final success =
-                await videoState.importDanmakuFontFile(entity.path);
-            if (!mounted) return;
-            if (success) {
-              BlurSnackBar.show(context, '已应用字体: $name');
-            } else {
-              BlurSnackBar.show(context, '字体加载失败');
-            }
-            return;
-          }
-        }
-      }
-      if (mounted) {
-        BlurSnackBar.show(context, '字体文件不存在，请重新导入');
-      }
-    } catch (e) {
-      debugPrint('应用字体库字体失败: $e');
-    }
+      VideoPlayerState videoState, String name) async {
+    final success = await videoState.applyDanmakuFontFromLibrary(name);
+    if (!mounted) return;
+    BlurSnackBar.show(context, success ? '已应用字体 $name' : '字体加载失败，请重新导入');
   }
 
-  Future<void> _pickDanmakuFontFile(VideoPlayerState videoState) async {
-    final files = await openFiles(
-      acceptedTypeGroups: const [
-        XTypeGroup(
-          label: 'Font',
-          extensions: ['ttf', 'otf', 'ttc', 'otc'],
-          // iOS 上 file_selector 只认 UTI，缺 extended 会弹不出选择器
-          uniformTypeIdentifiers: [
-            'public.truetype-font',
-            'public.opentype-font',
-            'public.font',
-            'public.data',
-            'public.item',
-          ],
-        ),
-      ],
+  Future<void> _pickDanmakuFonts(VideoPlayerState videoState,
+      {bool folder = false}) async {
+    final message = await pickPlayerFonts(
+      folder: folder,
+      danmaku: true,
+      importFiles: videoState.importDanmakuFonts,
     );
-    if (files.isEmpty) return;
-    var count = 0;
-    for (final f in files) {
-      if (await videoState.importDanmakuFontFile(f.path)) count++;
-    }
-    if (!mounted) return;
-    if (count > 0) {
-      BlurSnackBar.show(context, '已应用 $count 个字体文件');
-    } else {
-      BlurSnackBar.show(context, '字体加载失败，请选择有效的字体文件');
-    }
-  }
-
-  Future<void> _pickDanmakuFontFolder(VideoPlayerState videoState) async {
-    // iOS 上 file_selector 的 getDirectoryPath 不受支持，改用多选字体文件兜底
-    if (Platform.isIOS) {
-      await _pickDanmakuFontFile(videoState);
-      return;
-    }
-    final directory = await getDirectoryPath();
-    if (directory == null) return;
-    final dir = Directory(directory);
-    if (!await dir.exists()) return;
-    var count = 0;
-    await for (final entity in dir.list()) {
-      if (entity is! File) continue;
-      final ext = p.extension(entity.path).toLowerCase();
-      if (ext == '.ttf' || ext == '.otf' || ext == '.ttc' || ext == '.otc') {
-        if (await videoState.importDanmakuFontFile(entity.path)) count++;
-      }
-    }
-    if (!mounted) return;
-    BlurSnackBar.show(
-        context, count > 0 ? '从文件夹导入 $count 个字体' : '文件夹中没有可用字体');
+    if (!mounted || message == null) return;
+    setState(() => _danmakuFontLibraryFuture = null);
+    BlurSnackBar.show(context, message);
   }
 
   Future<void> _resetDanmakuFont(VideoPlayerState videoState) async {
@@ -812,7 +747,7 @@ class _DanmakuSettingsMenuState extends State<DanmakuSettingsMenu> {
                 child: BlurButton(
                   text: '选择字体文件夹',
                   icon: Icons.create_new_folder_outlined,
-                  onTap: () => _pickDanmakuFontFolder(videoState),
+                  onTap: () => _pickDanmakuFonts(videoState, folder: true),
                   expandHorizontally: true,
                 ),
               ),
@@ -827,6 +762,7 @@ class _DanmakuSettingsMenuState extends State<DanmakuSettingsMenu> {
               builder: (context, snapshot) {
                 final fonts = snapshot.data ?? const <String>[];
                 if (fonts.isEmpty) return const SizedBox.shrink();
+                final currentFont = p.basenameWithoutExtension(videoState.danmakuFontFilePath);
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -851,11 +787,7 @@ class _DanmakuSettingsMenuState extends State<DanmakuSettingsMenu> {
                                   name,
                                   style: TextStyle(
                                     fontSize: 12,
-                                    color: videoState.danmakuFontFilePath
-                                            .trim()
-                                            .isNotEmpty &&
-                                        videoState.danmakuFontFilePath
-                                            .contains(name)
+                                    color: currentFont == name
                                         ? menuColors.accent
                                         : menuColors.foreground,
                                   ),
@@ -866,17 +798,12 @@ class _DanmakuSettingsMenuState extends State<DanmakuSettingsMenu> {
                                 ),
                                 onPressed: () async {
                                   // 再次点击已应用的字体 = 恢复默认
-                                  final applied = videoState
-                                      .danmakuFontFilePath
-                                      .trim()
-                                      .isNotEmpty &&
-                                      videoState.danmakuFontFilePath
-                                          .contains(name);
+                                  final applied = currentFont == name;
                                   if (applied) {
                                     await _resetDanmakuFont(videoState);
                                   } else {
                                     await _applyDanmakuFontFromLibrary(
-                                        videoState, name, fonts);
+                                        videoState, name);
                                   }
                                 },
                               ),
@@ -896,7 +823,7 @@ class _DanmakuSettingsMenuState extends State<DanmakuSettingsMenu> {
                 child: BlurButton(
                   text: '选择字体文件',
                   icon: Icons.folder_open,
-                  onTap: () => _pickDanmakuFontFile(videoState),
+                  onTap: () => _pickDanmakuFonts(videoState),
                   expandHorizontally: true,
                 ),
               ),
@@ -1170,76 +1097,25 @@ class _DanmakuSettingsMenuState extends State<DanmakuSettingsMenu> {
                       text: '手动匹配弹幕',
                       icon: Icons.search,
                       onTap: () async {
-                        debugPrint('=== 弹幕设置菜单：点击手动匹配弹幕按钮 ===');
-                        print('=== 强制输出：手动匹配弹幕按钮被点击！ ===');
-                        final rootContext =
-                            Navigator.of(context, rootNavigator: true).context;
-                        final uiThemeProvider = Provider.of<UIThemeProvider>(
-                          context,
-                          listen: false,
+                        final isPhone =
+                            context.read<UIThemeProvider>().isPhoneLayout;
+                        final dialogContext = isPhone
+                            ? Navigator.of(context, rootNavigator: true).context
+                            : context;
+                        final closeMenu = isPhone
+                            ? SettingsMenuScope.maybeOf(context)?.requestClose
+                            : null;
+                        await widget.videoState.matchDanmakuManually(
+                          (keyword) async {
+                            if (closeMenu != null) await closeMenu();
+                            if (!dialogContext.mounted) return null;
+                            return ManualDanmakuMatcher.instance
+                                .showManualMatchDialog(
+                              dialogContext,
+                              initialVideoTitle: keyword,
+                            );
+                          },
                         );
-                        if (uiThemeProvider.isPhoneLayout) {
-                          final menuScope = SettingsMenuScope.maybeOf(context);
-                          if (menuScope?.requestClose != null) {
-                            await menuScope!.requestClose!();
-                          }
-                        }
-                        final videoState = widget.videoState;
-                        final initialVideoPath = videoState.currentVideoPath;
-                        final String? initialSearchKeyword = initialVideoPath ==
-                                null
-                            ? null
-                            : (initialVideoPath.startsWith('jellyfin://') ||
-                                    initialVideoPath.startsWith('emby://'))
-                                ? (videoState.animeTitle?.trim().isNotEmpty ==
-                                        true
-                                    ? videoState.animeTitle!.trim()
-                                    : null)
-                                : p.basenameWithoutExtension(initialVideoPath);
-                        final result = await ManualDanmakuMatcher.instance
-                            .showManualMatchDialog(
-                          uiThemeProvider.isPhoneLayout ? rootContext : context,
-                          initialVideoTitle: initialSearchKeyword,
-                        );
-
-                        if (result != null) {
-                          if (videoState.isDisposed ||
-                              videoState.currentVideoPath != initialVideoPath) {
-                            debugPrint('视频已切换或播放器已销毁，取消加载弹幕');
-                            return;
-                          }
-
-                          // 如果用户选择了弹幕，重新加载弹幕
-                          final episodeId =
-                              result['episodeId']?.toString() ?? '';
-                          final animeId = result['animeId']?.toString() ?? '';
-
-                          if (episodeId.isNotEmpty && animeId.isNotEmpty) {
-                            // 调用新的弹幕历史同步方法来更新历史记录
-                            try {
-                              final currentVideoPath =
-                                  videoState.currentVideoPath;
-                              if (currentVideoPath != null) {
-                                await DanmakuHistorySync
-                                    .updateHistoryWithDanmakuInfo(
-                                  videoPath: currentVideoPath,
-                                  episodeId: episodeId,
-                                  animeId: animeId,
-                                  animeTitle: result['animeTitle']?.toString(),
-                                  episodeTitle:
-                                      result['episodeTitle']?.toString(),
-                                );
-
-                                // 立即更新视频播放器状态中的动漫和剧集标题
-                                videoState.setAnimeTitle(
-                                    result['animeTitle']?.toString());
-                                videoState.setEpisodeTitle(
-                                    result['episodeTitle']?.toString());
-                              }
-                            } catch (e) {}
-                            videoState.loadDanmaku(episodeId, animeId);
-                          }
-                        }
                       },
                       expandHorizontally: true,
                     ),

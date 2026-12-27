@@ -64,6 +64,23 @@ void main() {
     await root.delete(recursive: true);
   });
 
+  test('startup shares the first catalogue with home and retries recheck disk',
+      () async {
+    core = createCore();
+    await core.ready;
+    core.startup.register('mesh', 'Mesh', () async {});
+    core.startup.register('scan', 'Scan', () async {});
+    final catalogue = core.uiData.meshLibrary!;
+    final home = catalogue.prepareIndex();
+    await core.startNipa();
+    await Future.wait([home, core.startup.run('library')]);
+    expect(catalogue.builds, 1);
+    expect(catalogue.compositions, 1);
+
+    await core.startup.run('library');
+    expect(catalogue.compositions, 2);
+  });
+
   test('optional startup failures leave the agent endpoint actions usable and retryable', () async {
     core = createCore();
     await core.ready;
