@@ -12,6 +12,8 @@ import 'package:nipaplay/services/bangumi_api_service.dart';
 import 'package:nipaplay/services/quarterly_review_cache.dart';
 import 'package:nipaplay/models/bangumi_model.dart';
 import 'package:nipaplay/models/shared_remote_library.dart';
+import 'package:nipaplay/themes/nipaplay/widgets/shared_remote_file_picker.dart';
+import 'package:nipaplay/services/shared_episode_index.dart';
 import 'package:nipaplay/models/watch_history_model.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/cached_network_image_widget.dart';
 // import 'package:nipaplay/themes/nipaplay/widgets/translation_button.dart'; // Removed
@@ -220,8 +222,21 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
   String? _sharedSourceLabel;
   Future<List<SharedRemoteEpisode>> Function()? _sharedEpisodeLoader;
   PlayableItem Function(SharedRemoteEpisode episode)? _sharedEpisodeBuilder;
-  final Map<int, SharedRemoteEpisode> _sharedEpisodeMap = {};
-  final Map<int, PlayableItem> _sharedPlayableMap = {};
+  SharedEpisodeIndex? _episodeIndex;
+  SharedEpisodeIndex get _sharedIndex {
+    final rows = _detailedAnime?.episodeList ?? const <EpisodeData>[];
+    if (!identical(_episodeIndex?.rows, rows)) {
+      _episodeIndex = SharedEpisodeIndex(rows, _sharedEpisodes,
+          anime: _detailedAnime,
+          playbackPath: (file) => _sharedPlayableFor(file)?.videoPath);
+    }
+    return _episodeIndex!;
+  }
+
+  // 远程库剧集编号不保证与 Bangumi 一致（手动匹配、清除匹配记录后都可能
+  // 缺号），保留原始列表以便按集数回退匹配。
+  final List<SharedRemoteEpisode> _sharedEpisodes = <SharedRemoteEpisode>[];
+  final Map<String, PlayableItem> _sharedPlayableByShareId = {};
   PlaybackDetailContext? _playbackDetailContext;
   final Map<int, PlaybackDetailEpisode> _playbackEpisodeMap = {};
   final Map<int, PlayableItem> _playbackPlayableMap = {};
@@ -315,7 +330,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
 
   // 上次观看的剧集信息
   WatchHistoryItem? _lastWatchedEpisode;
-  bool _isLoadingLastWatched = false;
+  (int, SharedEpisodeIndex)? _lastWatchedRequest;
 
   // 新增：评分到评价文本的映射
   static const Map<int, String> _ratingEvaluationMap = {
@@ -431,22 +446,20 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
     setState(() {
       _isLoadingSharedEpisodes = true;
       _sharedEpisodesError = null;
-      _sharedEpisodeMap.clear();
-      _sharedPlayableMap.clear();
+      _episodeIndex = null;
+      _episodeHistoryFutures.clear();
+      _resolvedEpisodeHistory.clear();
+      _sharedEpisodes.clear();
+      _sharedPlayableByShareId.clear();
     });
     try {
       final episodes = await _sharedEpisodeLoader!.call();
       if (mounted) {
         setState(() {
-          for (final episode in episodes) {
-            final episodeId = episode.episodeId;
-            if (episodeId == null) continue;
-            _sharedEpisodeMap[episodeId] = episode;
-            final playableItem = _sharedEpisodeBuilder!
-                .call(episode)
-                .withMediaLibraryScope(_mediaLibraryScope);
-            _sharedPlayableMap[episodeId] = playableItem;
-          }
+          _sharedEpisodes.addAll(episodes);
+          _episodeIndex = null;
+          _episodeHistoryFutures.clear();
+          _resolvedEpisodeHistory.clear();
           _isLoadingSharedEpisodes = false;
         });
       }
@@ -455,8 +468,11 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
         setState(() {
           _sharedEpisodesError = e.toString();
           _isLoadingSharedEpisodes = false;
-          _sharedEpisodeMap.clear();
-          _sharedPlayableMap.clear();
+          _episodeIndex = null;
+          _episodeHistoryFutures.clear();
+          _resolvedEpisodeHistory.clear();
+          _sharedEpisodes.clear();
+          _sharedPlayableByShareId.clear();
         });
       }
     }
@@ -1957,6 +1973,28 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
     );
   }
 
+  Widget _otherSharedFiles() => SharedRemoteFilePicker(
+        files: _sharedIndex.unassigned,
+        onSelected: (file) async {
+          try {
+            final playable = _sharedEpisodeBuilder!(file)
+                .withMediaLibraryScope(_mediaLibraryScope);
+            if (!(_mediaLibraryScope?.containsPath(playable.videoPath) ??
+                true)) {
+              _showBlurSnackBar(context, '文件不属于当前媒体库');
+              return;
+            }
+            if (await PlaybackService()
+                    .play(playable, episodeFileSelectionHandled: true) &&
+                mounted) {
+              _dismissDetailIfNeeded();
+            }
+          } on Exception {
+            if (mounted) _showBlurSnackBar(context, '无法打开该共享文件');
+          }
+        },
+      );
+
   Widget _buildEpisodesListView(BangumiAnime anime) {
     final bool isDark = Theme.of(context).brightness == Brightness.dark;
     final Color textColor = isDark ? Colors.white : Colors.black87;
@@ -1972,7 +2010,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
         isDark ? Colors.green : const Color(0xFF2E7D32);
 
     final bool hasSharedEpisodes =
-        _sharedEpisodeBuilder != null && _sharedEpisodeMap.isNotEmpty;
+        _sharedEpisodeBuilder != null && _sharedEpisodes.isNotEmpty;
     final bool hasPlaybackEpisodes =
         _playbackDetailContext != null && _playbackEpisodeMap.isNotEmpty;
 
@@ -2053,6 +2091,9 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
     }
 
     if (anime.episodeList == null || anime.episodeList!.isEmpty) {
+      if (_sharedIndex.unassigned.isNotEmpty) {
+        return Center(child: _otherSharedFiles());
+      }
       return Center(
         child: Text(
           '暂无剧集信息',
@@ -2067,6 +2108,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
         _isEpisodeListReversed ? episodes.reversed.toList() : episodes;
     return Column(
       children: [
+        if (_sharedIndex.unassigned.isNotEmpty) _otherSharedFiles(),
         Padding(
           padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
           child: Row(
@@ -2093,13 +2135,10 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
                     ),
                   );
                 }
-                final episodeId = lastWatched.episodeId;
-                if (episodeId != null) {
-                  // 查找对应的剧集
-                  final episode = episodes.firstWhere(
-                    (ep) => ep.id == episodeId,
-                    orElse: () => episodes.first,
-                  );
+                final lastIndex = episodes.indexWhere(
+                    (ep) => _sharedIndex.matchesHistory(ep.id, lastWatched));
+                if (lastIndex >= 0) {
+                  final episode = episodes[lastIndex];
                   // 提取标题的第一个词作为剧集标识
                   final title = episode.title;
                   final parts = title.split(' ');
@@ -2211,9 +2250,9 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
                     ? _playbackPlayableMap[episode.id]
                     : null;
                 final sharedEpisode =
-                    hasSharedEpisodes ? _sharedEpisodeMap[episode.id] : null;
+                    hasSharedEpisodes ? _resolveSharedEpisode(episode) : null;
                 final sharedPlayable = sharedEpisode != null
-                    ? _sharedPlayableMap[episode.id]
+                    ? _sharedPlayableFor(sharedEpisode)
                     : null;
                 final sourcePlayable = playbackPlayable ?? sharedPlayable;
                 final bool sourcePlayableAvailable =
@@ -2226,24 +2265,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
                 final sourceAvailabilityLabel = playbackEpisode != null
                     ? _playbackDetailContext!.sourceLabel
                     : '共享媒体';
-                final historyFuture = _episodeHistoryFutures.putIfAbsent(
-                  episode.id,
-                  () {
-                    final sourceHistory = playbackEpisode?.historyItem;
-                    if (sourceHistory != null) {
-                      return Future<WatchHistoryItem?>.value(sourceHistory);
-                    }
-                    if (_mediaLibraryScope != null) {
-                      return WatchHistoryManager.getMatchedItemsForEpisode(
-                              anime.id, episode.id)
-                          .then((items) => items
-                              .where(_mediaLibraryScope!.contains)
-                              .firstOrNull);
-                    }
-                    return WatchHistoryManager.getHistoryItemByEpisode(
-                        anime.id, episode.id);
-                  },
-                );
+                final historyFuture = _historyForEpisode(anime, episode);
 
                 return FutureBuilder<WatchHistoryItem?>(
                   future: historyFuture,
@@ -2560,9 +2582,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
         AppDisplaySurfaceScope.of(context) != AppDisplaySurface.phone;
 
     // 加载上次观看记录
-    if (anime.id > 0 && _lastWatchedEpisode == null && !_isLoadingLastWatched) {
-      _loadLastWatchedEpisode(anime.id);
-    }
+    _loadLastWatchedEpisode(anime);
 
     return NipaplayAnimeDetailLayout(
       title: displayTitle,
@@ -2658,7 +2678,8 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
           anime, artwork.reference);
       if (!mounted || requestId != _immersiveBackdropRequestId) return;
       setState(() => _immersiveEpisodeStills = stills.map((id, url) => MapEntry(
-          id, kIsWeb ? WebRemoteAccessService.imageProxyUrl(url) ?? url : url)));
+          id,
+          kIsWeb ? WebRemoteAccessService.imageProxyUrl(url) ?? url : url)));
     }
   }
 
@@ -2733,8 +2754,26 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
     return '${duration.inMinutes}:$secs';
   }
 
+  SharedRemoteEpisode? _resolveSharedEpisode(EpisodeData episode) =>
+      _sharedIndex[episode.id];
+
+  PlayableItem? _sharedPlayableFor(SharedRemoteEpisode? episode) {
+    if (episode == null) return null;
+    final builder = _sharedEpisodeBuilder;
+    if (builder == null) return null;
+    try {
+      return _sharedPlayableByShareId.putIfAbsent(
+        episode.shareId,
+        () => builder(episode).withMediaLibraryScope(_mediaLibraryScope),
+      );
+    } on Exception {
+      return null;
+    }
+  }
+
   PlayableItem? _sourcePlayableForEpisode(EpisodeData episode) {
-    return _playbackPlayableMap[episode.id] ?? _sharedPlayableMap[episode.id];
+    return _playbackPlayableMap[episode.id] ??
+        _sharedPlayableFor(_resolveSharedEpisode(episode));
   }
 
   bool _sourcePlayableAvailableForEpisode(EpisodeData episode) {
@@ -2742,15 +2781,15 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
     if (playbackEpisode != null && _playbackPlayableMap[episode.id] != null) {
       return true;
     }
-    final sharedEpisode = _sharedEpisodeMap[episode.id];
+    final sharedEpisode = _resolveSharedEpisode(episode);
     return sharedEpisode != null &&
         sharedEpisode.fileExists &&
-        _sharedPlayableMap[episode.id] != null;
+        _sharedPlayableFor(sharedEpisode) != null;
   }
 
   double? _sourceProgressForEpisode(EpisodeData episode) {
     return _playbackEpisodeMap[episode.id]?.progress ??
-        _sharedEpisodeMap[episode.id]?.progress;
+        _resolveSharedEpisode(episode)?.progress;
   }
 
   Future<WatchHistoryItem?> _historyForEpisode(
@@ -2758,16 +2797,13 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
     EpisodeData episode,
   ) {
     return _episodeHistoryFutures.putIfAbsent(episode.id, () async {
+      final index = _sharedIndex;
       final sourceHistory = _playbackEpisodeMap[episode.id]?.historyItem;
-      final WatchHistoryItem? result = sourceHistory ??
-          (_mediaLibraryScope == null
-              ? await WatchHistoryManager.getHistoryItemByEpisode(
-                  anime.id, episode.id)
-              : (await WatchHistoryManager.getMatchedItemsForEpisode(
-                      anime.id, episode.id))
-                  .where(_mediaLibraryScope!.contains)
-                  .firstOrNull);
-      _resolvedEpisodeHistory[episode.id] = result;
+      final result = sourceHistory ??
+          await index.historyFor(anime.id, episode.id, _mediaLibraryScope);
+      if (identical(index, _episodeIndex)) {
+        _resolvedEpisodeHistory[episode.id] = result;
+      }
       return result;
     });
   }
@@ -2819,8 +2855,8 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
       );
     }
 
-    final lastIndex =
-        episodes.indexWhere((episode) => episode.id == lastWatched.episodeId);
+    final lastIndex = episodes.indexWhere(
+        (episode) => _sharedIndex.matchesHistory(episode.id, lastWatched));
     if (lastIndex < 0) {
       return (
         episode: episodes.first,
@@ -3123,6 +3159,8 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
       if (!mounted) return;
       setState(() {
         _detailedAnime = _mergePlaybackDetail(updated);
+        _episodeHistoryFutures.clear();
+        _resolvedEpisodeHistory.clear();
       });
       await _resolveImmersiveBackdrop();
       if (!mounted) return;
@@ -3155,9 +3193,8 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
 
   Widget _buildImmersiveActions(BangumiAnime anime) {
     final episodes = anime.episodeList ?? const <EpisodeData>[];
-    final resolved = episodes.isEmpty
-        ? null
-        : _resolveImmersivePrimary(episodes);
+    final resolved =
+        episodes.isEmpty ? null : _resolveImmersivePrimary(episodes);
     final moreItems = [
       DropdownMenuItemData<_ImmersiveMoreAction>(
         title: '修改背景图',
@@ -3189,13 +3226,13 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
           emphasis: MediaDetailActionEmphasis.primary,
           onPressed: () => _playImmersivePrimary(anime),
         ),
+        if (_sharedIndex.unassigned.isNotEmpty) _otherSharedFiles(),
         AdaptiveMediaDetailActionGroup(
           nativeActions: [
             AppleNativeMediaAction(
               label: _isFavorited ? '取消收藏' : '收藏',
               symbol: _isFavorited ? 'heart.fill' : 'heart',
-              onPressed:
-                  DandanplayService.isLoggedIn &&
+              onPressed: DandanplayService.isLoggedIn &&
                       anime.id > 0 &&
                       !_isTogglingFavorite
                   ? _toggleFavorite
@@ -3210,9 +3247,8 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
             AppleNativeMediaAction(
               label: '编辑 Bangumi 评分',
               symbol: 'square.and.pencil',
-              onPressed: BangumiApiService.isLoggedIn
-                  ? _showRatingDialog
-                  : null,
+              onPressed:
+                  BangumiApiService.isLoggedIn ? _showRatingDialog : null,
             ),
             AppleNativeMediaAction(
               label: '更多',
@@ -3233,8 +3269,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
                 label: _isFavorited ? '取消收藏' : '收藏',
                 iconOnly: true,
                 grouped: true,
-                onPressed:
-                    DandanplayService.isLoggedIn &&
+                onPressed: DandanplayService.isLoggedIn &&
                         anime.id > 0 &&
                         !_isTogglingFavorite
                     ? _toggleFavorite
@@ -3258,9 +3293,8 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
                 label: '编辑 Bangumi 评分',
                 iconOnly: true,
                 grouped: true,
-                onPressed: BangumiApiService.isLoggedIn
-                    ? _showRatingDialog
-                    : null,
+                onPressed:
+                    BangumiApiService.isLoggedIn ? _showRatingDialog : null,
               ),
             ),
             BlurDropdown<_ImmersiveMoreAction>(
@@ -3343,7 +3377,8 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
               // duration 单位为毫秒，格式化前换算为秒。
               durationLabel:
                   duration > 0 ? _formatPlaybackTime(duration ~/ 1000) : null,
-              isCurrent: _lastWatchedEpisode?.episodeId == episode.id,
+              isCurrent: _lastWatchedEpisode != null &&
+                  _sharedIndex.matchesHistory(episode.id, _lastWatchedEpisode!),
               isCompleted: progress >= _kFinishedWatchThreshold ||
                   _dandanplayWatchStatus[episode.id] == true,
               isUnavailable:
@@ -3504,9 +3539,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
     final displaySubtitle = _buildImmersiveSubtitle(anime);
     final summary = _immersiveSummary(anime);
 
-    if (anime.id > 0 && _lastWatchedEpisode == null && !_isLoadingLastWatched) {
-      _loadLastWatchedEpisode(anime.id);
-    }
+    _loadLastWatchedEpisode(anime);
 
     return ImmersiveAnimeDetailScaffold(
       title: displayTitle.isNotEmpty ? displayTitle : anime.name,
@@ -3809,36 +3842,28 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
   }
 
   // 加载上次观看的剧集
-  Future<void> _loadLastWatchedEpisode(int animeId) async {
-    if (_isLoadingLastWatched) return;
-
-    setState(() {
-      _isLoadingLastWatched = true;
-    });
-
+  Future<void> _loadLastWatchedEpisode(BangumiAnime anime) async {
+    if (anime.id <= 0 || _isLoadingSharedEpisodes) return;
+    final index = _sharedIndex;
+    final request = (anime.id, index);
+    if (_lastWatchedRequest == request) return;
+    _lastWatchedRequest = request;
     try {
-      final historyItems =
-          await WatchHistoryManager.getHistoryItemsByAnimeId(animeId);
-      // 过滤掉仅由媒体库扫描/文件匹配生成、没有任何实际播放痕迹的记录，
-      // 避免未看过的番剧把“上次观看”错标为某个文件（如最后一话）。
-      final watchedItems = historyItems
-          .where((item) =>
-              (_mediaLibraryScope?.contains(item) ?? true) &&
-              (item.lastPosition > 0 || item.watchProgress > 0))
-          .toList();
-      if (watchedItems.isNotEmpty) {
-        // 按最后观看时间排序，取最近的一个
-        watchedItems.sort((a, b) => b.lastWatchTime.compareTo(a.lastWatchTime));
-        setState(() {
-          _lastWatchedEpisode = watchedItems.first;
-        });
+      final items =
+          await WatchHistoryManager.getHistoryItemsByAnimeId(anime.id);
+      if (!mounted || !identical(index, _episodeIndex)) return;
+      final latest = await index.latestWatched(
+          anime.id, items, _mediaLibraryScope,
+          lookup: (row) => _historyForEpisode(anime, row));
+      if (!mounted ||
+          _lastWatchedRequest != request ||
+          !identical(index, _episodeIndex)) {
+        return;
       }
+      setState(() => _lastWatchedEpisode = latest);
     } catch (e) {
+      if (_lastWatchedRequest == request) _lastWatchedRequest = null;
       debugPrint('[番剧详情] 获取上次观看记录失败: $e');
-    } finally {
-      setState(() {
-        _isLoadingLastWatched = false;
-      });
     }
   }
 

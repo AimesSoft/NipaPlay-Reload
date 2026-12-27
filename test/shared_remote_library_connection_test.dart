@@ -1,3 +1,4 @@
+import 'package:nipaplay/models/playable_item.dart';
 import 'dart:async';
 import 'dart:convert';
 
@@ -6,6 +7,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:nipaplay/models/shared_remote_library.dart';
+import 'package:nipaplay/models/media_library_scope.dart';
+import 'package:nipaplay/models/bangumi_model.dart';
+import 'package:nipaplay/services/shared_episode_index.dart';
+import 'package:nipaplay/services/episode_file_selection_service.dart';
 import 'package:nipaplay/providers/shared_remote_library_provider.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -63,6 +68,70 @@ Future<SharedRemoteLibraryProvider> _createProvider(
 }
 
 void main() {
+  testWidgets(
+      'an unnumbered stream uses the resolved URL for playback and history',
+      (tester) async {
+    final provider = await _createProvider(tester, (_) => _libraryResponse());
+    final summary = SharedRemoteAnimeSummary(
+        animeId: 61,
+        name: 'Show',
+        nameCn: null,
+        summary: null,
+        imageUrl: null,
+        lastWatchTime: DateTime(2026),
+        episodeCount: 1,
+        hasMissingFiles: false);
+    final file = SharedRemoteEpisode(
+        shareId: 'a',
+        title: '第3话',
+        fileName: 'EP03.mkv',
+        streamPath: '/api/media/local/share/episodes/a/stream',
+        fileExists: true,
+        animeId: 61);
+    const scope = MediaLibraryScope(MediaLibraryScopeKind.sharedRemote,
+        hostOrigin: _macUrl);
+    final request = provider
+        .buildPlayableItem(anime: summary, episode: file)
+        .withMediaLibraryScope(scope);
+    expect(request.episodeId, isNull);
+    expect(request.videoPath, '$_macUrl${file.streamPath}');
+    final service = EpisodeFileSelectionService(
+        loadHistory: (_) async => null, loadMatches: (_, __) async => []);
+    expect(
+        await service.resolve(request,
+            choose: (_, __) async => fail('one file')),
+        same(request));
+    final watched = request.historyItem!..watchProgress = 0.5;
+    final index = SharedEpisodeIndex([EpisodeData(id: 3, title: '第3集')], [file],
+        playbackPath: (remote) => provider
+            .buildPlayableItem(anime: summary, episode: remote)
+            .videoPath,
+        loadByPath: (path) async => path == request.videoPath ? watched : null);
+    expect((await index.historyFor(61, 3, scope))?.watchProgress, 0.5);
+    expect(index.matchesHistory(3, watched), isTrue);
+    // The database's anime query excludes this null-ID row.
+    expect(await index.latestWatched(61, [], scope), same(watched));
+    final earlier = watched.copyWith(
+        episodeId: 7,
+        lastWatchTime: watched.lastWatchTime.subtract(const Duration(days: 1)));
+    expect(await index.latestWatched(61, [earlier], scope), same(watched));
+    expect(
+        await index.latestWatched(
+            61,
+            [],
+            const MediaLibraryScope(MediaLibraryScopeKind.sharedRemote,
+                hostOrigin: _otherUrl)),
+        isNull);
+
+    expect(
+        await index.historyFor(
+            61,
+            3,
+            const MediaLibraryScope(MediaLibraryScopeKind.sharedRemote,
+                hostOrigin: _otherUrl)),
+        isNull);
+  });
+
   testWidgets(
       'reselecting the active host immediately retries a closed response',
       (tester) async {

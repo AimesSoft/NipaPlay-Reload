@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nipaplay/models/episode_file_candidate.dart';
+import 'package:nipaplay/models/media_library_scope.dart';
 import 'package:nipaplay/models/media_server_playback.dart';
 import 'package:nipaplay/models/playable_item.dart';
 import 'package:nipaplay/models/playback_detail_context.dart';
@@ -230,6 +231,127 @@ void main() {
             fail('unidentified files must not open a chooser');
           }),
           same(unknown));
+    });
+  });
+
+  group('remote library playback', () {
+    const streamUrl =
+        'http://192.168.3.39:30000/api/v1/stream/E7D20B3DBBAFD82F7486583258EC396B';
+    const scope = MediaLibraryScope(MediaLibraryScopeKind.dandanplay);
+
+    test(
+        'a stale TMDB-matched record for the same stream does not hide the '
+        'authoritative remote item', () async {
+      // The iPad case: the same file already has a TMDB-matched history row
+      // (animeId 208831900) from the local library, while the dandanplay
+      // remote item requests 16687/166870001. The stale row used to make the
+      // resolver report "no file in the current library".
+      final stale =
+          _history(streamUrl, animeId: 208831900, episodeId: 2088319010029)
+            ..animeName = '罗小黑战记';
+      final remote = _history(streamUrl, animeId: 16687, episodeId: 166870001)
+        ..animeName = '罗小黑战记 众生之门篇';
+      final service = EpisodeFileSelectionService(
+        loadMatches: (animeId, episodeId) async => [stale]
+            .where(
+                (row) => row.animeId == animeId && row.episodeId == episodeId)
+            .toList(),
+        loadHistory: (path) async => path == streamUrl ? stale : null,
+        clearMatch: (_) async => true,
+      );
+      final requested = PlayableItem(
+        mediaLibraryScope: scope,
+        videoPath: streamUrl,
+        animeId: 16687,
+        episodeId: 166870001,
+        historyItem: remote,
+      );
+
+      var unavailable = false;
+      final result = await service.resolve(
+        requested,
+        onUnavailable: () => unavailable = true,
+        choose: (_, __) async {
+          fail('the remote item is authoritative for its own URL');
+        },
+      );
+
+      expect(unavailable, isFalse);
+      expect(result, same(requested));
+    });
+
+    test('clearing a local match does not suppress a fresh remote listing',
+        () async {
+      final remote = _history(streamUrl);
+      final cleared = _history(streamUrl)..animeName = '';
+      final service = EpisodeFileSelectionService(
+        loadMatches: (_, __) async => [],
+        loadHistory: (_) async => cleared,
+      );
+      final request = PlayableItem(
+          mediaLibraryScope: scope,
+          videoPath: streamUrl,
+          animeId: 10,
+          episodeId: 100,
+          historyItem: remote);
+      expect(
+          await service.resolve(request,
+              choose: (_, __) async => fail('single file')),
+          same(request));
+    });
+
+    test('unlink excludes a stale dialog result until the next remote visit',
+        () async {
+      final remote = _history(streamUrl);
+      final other = _history(streamUrl.replaceFirst('E7D', 'A7D'));
+      final service = EpisodeFileSelectionService(
+        loadMatches: (_, __) async => [other],
+        loadHistory: (_) async => null,
+        clearMatch: (_) async => fail('no local match to remove'),
+      );
+      final request = PlayableItem(
+          mediaLibraryScope: scope,
+          videoPath: streamUrl,
+          animeId: 10,
+          episodeId: 100,
+          historyItem: remote);
+      final stale =
+          await service.resolve(request, choose: (items, unmatch) async {
+        final file =
+            items.singleWhere((item) => item.history.filePath == streamUrl);
+        expect(await unmatch(file), isTrue);
+        return file;
+      });
+      expect(stale, isNull);
+      final fresh = await service.resolve(request,
+          choose: (items, _) async =>
+              items.singleWhere((item) => item.history.filePath == streamUrl));
+      expect(fresh?.videoPath, streamUrl);
+    });
+
+    test('a matching stored record still wins over the supplied remote item',
+        () async {
+      final stored = _history(streamUrl, animeId: 16687, episodeId: 166870001)
+        ..animeName = '罗小黑战记 众生之门篇';
+      final service = EpisodeFileSelectionService(
+        loadMatches: (animeId, episodeId) async =>
+            animeId == 16687 && episodeId == 166870001 ? [stored] : const [],
+        loadHistory: (path) async => path == streamUrl ? stored : null,
+        clearMatch: (_) async => true,
+      );
+      final requested = PlayableItem(
+        mediaLibraryScope: scope,
+        videoPath: streamUrl,
+        animeId: 16687,
+        episodeId: 166870001,
+        historyItem: stored,
+      );
+
+      final result = await service.resolve(requested, choose: (_, __) async {
+        fail('a single stored match must not open a chooser');
+      });
+
+      expect(result, same(requested));
     });
   });
 }

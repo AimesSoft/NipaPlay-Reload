@@ -771,13 +771,6 @@ class _DandanplayRemoteLibraryViewState
       return null;
     }
 
-    final resolvedEpisodeId = episode.episodeId ??
-        (episode.entryId.isNotEmpty
-            ? episode.entryId.hashCode
-            : (episode.hash.isNotEmpty
-                ? episode.hash.hashCode
-                : episode.name.hashCode));
-
     final shareKey = episode.entryId.isNotEmpty
         ? episode.entryId
         : (episode.hash.isNotEmpty ? episode.hash : episode.path);
@@ -790,7 +783,7 @@ class _DandanplayRemoteLibraryViewState
       streamPath: streamUrl,
       fileExists: true,
       animeId: episode.animeId,
-      episodeId: resolvedEpisodeId,
+      episodeId: episode.episodeId,
       duration: episode.duration,
       lastPosition: 0,
       progress: 0,

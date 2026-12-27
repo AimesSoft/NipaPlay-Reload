@@ -453,12 +453,6 @@ class PlaybackSourceService {
       entryId: episode.entryId.isNotEmpty ? episode.entryId : null,
     );
     if (streamUrl == null || streamUrl.isEmpty) return null;
-    final resolvedEpisodeId = episode.episodeId ??
-        (episode.entryId.isNotEmpty
-            ? episode.entryId.hashCode
-            : (episode.hash.isNotEmpty
-                ? episode.hash.hashCode
-                : episode.name.hashCode));
     final title = _firstNonEmpty(<String?>[
       episode.episodeTitle,
       episode.name,
@@ -470,7 +464,7 @@ class PlaybackSourceService {
         episode.name,
       ])!,
       episodeTitle: title,
-      episodeId: resolvedEpisodeId,
+      episodeId: episode.episodeId,
       animeId: episode.animeId,
       watchProgress: 0,
       lastPosition: 0,
@@ -485,7 +479,7 @@ class PlaybackSourceService {
       title: title,
       subtitle: episode.animeTitle,
       animeId: episode.animeId,
-      episodeId: resolvedEpisodeId,
+      episodeId: episode.episodeId,
       historyItem: history,
       actualPlayUrl: streamUrl,
       mediaKey: MediaIdentityResolver.forPath(streamUrl),
