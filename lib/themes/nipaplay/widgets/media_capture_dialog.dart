@@ -1,7 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:adaptive_platform_ui/adaptive_platform_ui.dart' show PlatformInfo;
+import 'package:adaptive_platform_ui/adaptive_platform_ui.dart'
+    show PlatformInfo;
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -78,11 +79,28 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
   final ScrollController _imageControlsScrollController = ScrollController();
   late double _startMillis;
   late double _endMillis;
-  late double _maximumMillis;
+  late final String? _sourceAtOpen;
+  late final double _maximumMillis;
   late final ValueNotifier<(double, double)> _timeRange;
   final _framesPerSecond = ValueNotifier<int>(15);
   final _quality = ValueNotifier<GifExportQuality>(GifExportQuality.normal);
   String? _previewPath;
+  Record? _previewSettings;
+
+  Record get _currentSettings => (
+        widget.videoState.currentResolvedMediaSource,
+        _parseTimeParts(true),
+        _parseTimeParts(false),
+        _widthController.text,
+        _heightController.text,
+        _framesPerSecond.value,
+        _quality.value,
+      );
+
+  String? get _currentPreview =>
+      _previewSettings == _currentSettings && _validateSource() == null
+          ? _previewPath
+          : null;
   Uint8List? _imagePreviewBytes;
   bool _includeDanmaku = true;
   bool _includeSubtitles = true;
@@ -94,11 +112,11 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
   void initState() {
     super.initState();
     _tabController = TabController(length: 2, vsync: this);
+    _sourceAtOpen = widget.videoState.currentResolvedMediaSource;
     final duration = widget.videoState.duration.inMilliseconds;
-    _maximumMillis = duration > 0 ? duration.toDouble() : 1.0;
-    _startMillis = widget.videoState.position.inMilliseconds
-        .clamp(0, _maximumMillis.toInt())
-        .toDouble();
+    // The form represents tenths, so labels and validation must agree at EOF.
+    _maximumMillis = duration > 0 ? _floorToTenth(duration) : 0.0;
+    _startMillis = _currentTime;
     _endMillis = (_startMillis + 5000).clamp(0, _maximumMillis).toDouble();
     if (_endMillis <= _startMillis) {
       _startMillis = (_maximumMillis - 5000).clamp(0, _maximumMillis);
@@ -201,6 +219,12 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
   static const int _minuteMillis = 60 * 1000;
   static const int _secondMillis = 1000;
   static const int _tenthMillis = 100;
+  static double _floorToTenth(int value) =>
+      (value ~/ _tenthMillis * _tenthMillis).toDouble();
+  double get _currentTime =>
+      _floorToTenth(widget.videoState.position.inMilliseconds)
+          .clamp(0.0, _maximumMillis)
+          .toDouble();
 
   (int, int, int) _timeParts(double milliseconds) {
     final totalTenths =
@@ -221,17 +245,33 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
     final clamped = milliseconds.clamp(0, _maximumMillis).toDouble();
     final (minutes, seconds, tenths) = _timeParts(clamped);
     final controllers = start ? _startTimeControllers : _endTimeControllers;
-    controllers[0].text = minutes.toString().padLeft(2, '0');
-    controllers[1].text = seconds.toString().padLeft(2, '0');
-    controllers[2].text = tenths.toString();
+    final parts = [
+      minutes.toString().padLeft(2, '0'),
+      seconds.toString().padLeft(2, '0'),
+      tenths.toString(),
+    ];
+    for (var i = 0; i < parts.length; i++) {
+      controllers[i].value = TextEditingValue(
+        text: parts[i],
+        selection: TextSelection.collapsed(offset: parts[i].length),
+      );
+    }
   }
 
   /// Reads the minutes / seconds / tenths boxes as one millisecond value.
   double? _parseTimeParts(bool start) {
     final controllers = start ? _startTimeControllers : _endTimeControllers;
-    final minutes = int.tryParse(controllers[0].text.trim());
-    final seconds = int.tryParse(controllers[1].text.trim());
-    final tenths = int.tryParse(controllers[2].text.trim());
+    // An empty segment represents the zero shown by its hint. Keep an
+    // entirely empty row invalid until the user supplies a new time.
+    if (controllers.every((field) => field.text.isEmpty)) return null;
+    int? part(int index) {
+      final text = controllers[index].text.trim();
+      return text.isEmpty ? 0 : int.tryParse(text);
+    }
+
+    final minutes = part(0);
+    final seconds = part(1);
+    final tenths = part(2);
     if (minutes == null || seconds == null || tenths == null) return null;
     if (minutes < 0 || seconds < 0 || tenths < 0) return null;
     return (minutes * _minuteMillis +
@@ -246,29 +286,41 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
         '${seconds.toString().padLeft(2, '0')}.$tenths';
   }
 
+  void _publishTimeRange() {
+    final valid =
+        _parseTimeParts(true) != null && _parseTimeParts(false) != null;
+    _timeRange.value = valid ? (_startMillis, _endMillis) : (0.0, 0.0);
+  }
+
   void _handleTimeFieldsChanged({required bool start}) {
     final parsed = _parseTimeParts(start);
-    if (parsed == null) return;
+    if (parsed == null) {
+      _publishTimeRange();
+      return;
+    }
     if (start) {
       _startMillis = parsed;
     } else {
       _endMillis = parsed;
     }
     // Editing text only changes these two labels, not the preview or form tree.
-    _timeRange.value = (_startMillis, _endMillis);
+    _publishTimeRange();
   }
 
   void _normalizeTimeFields({required bool start}) {
-    final stored = start ? _startMillis : _endMillis;
     final parsed = _parseTimeParts(start);
-    final value = (parsed ?? stored).clamp(0, _maximumMillis).toDouble();
+    if (parsed == null) {
+      _publishTimeRange();
+      return;
+    }
+    final value = parsed.clamp(0, _maximumMillis).toDouble();
     if (start) {
       _startMillis = value;
     } else {
       _endMillis = value;
     }
     _writeTimeControllers(start, value);
-    _timeRange.value = (_startMillis, _endMillis);
+    _publishTimeRange();
   }
 
   void _stepTimeSegment({
@@ -276,22 +328,20 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
     required int segment,
     required int delta,
   }) {
-    final current =
-        _parseTimeParts(start) ?? (start ? _startMillis : _endMillis);
+    final current = _parseTimeParts(start) ?? 0.0;
     final step = switch (segment) {
       0 => _minuteMillis,
       1 => _secondMillis,
       _ => _tenthMillis,
     };
-    final next =
-        (current + delta * step).clamp(0, _maximumMillis).toDouble();
+    final next = (current + delta * step).clamp(0, _maximumMillis).toDouble();
     if (start) {
       _startMillis = next;
     } else {
       _endMillis = next;
     }
     _writeTimeControllers(start, next);
-    _timeRange.value = (_startMillis, _endMillis);
+    _publishTimeRange();
   }
 
   TextInputType _numericFieldKeyboardType() {
@@ -329,10 +379,11 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
   }
 
   void _fillCurrentTime() {
-    final current = widget.videoState.position.inMilliseconds
-        .clamp(0, _maximumMillis.toInt())
-        .toDouble();
-    final previousDuration = (_endMillis - _startMillis).clamp(500, 30000);
+    final current = _currentTime;
+    final complete =
+        _parseTimeParts(true) != null && _parseTimeParts(false) != null;
+    final previousDuration =
+        (complete ? _endMillis - _startMillis : 5000.0).clamp(500, 30000);
     _startMillis = current;
     _endMillis = (current + previousDuration).clamp(0, _maximumMillis);
     if (_endMillis <= _startMillis) {
@@ -341,7 +392,7 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
     }
     _writeTimeControllers(true, _startMillis);
     _writeTimeControllers(false, _endMillis);
-    _timeRange.value = (_startMillis, _endMillis);
+    _publishTimeRange();
   }
 
   String? _validateSource() {
@@ -352,6 +403,7 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
     if (source == null || source.trim().isEmpty) {
       return '没有可导出的媒体地址。';
     }
+    if (source != _sourceAtOpen) return '媒体已切换，请重新打开截取窗口。';
     final start = _parseTimeParts(true);
     final end = _parseTimeParts(false);
     if (start == null || end == null) return '请输入有效的开始和结束时间。';
@@ -413,14 +465,23 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
       directory.path,
       'nipaplay_gif_preview_${DateTime.now().microsecondsSinceEpoch}.gif',
     );
+    if (!mounted) return null;
+    final settings = _currentSettings;
     final result = await _exportTo(outputPath, '正在生成预览…');
     if (result == null || !mounted) return null;
     final previous = _previewPath;
-    setState(() => _previewPath = result.outputPath);
+    setState(() {
+      _previewPath = result.outputPath;
+      _previewSettings = settings;
+    });
     if (previous != null && previous != result.outputPath) {
       unawaited(File(previous).delete().catchError((_) => File(previous)));
     }
-    return result.outputPath;
+    final current = _currentPreview;
+    if (current == null) {
+      BlurSnackBar.show(context, '媒体或导出参数已变化，请重试');
+    }
+    return current;
   }
 
   Future<void> _copyPreview() async {
@@ -442,7 +503,7 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
       if (mounted) BlurSnackBar.show(context, 'GIF 文件地址已复制到剪贴板');
       return;
     }
-    final path = _previewPath ?? await _refreshPreview();
+    final path = _currentPreview ?? await _refreshPreview();
     if (path == null || !mounted) return;
     await Clipboard.setData(ClipboardData(text: Uri.file(path).toString()));
     if (mounted) BlurSnackBar.show(context, 'GIF 文件地址已复制到剪贴板');
@@ -453,7 +514,7 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
   /// 预览文件位于系统临时目录且随弹窗关闭被删除，直接写入剪贴板会失效；
   /// 这里只做一次文件复制，避免重复执行昂贵的 GIF 编码。
   Future<String?> _persistPreviewForClipboard() async {
-    var source = _previewPath;
+    var source = _currentPreview;
     if (source == null) {
       source = await _refreshPreview();
       if (source == null) return null;
@@ -1161,6 +1222,8 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
         ),
         const SizedBox(height: 4),
         Focus(
+          canRequestFocus: false,
+          skipTraversal: true,
           onFocusChange: (hasFocus) {
             if (!hasFocus) _normalizeTimeFields(start: start);
           },
@@ -1259,7 +1322,8 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
                     required int currentLength,
                     required bool isFocused,
                     required int? maxLength,
-                  }) => null,
+                  }) =>
+                      null,
                   inputFormatters: [
                     FilteringTextInputFormatter.digitsOnly,
                     LengthLimitingTextInputFormatter(maxLength),
@@ -1293,10 +1357,10 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
                             onPressed: _isWorking
                                 ? null
                                 : () => _stepTimeSegment(
-                                    start: start,
-                                    segment: segment,
-                                    delta: 1,
-                                  ),
+                                      start: start,
+                                      segment: segment,
+                                      delta: 1,
+                                    ),
                           ),
                           _timeStepButton(
                             icon: Icons.arrow_drop_down_rounded,
@@ -1304,10 +1368,10 @@ class _MediaCaptureDialogContentState extends State<MediaCaptureDialogContent>
                             onPressed: _isWorking
                                 ? null
                                 : () => _stepTimeSegment(
-                                    start: start,
-                                    segment: segment,
-                                    delta: -1,
-                                  ),
+                                      start: start,
+                                      segment: segment,
+                                      delta: -1,
+                                    ),
                           ),
                         ],
                       )
