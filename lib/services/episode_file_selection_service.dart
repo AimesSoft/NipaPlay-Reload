@@ -178,8 +178,14 @@ class EpisodeFileSelectionService {
       final aliases = matches.where((match) =>
           EpisodeFileCandidate(match).identity == candidate.identity);
       for (final alias in aliases) {
+        // An unsaved host listing has no local record to clear. In
+        // particular, never clear an unrelated TMDB row for the same URL.
+        if (identical(alias, suppliedRemote)) continue;
         if (!await _clearMatch(alias)) return false;
       }
+      // A remote listing stays authoritative on the next visit, but an
+      // already open chooser must never play a candidate it just unlinked.
+      byIdentity.remove(candidate.identity);
       return true;
     });
     if (cancelled() ||
