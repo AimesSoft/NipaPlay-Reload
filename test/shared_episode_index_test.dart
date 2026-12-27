@@ -153,10 +153,17 @@ void main() {
                 files: index.unassigned, onSelected: (f) => selected = f))));
     await tester.tap(find.text('其他文件（2）'));
     await tester.pumpAndSettle();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(selected, isNull);
+    expect(find.text('选择视频文件'), findsNothing);
+
+    await tester.tap(find.text('其他文件（2）'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text(uhd.fileName));
     await tester.pumpAndSettle();
     expect(selected, same(uhd));
-  });
+  }, variant: TargetPlatformVariant.all());
 
   test('only a unique live stream may supply a fallback', () {
     final rows = [row(10, '第3集')];

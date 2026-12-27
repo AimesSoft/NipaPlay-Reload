@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:nipaplay/models/shared_remote_library.dart';
+import 'package:nipaplay/widgets/in_view_dialog.dart';
 
 /// Explicit choice for files that cannot be assigned to a unique detail row.
 class SharedRemoteFilePicker extends StatelessWidget {
@@ -16,7 +17,7 @@ class SharedRemoteFilePicker extends StatelessWidget {
         icon: const Icon(Icons.video_library_outlined),
         label: Text('其他文件（${files.length}）'),
         onPressed: () async {
-          final choice = await showDialog<SharedRemoteEpisode>(
+          final choice = await showInViewDialog<SharedRemoteEpisode>(
             context: context,
             builder: (dialog) => AlertDialog(
               title: const Text('选择视频文件'),
