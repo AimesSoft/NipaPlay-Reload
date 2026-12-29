@@ -216,6 +216,10 @@ jobs:
               'beta-reports-active':True,
           }
           Path('entitlements.plist').write_bytes(plistlib.dumps(entitlements))
+          capabilities=info.setdefault('UIRequiredDeviceCapabilities',[])
+          assert isinstance(capabilities,list)
+          if 'arm64' not in capabilities:
+              capabilities.append('arm64')
           info['CFBundleVersion']='2'
           # Carry over the existing 0.7.4 setting, checked against App Store Connect before signing.
           assert info.get('ITSAppUsesNonExemptEncryption',False) is False
@@ -257,6 +261,7 @@ jobs:
           test "$(plutil -extract CFBundleIdentifier raw "$signed/Info.plist")" = com.misarin.studio
           test "$(plutil -extract CFBundleShortVersionString raw "$signed/Info.plist")" = 0.7.4
           test "$(plutil -extract CFBundleVersion raw "$signed/Info.plist")" = 2
+          test "$(plutil -extract UIRequiredDeviceCapabilities.0 raw "$signed/Info.plist")" = arm64
           echo "Verified signed MisaRin2 0.7.4 (2)"
       - name: Validate and upload only to TestFlight
         env:
