@@ -1,0 +1,62 @@
+name: MisaRin2 iPadOS TestFlight
+on:
+  push:
+    branches: [build/misarin2-tf-074-eafc99a8]
+    paths: ['.github/workflows/misarin2-tf-074.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  testflight:
+    if: github.repository == 'AimesSoft/NipaPlay-Reload' && github.actor == 'Shinokawa' && github.triggering_actor == 'Shinokawa' && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 40
+    env:
+      FASTLANE_SKIP_UPDATE_CHECK: "1"
+      FASTLANE_HIDE_CHANGELOG: "1"
+      FASTLANE_DISABLE_COLORS: "1"
+      FASTLANE_OPT_OUT_USAGE: "1"
+    steps:
+      - name: Confirm access to public MisaRin2 build artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh api repos/AimesSoft/MisaRin2/actions/runs/52553490779 --jq '[.head_sha,.status]|@tsv' || true
+          curl -sS -o /dev/null -w 'Artifact endpoint HTTP %{http_code}\n' -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/AimesSoft/MisaRin2/actions/artifacts/17872900351/zip
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          ls /Applications | grep '^Xcode'
+      - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b
+        with:
+          ruby-version: '3.3'
+      - name: Install the pinned release tools
+        run: gem install fastlane --version 2.237.0 --no-document
+      - name: Verify MisaRin2 app and check build number (read only)
+        env:
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_API_PRIVATE_KEY }}
+        run: |
+          ruby - <<'RUBY'
+          require "spaceship"
+          Spaceship::ConnectAPI.token = Spaceship::ConnectAPI::Token.create(
+            key_id: ENV.fetch("APP_STORE_CONNECT_API_KEY_ID"),
+            issuer_id: ENV.fetch("APP_STORE_CONNECT_ISSUER_ID"),
+            key: ENV.fetch("APP_STORE_CONNECT_API_PRIVATE_KEY"),
+            in_house: false
+          )
+          bundle = "com.misarin.studio"
+          version = "0.7.4"
+          app = Spaceship::ConnectAPI::App.find(bundle)
+          abort "App Store Connect has no accessible app matching #{bundle}" unless app && app.bundle_id == bundle
+          puts "Verified #{bundle} in App Store Connect (#{app.id})"
+          id = Spaceship::ConnectAPI::BundleId.find(bundle)
+          abort "No registered bundle matching #{bundle}" unless id && id.identifier == bundle
+          puts "Bundle registered for signing"
+          builds = Spaceship::ConnectAPI::Build.all(app_id: app.id, version: version, platform: "IOS", includes: "preReleaseVersion,buildBetaDetail")
+          builds.each { |b| abort "Unexpected build format" unless b.version.match?(/\A\d+(\.\d+){0,2}\z/) }
+          latest = builds.max_by { |b| b.version.split('.').map(&:to_i) }
+          puts "Highest previous build for #{version}: #{latest&.version || 'none'}"
+          puts "Previous export compliance state: #{latest&.uses_non_exempt_encryption.inspect}" if latest
+          RUBY
