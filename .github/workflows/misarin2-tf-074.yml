@@ -17,27 +17,111 @@ jobs:
       FASTLANE_DISABLE_COLORS: "1"
       FASTLANE_OPT_OUT_USAGE: "1"
     steps:
-      - name: Confirm access to public MisaRin2 build artifacts
+      - name: Verify the exact MisaRin2 iPadOS build
         env:
           GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
-          set -eu
-          gh api repos/AimesSoft/MisaRin2/actions/runs/52553490779 --jq '[.head_sha,.status]|@tsv' || true
-          curl -sS -o /dev/null -w 'Artifact endpoint HTTP %{http_code}\n' -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/AimesSoft/MisaRin2/actions/artifacts/17872900351/zip
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          ls /Applications | grep '^Xcode'
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          import io
+          import os
+          import json
+          import subprocess
+          import zipfile
+
+          repo = 'AimesSoft/MisaRin2'
+          run = 52553490779
+          commit = '4d967ab0b8a81e92bdcf604abe6aaa1004f87bb6'
+          def api(path):
+              return subprocess.check_output(['gh','api',f'repos/{repo}/actions/{path}'])
+          build = json.loads(api(f'runs/{run}'))
+          assert build['head_sha'] == commit and build['conclusion'] == 'success' and build['run_attempt']==1
+          assert build['head_branch'] == 'build/ipad-074-eafc99a8'
+          data=json.loads(api(f'runs/{run}/artifacts'))
+          entry, = [x for x in data['artifacts'] if x['name']=='misarin2-ipad' and not x['expired']]
+          assert entry['workflow_run']['id']==run and entry['workflow_run']['head_sha']==commit
+          archive=api("artifacts/%s/zip" % entry['id'])
+          assert "sha256:"+hashlib.sha256(archive).hexdigest()==entry['digest']
+          with zipfile.ZipFile(io.BytesIO(archive)) as z:
+              assert z.namelist()==['Misarin2-0.7.4-ipad.ipa'], z.namelist()
+              ipa=z.read(z.namelist()[0])
+          ipa_hash=hashlib.sha256(ipa).hexdigest()
+          print('Verified MisaRin2 run',run,'artifact',entry['id'],'SHA256',ipa_hash)
+          expected='e1b5876451aedfeb6abe9aa06b842b9922f82fe1833220734848e5ece24476e5'
+          if not expected.startswith('@'):
+              assert ipa_hash==expected
+          Path('Misarin2-0.7.4-ipad.ipa').write_bytes(ipa)
+          PY
+          python3 - <<'PY'
+          import argparse, hashlib, pathlib, plistlib, stat, subprocess, tempfile, zipfile
+          from pathlib import Path
+          parser = argparse.ArgumentParser()
+          parser.add_argument('ipa',type=Path)
+          parser.add_argument('--version', default='0.7.4')
+          parser.add_argument('--extract',type=Path)
+          args = parser.parse_args(['Misarin2-0.7.4-ipad.ipa','--extract','package'])
+          root='Payload/Misarin2.app/'
+          with zipfile.ZipFile(args.ipa) as z:
+              assert z.testzip() is None
+              seen=set()
+              for i in z.infolist():
+                  p=pathlib.PurePosixPath(i.filename)
+                  assert not p.is_absolute() and '..' not in p.parts and not stat.S_ISLNK(i.external_attr >> 16),i.filename
+                  assert i.filename in ('Payload/',root) or i.filename.startswith(root),i.filename
+                  assert i.filename not in seen, i.filename
+                  seen.add(i.filename)
+              info=plistlib.loads(z.read(root+'Info.plist'))
+              for k,v in {
+                'CFBundleIdentifier':'com.misarin.studio', 'CFBundleExecutable':'Misarin2',
+                'CFBundlePackageType':'APPL', 'CFBundleShortVersionString':args.version,
+                'CFBundleSupportedPlatforms':['iPhoneOS'], 'UIDeviceFamily':[2]
+              }.items():
+                  assert info[k]==v,(k,info[k],v)
+              for file in ('Misarin2','Assets.car','AppIcon76x76@2x~ipad.png'):
+                  assert z.getinfo(root+file).file_size>0
+              for lang in ('zh-Hans','zh-Hant','en','ja','ko'):
+                  localized=z.read(root+lang+'.lproj/Localizable.strings').decode()
+                  assert 'MisaRin2 '+args.version in localized, lang
+              print('Bundle',info['CFBundleIdentifier'],'version',info['CFBundleShortVersionString'],'build',info['CFBundleVersion'],'iPadOS',info['MinimumOSVersion'],'locales verified')
+              print('IPA SHA256',hashlib.sha256(args.ipa.read_bytes()).hexdigest())
+              print('Executable SHA256',hashlib.sha256(z.read(root+'Misarin2')).hexdigest())
+          with tempfile.TemporaryDirectory() as d:
+              dest=args.extract or Path(d)
+              assert not (dest / 'Payload').exists()
+              subprocess.run(['ditto','-x','-k',str(args.ipa),str(dest)],check=True)
+              app=dest / root
+              binary=app/'Misarin2'
+              assert subprocess.check_output(['lipo','-archs',str(binary)],text=True).strip()=='arm64'
+              subprocess.run(['codesign','--verify','--strict','--deep','--verbose=2',str(app)],check=True)
+              assert not list(app.rglob('*.appex')) and not list(app.rglob('*.framework'))
+              meta=subprocess.check_output(['otool','-l',str(binary)],text=True).split('cmd LC_BUILD_VERSION')[1].split('Load command')[0]
+              assert any(x.strip().split()==['platform','2'] or x.strip().split()==['platform','IOS'] for x in meta.splitlines()), meta
+              print('arm64 device build', ' '.join(meta.split()))
+          PY
       - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b
         with:
           ruby-version: '3.3'
       - name: Install the pinned release tools
         run: gem install fastlane --version 2.237.0 --no-document
-      - name: Verify MisaRin2 app and check build number (read only)
+
+      - name: Import existing Apple Distribution identity
+        uses: apple-actions/import-codesign-certs@63fff01cd422d4b7b855d40ca1e9d34d2de9427d
+        with:
+          p12-file-base64: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_BASE64 }}
+          p12-password: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_PASSWORD }}
+      - name: Verify version and select the App Store profile
         env:
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           APP_STORE_CONNECT_API_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_API_PRIVATE_KEY }}
+        shell: bash
         run: |
+          set -euo pipefail
+          umask 077
           ruby - <<'RUBY'
           require "spaceship"
           Spaceship::ConnectAPI.token = Spaceship::ConnectAPI::Token.create(
@@ -59,4 +143,197 @@ jobs:
           latest = builds.max_by { |b| b.version.split('.').map(&:to_i) }
           puts "Highest previous build for #{version}: #{latest&.version || 'none'}"
           puts "Previous export compliance state: #{latest&.uses_non_exempt_encryption.inspect}" if latest
+          require "base64"
+          require "digest"
+          require "open3"
+          abort "Unexpected application" unless app.id.to_s == '6850370815'
+          abort "0.7.4 build history changed since preflight" unless latest && latest.version == '1'
+          abort "Check prior compliance record" unless latest.uses_non_exempt_encryption == false
+          identities, status = Open3.capture2("security", "find-identity", "-v", "-p", "codesigning")
+          abort "No local signing identity" unless status.success?
+          fingerprints = identities.scan(/([A-Fa-f0-9]{40}) "(?:Apple|iPhone) Distribution:/).flatten.map(&:upcase)
+          certificates = Spaceship::ConnectAPI::Certificate.all(filter: { certificateType: "DISTRIBUTION,IOS_DISTRIBUTION" })
+          fingerprint = lambda { |c| Digest::SHA1.hexdigest(Base64.decode64(c.certificate_content)).upcase }
+          certificate = certificates.find { |c| c.valid? && fingerprints.include?(fingerprint.call(c)) }
+          abort "No matching valid Apple Distribution certificate" unless certificate
+
+          profiles = Spaceship::ConnectAPI::Profile.all(
+            filter: { profileType: "IOS_APP_STORE" }, includes: "bundleId,certificates"
+          )
+          profile = profiles.select do |p|
+            p.valid? && p.bundle_id&.id == id.id && p.certificates.any? { |c| c.id == certificate.id }
+          end.max_by(&:expiration_date)
+          if profile
+            puts "Reusing an existing MisaRin2 App Store profile"
+          else
+            profile = Spaceship::ConnectAPI::Profile.create(
+              name: "MisaRin2 CI App Store #{ENV.fetch('GITHUB_RUN_ID')}", profile_type: "IOS_APP_STORE",
+              bundle_id_id: id.id, certificate_ids: [certificate.id]
+            )
+            puts "Created a MisaRin2 App Store profile using the existing distribution certificate"
+          end
+          abort "Wrong profile" unless profile.profile_type == 'IOS_APP_STORE' && profile.valid?
+          File.binwrite('ios.mobileprovision', Base64.decode64(profile.profile_content))
+          File.write('identity.txt', fingerprint.call(certificate))
+          RUBY
+      - name: Sign and verify the iPad application
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          app="package/Payload/Misarin2.app"
+          security cms -D -i ios.mobileprovision >decoded.plist
+          python3 - <<'PY'
+          import os, subprocess, plistlib, hashlib, re, datetime
+          from pathlib import Path
+
+          def cmd(*args):
+              return subprocess.check_output(args,text=True).strip()
+          app = Path('package/Payload/Misarin2.app')
+          info=plistlib.loads((app/'Info.plist').read_bytes())
+          assert info['CFBundleIdentifier']=='com.misarin.studio' and info['CFBundleShortVersionString']=='0.7.4'
+          assert info['UIDeviceFamily']==[2] and info['CFBundleExecutable']=='Misarin2'
+          assert info['CFBundleSupportedPlatforms']==['iPhoneOS']
+          profile=plistlib.loads(Path('decoded.plist').read_bytes())
+          team=os.environ['APPLE_TEAM_ID']
+          assert profile['TeamIdentifier']==[team] and 'iOS' in profile['Platform']
+          assert not profile.get('ProvisionsAllDevices') and not profile.get('ProvisionedDevices')
+          assert profile['ExpirationDate'].replace(tzinfo=datetime.timezone.utc) > datetime.datetime.now(datetime.timezone.utc)
+          assert Path('identity.txt').read_text().strip() in [hashlib.sha1(c).hexdigest().upper() for c in profile['DeveloperCertificates']]
+          app_id=profile['ApplicationIdentifierPrefix'][0]+'.'+info['CFBundleIdentifier']
+          allowed=profile['Entitlements']
+          assert allowed['application-identifier']==app_id
+          assert allowed['com.apple.developer.team-identifier']==team
+          assert allowed['get-task-allow'] is False and allowed['beta-reports-active'] is True
+          assert any(g==app_id or (g.endswith('*') and app_id.startswith(g[:-1])) for g in allowed['keychain-access-groups'])
+          entitlements={
+              'application-identifier': app_id,
+              'com.apple.developer.team-identifier': team,
+              'keychain-access-groups': [app_id],
+              'get-task-allow':False,
+              'beta-reports-active':True,
+          }
+          Path('entitlements.plist').write_bytes(plistlib.dumps(entitlements))
+          info['CFBundleVersion']='2'
+          # Carry over the existing 0.7.4 setting, checked against App Store Connect before signing.
+          assert info.get('ITSAppUsesNonExemptEncryption',False) is False
+          info['ITSAppUsesNonExemptEncryption']=False
+          xcode=cmd('xcodebuild','-version').splitlines()
+          v=list(map(int,xcode[0].split()[1].split('.')))+[0,0]
+          sdk=cmd('xcrun','--sdk','iphoneos','--show-sdk-version')
+          sdk_build=cmd('xcrun','--sdk','iphoneos','--show-sdk-build-version')
+          binary_sdk=re.search(r'\bsdk\s+(\d+(?:\.\d+)+)',cmd('otool','-l',str(app/'Misarin2'))).group(1)
+          assert sdk==binary_sdk, ('SDK mismatch',sdk,binary_sdk)
+          info.update({
+              'DTPlatformName':'iphoneos', 'DTPlatformVersion':sdk, 'DTPlatformBuild':sdk_build,
+              'DTSDKName':'iphoneos'+sdk, 'DTSDKBuild':sdk_build, 'DTCompiler':'com.apple.compilers.llvm.clang.1_0',
+              'DTXcode':f'{v[0]:02d}{v[1]}{v[2]}', 'DTXcodeBuild':xcode[1].split()[-1],
+              'BuildMachineOSBuild':cmd('sw_vers','-buildVersion'),
+          })
+          for key,icons in [('CFBundleIcons',['AppIcon60x60']),('CFBundleIcons~ipad',['AppIcon60x60','AppIcon76x76'])]:
+              primary=info[key]['CFBundlePrimaryIcon']
+              assert primary['CFBundleIconName']=='AppIcon'
+              assert all(list(app.glob(i+'@*.png')) for i in icons)
+              primary.setdefault('CFBundleIconFiles',icons)
+          (app/'Info.plist').write_bytes(plistlib.dumps(info,fmt=plistlib.FMT_BINARY))
+          print('Verified MisaRin2 iPadOS 0.7.4 (2) for TestFlight, SDK',sdk)
+          PY
+          cp ios.mobileprovision "$app/embedded.mobileprovision"
+          codesign --force --sign "$(cat identity.txt)" --generate-entitlement-der --entitlements entitlements.plist --timestamp=none "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -d --entitlements :- "$app" >signed-entitlements.plist 2>/dev/null
+          python3 - <<'PY'
+
+          import plistlib
+          from pathlib import Path
+          assert plistlib.loads(Path('signed-entitlements.plist').read_bytes())==plistlib.loads(Path('entitlements.plist').read_bytes())
+          PY
+          ditto -c -k --norsrc --keepParent package/Payload MisaRin2-TF.ipa
+          ditto -x -k MisaRin2-TF.ipa validation
+          signed=validation/Payload/Misarin2.app
+          codesign --verify --deep --strict "$signed"
+          test "$(plutil -extract CFBundleIdentifier raw "$signed/Info.plist")" = com.misarin.studio
+          test "$(plutil -extract CFBundleShortVersionString raw "$signed/Info.plist")" = 0.7.4
+          test "$(plutil -extract CFBundleVersion raw "$signed/Info.plist")" = 2
+          echo "Verified signed MisaRin2 0.7.4 (2)"
+      - name: Validate and upload only to TestFlight
+        env:
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_API_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export API_PRIVATE_KEYS_DIR="$RUNNER_TEMP/misarin2-keys"
+          mkdir -m 700 "$API_PRIVATE_KEYS_DIR"
+          trap 'rm -rf "$API_PRIVATE_KEYS_DIR"' EXIT
+          printf '%s\n' "$APP_STORE_CONNECT_API_PRIVATE_KEY" > "$API_PRIVATE_KEYS_DIR/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8"
+          unset APP_STORE_CONNECT_API_PRIVATE_KEY
+          args=(-f "$PWD/MisaRin2-TF.ipa" -t ios --apiKey "$APP_STORE_CONNECT_API_KEY_ID" --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID")
+          xcrun altool --validate-app "${args[@]}"
+          echo "Validation passed for 0.7.4 (2)"
+          xcrun altool --upload-app "${args[@]}"
+          echo "TF upload completed for 0.7.4 (2)"
+
+      - name: Remove temporary signing data
+        if: always()
+        shell: bash
+        run: |
+          security delete-keychain signing_temp.keychain || true
+          rm -rf "$RUNNER_TEMP/misarin2-keys" package validation
+          rm -f *.ipa ios.mobileprovision decoded.plist identity.txt entitlements.plist signed-entitlements.plist
+      - name: Check Apple processing and TestFlight status
+        env:
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_API_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          ruby - <<'RUBY'
+          $stdout.sync = true
+          require "spaceship"
+          def authenticate
+            Spaceship::ConnectAPI.token = Spaceship::ConnectAPI::Token.create(
+              key_id: ENV.fetch("APP_STORE_CONNECT_API_KEY_ID"),
+              issuer_id: ENV.fetch("APP_STORE_CONNECT_ISSUER_ID"),
+              key: ENV.fetch("APP_STORE_CONNECT_API_PRIVATE_KEY"),
+              in_house: false
+            )
+          end
+          authenticate
+          errors = 0
+          90.times do |i|
+            begin
+              authenticate if i%20==19
+              builds = Spaceship::ConnectAPI::Build.all(
+                app_id:'6850370815', version:'0.7.4', build_number:'2', platform:'IOS',
+                includes:'preReleaseVersion,buildBetaDetail,app'
+              )
+              b=builds.first
+              if b
+                abort 'Build identity mismatch' unless b.bundle_id=='com.misarin.studio' && b.app_version=='0.7.4' && b.version=='2'
+                state=b.build_beta_detail&.internal_build_state
+                puts "TF 0.7.4 (2) processing=#{b.processing_state} internal=#{state} external=#{b.build_beta_detail&.external_build_state}"
+                abort "Apple rejected the build" if ['INVALID','FAILED'].include?(b.processing_state)
+                if b.processing_state=='VALID' && state && state!='PROCESSING'
+                  puts "TF build https://appstoreconnect.apple.com/apps/6850370815/testflight/ios/#{b.id}"
+                  exit 0
+                end
+              else
+                puts 'TF build has not appeared yet'
+              end
+              errors=0
+            rescue StandardError => e
+              errors+=1
+              puts "TF query failed (#{e.class}), retrying"
+              raise if errors>=5
+            end
+            sleep 20
+          end
+          abort "Apple processing still pending"
           RUBY
