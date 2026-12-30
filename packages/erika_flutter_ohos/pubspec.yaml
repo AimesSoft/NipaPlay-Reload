@@ -1,6 +1,6 @@
 name: erika_flutter
 description: Cross-platform Flutter media player powered by liberika, with hardware decoding, HDR video, ASS subtitles, danmaku, and system media controls.
-version: 0.3.5
+version: 0.4.0
 
 homepage: https://github.com/AimesSoft/liberika
 repository: https://github.com/AimesSoft/liberika
@@ -23,6 +23,9 @@ dependencies:
   flutter:
     sdk: flutter
   flutter_plugin_android_lifecycle: ^2.0.26
+  flutter_web_plugins:
+    sdk: flutter
+  web: ^1.1.0
 
 dev_dependencies:
   flutter_test:

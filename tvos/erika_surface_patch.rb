@@ -1,7 +1,7 @@
 require 'digest'
 require 'fileutils'
 
-# Erika 0.3.4 configures its CAMetalLayer from its presenter worker. On tvOS
+# Since 0.3.4 Erika configures its CAMetalLayer from its presenter worker. On tvOS
 # 26, changing a UIView backing layer there triggers UIKit's thread assertion.
 # Give the renderer a standalone sublayer instead. Only the television Pod
 # project compiles this generated copy; the Pub cache and other platforms stay
@@ -12,9 +12,9 @@ def nipa_patch_erika_tv_surface(target, sandbox)
   end
   raise 'Erika tvOS Swift source is missing' unless reference
   source = File.read(reference.real_path)
-  expected = '996058faa1562d42b6082e20afa80ac41991f4d5e69f370b5e82ee6927ddbea3'
+  expected = 'a32ac567189ec3fc512e6d041f50c9aa36a39f1213430e0c880c6188841c4c7b'
   unless Digest::SHA256.hexdigest(source) == expected
-    raise 'Review the tvOS Metal surface adaptation before updating erika_flutter 0.3.4'
+    raise 'Review the tvOS Metal surface adaptation for this erika_flutter version (verified: 0.4.0)'
   end
   backing_layer = "  override class var layerClass: AnyClass { CAMetalLayer.self }\n\n" \
                   "  var metalLayer: CAMetalLayer { layer as! CAMetalLayer }\n"

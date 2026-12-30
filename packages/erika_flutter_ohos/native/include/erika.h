@@ -66,14 +66,27 @@ typedef struct ErikaHttpHeader {
  * start_position_micros opens the media there instead of at its start: the
  * engine seeks before presenting, so the first frame shown is the one at that
  * position; 0 opens at the start (it was the first reserved slot, so callers
- * that zero the struct keep opening at the start). */
+ * that zero the struct keep opening at the start). http_proxy sends HTTP(S)
+ * media requests through an "http://host:port" proxy (no authentication;
+ * https origins use CONNECT; loopback hosts are never proxied); NULL or ""
+ * keeps the default, which follows HTTP_PROXY / HTTPS_PROXY / ALL_PROXY /
+ * NO_PROXY. Any other scheme fails the open with a message that says so. It
+ * took the last reserved slot and keeps its 8 bytes on every target (32-bit
+ * targets add 4 bytes of padding), so callers that zero the struct keep the
+ * default and the struct layout is unchanged. */
 typedef struct ErikaOpenOptions {
   const ErikaHttpHeader *headers;
   uintptr_t header_count;
   uint64_t http_read_ahead_bytes;
   uint64_t http_back_buffer_bytes;
   uint64_t start_position_micros;
-  uint64_t reserved[1];
+  const char *http_proxy;
+#if UINTPTR_MAX == 0xffffffffu
+  /* Keeps the proxy slot 8 bytes (the size of the reserved slot it replaced)
+   * on 32-bit targets, so the struct size and offsets match older callers and
+   * libraries there too. Must be zero. */
+  uint32_t http_proxy_padding;
+#endif
 } ErikaOpenOptions;
 
 /* Headless GIF export. Times are milliseconds. The function is synchronous;
@@ -275,6 +288,9 @@ typedef enum ErikaOutputFallbackReason {
   ErikaOutputFallbackReason_ScrgbDataSpaceVerificationFailed = 6,
   ErikaOutputFallbackReason_SurfaceConfigureFailed = 7,
   ErikaOutputFallbackReason_LegacyAppleEdrUnsupported = 8,
+  ErikaOutputFallbackReason_Hdr10SurfaceFormatUnavailable = 9,
+  ErikaOutputFallbackReason_Bt2020PqDataSpaceVerificationFailed = 10,
+  ErikaOutputFallbackReason_Hdr10OpaqueSurfaceRequired = 11,
 } ErikaOutputFallbackReason;
 
 typedef enum ErikaOutputSurfaceFormat {
@@ -325,6 +341,13 @@ typedef enum ErikaUpscalerBackendStatus {
   ErikaUpscalerBackendStatus_MetalFx = 9,
   ErikaUpscalerBackendStatus_TensorOps = 10,
 } ErikaUpscalerBackendStatus;
+
+typedef enum ErikaSubtitleLayout {
+  /* Place subtitles inside the aspect-fit video rectangle (default). */
+  ErikaSubtitleLayout_Picture = 0,
+  /* Use the entire playback or export target, including any black bars. */
+  ErikaSubtitleLayout_Output = 1,
+} ErikaSubtitleLayout;
 
 typedef enum ErikaVideoAlphaMode {
   ErikaVideoAlphaMode_Opaque = 0,
@@ -378,6 +401,9 @@ typedef struct ErikaSubtitleStyle {
 } ErikaSubtitleStyle;
 
 typedef struct ErikaSurfaceOutputCapabilities {
+  /* Android host eligibility for the requested signal. For Auto set this
+     only when the presenting display advertises HDR_TYPE_HDR10. For
+     ExtendedLinear it retains its original scRGB meaning. */
   bool extended_linear;
   bool direct_composition;
   float desired_headroom;
@@ -582,6 +608,23 @@ void erika_destroy(ErikaHandle *handle);
 char *erika_last_error_message(void);
 void erika_string_free(char *value);
 
+/* The font built into this library and its length, or NULL without one. The bytes
+ * live as long as the process and are not freed. A host serving a browser page
+ * can pass them to it, so that the page needs no font of its own. */
+const uint8_t *erika_embedded_fallback_font(uintptr_t *out_length);
+
+/* GPU adapter choice (Windows; elsewhere the list is NULL and the setter does
+ * nothing). erika_graphics_adapters_json returns a JSON array in DXGI order of
+ * {name, luid (decimal string), vendorId, deviceId, dedicatedVideoMemory,
+ * software, systemDefault, highPerformance, pciLocation ("bus:device.function"
+ * in hex; null for software and virtual adapters)}; free it with
+ * erika_string_free.
+ * erika_set_preferred_adapter_luid names the adapter that decoders and
+ * renderers created afterwards use, process-wide; 0 restores the system
+ * default. */
+char *erika_graphics_adapters_json(void);
+void erika_set_preferred_adapter_luid(uint64_t luid);
+
 ErikaStatus erika_export_gif(
     const ErikaGifExportOptions *options,
     ErikaGifExportResult *out_result);
@@ -740,6 +783,9 @@ ErikaStatus erika_presenter_load_upscaler_model(
     const uint8_t *data,
     uintptr_t data_len);
 ErikaStatus erika_presenter_clear_upscaler_model(ErikaPresenterHandle *handle);
+/* Applies to playback, screenshots and texture export. Pass an ErikaSubtitleLayout
+ * value. The video fit and danmaku layout are unchanged. */
+ErikaStatus erika_presenter_set_subtitle_layout(ErikaPresenterHandle *handle, int32_t layout);
 ErikaStatus erika_presenter_set_subtitle_scale(ErikaPresenterHandle *handle, double scale);
 /* Shows subtitles later (positive delay_micros) or earlier (negative) than
  * their timestamps, embedded and external tracks alike; clamped to ten
@@ -946,6 +992,7 @@ ErikaStatus erika_presenter_attach_windows_hwnd(
     uint32_t height,
     double scale);
 
+#ifdef _WIN32
 /* Windows only. Returns an AddRef'd IUnknown for a DirectComposition swap
  * chain created by an attachment whose direct_composition capability is true.
  * The caller owns the returned COM reference and must Release it. */
@@ -959,6 +1006,7 @@ ErikaStatus erika_presenter_windows_composition_swapchain_iunknown(
 ErikaStatus erika_presenter_windows_flutter_texture_iunknown(
     ErikaPresenterHandle *handle,
     void **out_texture);
+#endif
 
 ErikaStatus erika_presenter_resize_surface(
     ErikaPresenterHandle *handle,
@@ -989,6 +1037,9 @@ ErikaStatus erika_presenter_render_tick_with_timing(
     double time_seconds,
     const double *presentation_delay_seconds,
     ErikaPresenterStats *out_stats);
+/* Drive background playback with video decoding suspended. Keep ticking to
+ * process transitions and start output. Once running, the native output thread
+ * delivers PCM and reports clock progress independently of the display. */
 ErikaStatus erika_presenter_audio_only_tick(
     ErikaPresenterHandle *handle,
     ErikaPresenterStats *out_stats);
@@ -1117,7 +1168,8 @@ typedef struct ErikaExternalTextureInfo {
  * surface, Flutter registrar, CPU pixel readback or GPU texture copy. Waits
  * for producer GPU completion before returning. Unsupported backends and
  * sizes fail before any playback work.
- * Call once per host frame; also pumps audio, so render_tick is not required.
+ * Call once per host frame. This drives playback including audio startup.
+ * No additional render_tick is required.
  * content_scale is physical pixels per logical point (as for resize_surface)
  * and sets danmaku size and speed. Danmaku is planned in the background like
  * on screen, so it can appear a few frames after a seek or size change.
@@ -1143,6 +1195,24 @@ ErikaPresenterHandle *erika_presenter_create_for_texture_export(ErikaPresenterCo
 ErikaStatus erika_texture_frame_get_info(
     const ErikaTextureFrame *frame, ErikaExternalTextureInfo *out_info);
 void erika_texture_frame_release(ErikaTextureFrame *frame);
+
+/* Experimental per-open capability. Never shares a presenter across threads.
+ * Release after cancel callers and the synchronous open have finished. */
+typedef struct ErikaColdOpenCancellation ErikaColdOpenCancellation;
+ErikaStatus erika_open_validate(const char *uri, const ErikaOpenOptions *options);
+ErikaColdOpenCancellation *erika_cold_open_cancellation_create(void);
+/* Cancel only the open's retry window. */
+void erika_cold_open_cancellation_cancel(const ErikaColdOpenCancellation *ticket);
+/* Abandon a pending open and interrupt its HTTP I/O. Safe before open starts or
+ * after it returns. An already committed open is unaffected. */
+void erika_cold_open_cancellation_interrupt(const ErikaColdOpenCancellation *ticket);
+void erika_cold_open_cancellation_release(ErikaColdOpenCancellation *ticket);
+/* Same arguments, ownership and response as invoke_json("open"). The ticket
+ * applies to HTTP opens only; the caller retains it until this call returns. */
+char *erika_presenter_open_json_cancellable(ErikaPresenterHandle *presenter,
+    const char *arguments_json, const ErikaColdOpenCancellation *ticket);
+ErikaStatus erika_presenter_open_with_options_cancellable(ErikaPresenterHandle *presenter,
+    const char *uri, const ErikaOpenOptions *options, const ErikaColdOpenCancellation *ticket);
 
 #ifdef __cplusplus
 }

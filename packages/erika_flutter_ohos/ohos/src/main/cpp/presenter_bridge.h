@@ -5,6 +5,7 @@
 #include <native_window/external_window.h>
 #include <hilog/log.h>
 #include "erika.h"
+#include "erika_pending_opens.h"
 #include "presenter_worker.h"
 #include <atomic>
 #include <cstdlib>
@@ -13,8 +14,9 @@
 #include <unordered_map>
 #include <vector>
 
-// Released runtimes before custom-model support must still load this bridge.
+// Released runtimes before custom-model/danmaku-capture support must still load this bridge.
 #pragma weak erika_presenter_load_upscaler_model
+#pragma weak erika_presenter_capture_frame_rgba_with_danmaku
 
 namespace erika_ohos {
 using Task = std::function<void(napi_env)>;
@@ -78,6 +80,7 @@ struct Player {
   std::string last_render = R"({"ok":true,"value":null})";
   std::shared_ptr<Subscription> subscription = std::make_shared<Subscription>(); // ArkUI only.
   std::shared_ptr<std::atomic<bool>> event_pending = std::make_shared<std::atomic<bool>>(false);
+  erika::PendingJsonOpens pending_opens; // ArkUI only.
   erika::PresenterWorker worker;
   explicit Player(int64_t value) : id(value) {}
   ErikaStatus Detach() {
@@ -86,6 +89,7 @@ struct Player {
     window = nullptr; return status;
   }
   void Stop() {
+    pending_opens.Interrupt();
     worker.Stop([this] { Detach(); if (presenter) erika_presenter_destroy(presenter); presenter = nullptr; });
   }
   ~Player() { Stop(); }
@@ -133,6 +137,7 @@ struct Request {
   uint64_t surface = 0;
   double a = 0, b = 0, c = 0, d = 0;
   std::string method, json;
+  erika::PendingJsonOpens::Ticket open_ticket;
   std::vector<uint8_t> bytes;
 };
 inline void ReadBytes(napi_env env, napi_value v, std::vector<uint8_t>& out) {
@@ -161,7 +166,10 @@ inline Reply Execute(Player& p, const Request& r) {
       reply.kind = Reply::Json; reply.text = R"({"ok":false,"status":1,"error":"unknown Erika player"})";
     } else if (r.op == Op::Capture || r.op == Op::Poll) reply.kind = Reply::Nil;
   } else if (r.op == Op::Invoke) {
-    reply.kind = Reply::Json; reply.text = Take(erika_presenter_invoke_json(p.presenter, r.method.c_str(), r.json.c_str()));
+    reply.kind = Reply::Json;
+    reply.text = r.open_ticket
+        ? Take(erika_presenter_open_json_cancellable(p.presenter, r.json.c_str(), r.open_ticket.get()))
+        : Take(erika_presenter_invoke_json(p.presenter, r.method.c_str(), r.json.c_str()));
   } else if (r.op == Op::Font) {
     uint64_t font = 0; reply.kind = Reply::Font;
     reply.number = erika_presenter_register_subtitle_memory_font(p.presenter, r.bytes.data(), r.bytes.size(), &font); reply.font = font;
@@ -199,7 +207,11 @@ inline Reply Execute(Player& p, const Request& r) {
     if (r.a >= 1 && r.b >= 1 && r.a <= 8192 && r.b <= 8192) {
       const auto w = static_cast<uint32_t>(r.a), h = static_cast<uint32_t>(r.b);
       reply.bytes.resize(static_cast<size_t>(w) * h * 4);
-      if (erika_presenter_capture_frame_rgba(p.presenter, w, h, reply.bytes.data(), reply.bytes.size()) == ErikaStatus_Ok)
+      const bool with_danmaku = r.c != 0.0 && erika_presenter_capture_frame_rgba_with_danmaku;
+      const ErikaStatus status = with_danmaku
+          ? erika_presenter_capture_frame_rgba_with_danmaku(p.presenter, w, h, reply.bytes.data(), reply.bytes.size())
+          : erika_presenter_capture_frame_rgba(p.presenter, w, h, reply.bytes.data(), reply.bytes.size());
+      if (status == ErikaStatus_Ok)
         reply.kind = Reply::Bytes;
       else reply.bytes.clear();
     }
@@ -283,7 +295,12 @@ inline napi_value Dispatch(napi_env env, napi_callback_info info) {
     }
     return Null(env);
   }
-  if (r.op == Op::Invoke && argc >= 3) { r.method = Text(env, args[1]); r.json = Text(env, args[2]); }
+  if (r.op == Op::Invoke && argc >= 3) {
+    r.method = Text(env, args[1]);
+    r.json = Text(env, args[2]);
+    if (p && r.method == "open") r.open_ticket = p->pending_opens.Prepare();
+    if (p && (r.method == "stop" || r.method == "close")) p->pending_opens.Interrupt();
+  }
   if (r.op == Op::Font && argc >= 2) ReadBytes(env, args[1], r.bytes);
   if (r.op == Op::Model && argc >= 3) { r.method = Text(env, args[1]); ReadBytes(env, args[2], r.bytes); }
   if (r.op == Op::Attach && argc >= 5) {
@@ -294,7 +311,10 @@ inline napi_value Dispatch(napi_env env, napi_callback_info info) {
   }
   if (r.op == Op::Resize && argc >= 4) { r.a = Double(env, args[1]); r.b = Double(env, args[2]); r.c = Double(env, args[3]); }
   if (r.op == Op::Render && argc >= 2) r.a = Double(env, args[1]);
-  if (r.op == Op::Capture && argc >= 3) { r.a = Double(env, args[1]); r.b = Double(env, args[2]); }
+  if (r.op == Op::Capture && argc >= 3) {
+    r.a = Double(env, args[1]); r.b = Double(env, args[2]);
+    if (argc >= 4) { bool include = false; napi_get_value_bool(env, args[3], &include); r.c = include ? 1.0 : 0.0; }
+  }
   auto missing = [r] {
     Reply reply; reply.number = ErikaStatus_NullPointer; reply.kind = Reply::Int;
     if (r.op == Op::Invoke || r.op == Op::Render) {
