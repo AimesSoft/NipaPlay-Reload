@@ -43,18 +43,22 @@ class _EpisodeEntry {
     this.sharedEpisode,
     this.sharedPlayable,
     this.history,
+    this.historyFileMissing = false,
   });
 
   final EpisodeData? episode;
   final SharedRemoteEpisode? sharedEpisode;
   final PlayableItem? sharedPlayable;
   final WatchHistoryItem? history;
+  final bool historyFileMissing;
 
   bool get hasPlayableSource =>
       (sharedEpisode != null &&
           sharedEpisode!.fileExists &&
           sharedPlayable != null) ||
-      (history != null && history!.filePath.isNotEmpty);
+      (history != null &&
+          history!.filePath.isNotEmpty &&
+          !historyFileMissing);
 }
 
 class NipaplayLargeScreenAnimeDetailPage extends StatefulWidget {
@@ -112,6 +116,7 @@ class _NipaplayLargeScreenAnimeDetailPageState
 
   final Map<int, WatchHistoryItem?> _episodeHistoryMap =
       <int, WatchHistoryItem?>{};
+  final Set<int> _episodesWithMissingFile = <int>{};
   final Map<int, bool> _dandanplayWatchStatus = <int, bool>{};
 
   SharedEpisodeIndex? _episodeIndex;
@@ -191,6 +196,7 @@ class _NipaplayLargeScreenAnimeDetailPageState
         sharedPlayable:
             sharedEpisode == null ? null : _playableForShared(sharedEpisode),
         history: _episodeHistoryMap[episode.id],
+        historyFileMissing: _episodesWithMissingFile.contains(episode.id),
       ));
     }
 
@@ -406,9 +412,16 @@ class _NipaplayLargeScreenAnimeDetailPageState
       return;
     }
 
+    final missingFiles = <int>{};
     final futures = episodes.map((episode) async {
-      final history = await _sharedIndex.historyFor(
+      final index = _sharedIndex;
+      final history = await index.historyFor(
           anime.id, episode.id, widget.mediaLibraryScope);
+      if (history != null &&
+          !await index.hasPlayableFile(
+              anime.id, episode.id, history, widget.mediaLibraryScope)) {
+        missingFiles.add(episode.id);
+      }
       return MapEntry<int, WatchHistoryItem?>(episode.id, history);
     }).toList(growable: false);
 
@@ -418,6 +431,9 @@ class _NipaplayLargeScreenAnimeDetailPageState
       _episodeHistoryMap
         ..clear()
         ..addEntries(result);
+      _episodesWithMissingFile
+        ..clear()
+        ..addAll(missingFiles);
     });
   }
 
@@ -587,10 +603,17 @@ class _NipaplayLargeScreenAnimeDetailPageState
     }
 
     final history = entry.history;
-    if (history == null || history.filePath.isEmpty) {
+    final episode = entry.episode;
+    if (history == null ||
+        history.filePath.isEmpty ||
+        (anime != null &&
+            episode != null &&
+            !await _sharedIndex.hasPlayableFile(
+                anime.id, episode.id, history, widget.mediaLibraryScope))) {
       _showMessage('媒体库中找不到此剧集的视频文件');
       return;
     }
+    if (!mounted) return;
 
     final playableItem = PlayableItem(
       mediaLibraryScope: widget.mediaLibraryScope,
