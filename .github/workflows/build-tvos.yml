@@ -121,7 +121,9 @@ jobs:
     name: Build tvOS package
     needs: [changes, release-in-progress]
     if: ${{ !cancelled() && needs.release-in-progress.outputs.active != 'true' && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.build != 'false') }}
-    runs-on: xcode-27
+    # tvOS 27 refuses to launch apps built with its SDK unless they adopt the
+    # UIScene life cycle, which the Apple TV runner has not done yet.
+    runs-on: macos-26
     timeout-minutes: 120
     env:
       NIPAPLAY_TMDB_TOKEN: ${{ secrets.NIPAPLAY_TMDB_TOKEN }}
