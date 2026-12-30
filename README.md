@@ -193,9 +193,9 @@ Next 还引入个人 Git Harness、跨设备 Mesh、
 
 ### 参与开发者预览
 
-当前版本为 **2.0.0-alpha.8 · Developer Preview**。Alpha 8 修复 Alpha 7 中 SMB 视频无法播放和 Windows 上 MDK 硬解泄漏显存的问题；梨花可以一步把新下载的文件入库为作品的某一集，启动时不再重扫全部文件；聊天框新增斜杠命令，播放内核更新到 Erika 0.3.9。
+当前版本为 **2.0.0-alpha.9 · Developer Preview**。Alpha 9 重做切集、切换内核和跳转时的播放协调；媒体库会核对文件是否还在；局域网内的设备连接更快，离线设备不再拖住媒体库；Erika 0.4.0 成为默认播放内核。
 
-- [Alpha 8 下载与发行说明](https://github.com/AimesSoft/NipaPlay-Reload/releases/tag/v2.0.0-alpha.8)
+- [Alpha 9 下载与发行说明](https://github.com/AimesSoft/NipaPlay-Reload/releases/tag/v2.0.0-alpha.9)
 - iPhone、iPad、Apple TV：[TestFlight 公开测试](https://testflight.apple.com/join/4JMh3t44)
 - [Next 使用文档](https://github.com/AimesSoft/NipaPlay-Reload/blob/next/docs/next/README.md)：从安装、配置梨花到第一次使用，以及日常使用、进阶和排障
 - [下载与开启 Next](https://github.com/AimesSoft/NipaPlay-Reload/blob/next/docs/next/start/install.md) · [配置梨花](https://github.com/AimesSoft/NipaPlay-Reload/blob/next/docs/next/start/setup-nipa.md)
