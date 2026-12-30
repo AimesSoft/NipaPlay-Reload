@@ -12,6 +12,7 @@ import 'package:nipaplay/models/shared_remote_library.dart';
 import 'package:nipaplay/services/shared_episode_index.dart';
 import 'package:nipaplay/models/watch_history_model.dart';
 import 'package:nipaplay/services/bangumi_service.dart';
+import 'package:nipaplay/services/episode_history.dart';
 import 'package:nipaplay/services/dandanplay_service.dart';
 import 'package:nipaplay/services/dandanplay_http_client.dart'
     show DandanplayLoginRequired;
@@ -43,22 +44,18 @@ class _EpisodeEntry {
     this.sharedEpisode,
     this.sharedPlayable,
     this.history,
-    this.historyFileMissing = false,
   });
 
   final EpisodeData? episode;
   final SharedRemoteEpisode? sharedEpisode;
   final PlayableItem? sharedPlayable;
   final WatchHistoryItem? history;
-  final bool historyFileMissing;
 
   bool get hasPlayableSource =>
       (sharedEpisode != null &&
           sharedEpisode!.fileExists &&
           sharedPlayable != null) ||
-      (history != null &&
-          history!.filePath.isNotEmpty &&
-          !historyFileMissing);
+      (episode != null && history != null);
 }
 
 class NipaplayLargeScreenAnimeDetailPage extends StatefulWidget {
@@ -114,9 +111,7 @@ class _NipaplayLargeScreenAnimeDetailPageState
   int _selectedControlIndex = 0;
   int _selectedEpisodeIndex = 0;
 
-  final Map<int, WatchHistoryItem?> _episodeHistoryMap =
-      <int, WatchHistoryItem?>{};
-  final Set<int> _episodesWithMissingFile = <int>{};
+  EpisodeHistory _history = EpisodeHistory.empty;
   final Map<int, bool> _dandanplayWatchStatus = <int, bool>{};
 
   SharedEpisodeIndex? _episodeIndex;
@@ -165,9 +160,6 @@ class _NipaplayLargeScreenAnimeDetailPageState
     super.dispose();
   }
 
-  SharedRemoteEpisode? _resolveSharedEpisode(EpisodeData episode) =>
-      _sharedIndex[episode.id];
-
   PlayableItem? _playableForShared(SharedRemoteEpisode episode) {
     final builder = widget.sharedEpisodeBuilder;
     if (builder == null) return null;
@@ -186,17 +178,14 @@ class _NipaplayLargeScreenAnimeDetailPageState
     final usedShareIds = <String>{};
     final entries = <_EpisodeEntry>[];
     for (final episode in episodes) {
-      final sharedEpisode = _resolveSharedEpisode(episode);
-      if (sharedEpisode != null) {
-        usedShareIds.add(sharedEpisode.shareId);
-      }
+      final sharedEpisode = _sharedIndex[episode.id];
+      if (sharedEpisode != null) usedShareIds.add(sharedEpisode.shareId);
       entries.add(_EpisodeEntry(
         episode: episode,
         sharedEpisode: sharedEpisode,
         sharedPlayable:
             sharedEpisode == null ? null : _playableForShared(sharedEpisode),
-        history: _episodeHistoryMap[episode.id],
-        historyFileMissing: _episodesWithMissingFile.contains(episode.id),
+        history: _history.byEpisode[episode.id],
       ));
     }
 
@@ -321,7 +310,7 @@ class _NipaplayLargeScreenAnimeDetailPageState
       _isLoading = true;
       _error = null;
       _anime = null;
-      _episodeHistoryMap.clear();
+      _history = EpisodeHistory.empty;
       _dandanplayWatchStatus.clear();
     });
 
@@ -403,38 +392,18 @@ class _NipaplayLargeScreenAnimeDetailPageState
   }
 
   Future<void> _loadEpisodeHistories(BangumiAnime anime) async {
-    final episodes = anime.episodeList ?? const <EpisodeData>[];
-    if (episodes.isEmpty) {
-      if (!mounted) return;
-      setState(() {
-        _episodeHistoryMap.clear();
-      });
-      return;
+    if (anime.episodeList?.isNotEmpty != true) return;
+    try {
+      final history = await EpisodeHistory.load(
+        anime.id,
+        scope: widget.mediaLibraryScope,
+        index: _sharedIndex,
+      );
+      if (!mounted || !identical(_anime, anime)) return;
+      setState(() => _history = history);
+    } catch (error) {
+      debugPrint('[大屏详情] 获取剧集历史失败: $error');
     }
-
-    final missingFiles = <int>{};
-    final futures = episodes.map((episode) async {
-      final index = _sharedIndex;
-      final history = await index.historyFor(
-          anime.id, episode.id, widget.mediaLibraryScope);
-      if (history != null &&
-          !await index.hasPlayableFile(
-              anime.id, episode.id, history, widget.mediaLibraryScope)) {
-        missingFiles.add(episode.id);
-      }
-      return MapEntry<int, WatchHistoryItem?>(episode.id, history);
-    }).toList(growable: false);
-
-    final result = await Future.wait(futures);
-    if (!mounted) return;
-    setState(() {
-      _episodeHistoryMap
-        ..clear()
-        ..addEntries(result);
-      _episodesWithMissingFile
-        ..clear()
-        ..addAll(missingFiles);
-    });
   }
 
   Future<void> _loadDandanplayUserState(BangumiAnime anime) async {
@@ -596,24 +565,16 @@ class _NipaplayLargeScreenAnimeDetailPageState
       final played = await PlaybackService().play(
           sharedPlayable.withMediaLibraryScope(widget.mediaLibraryScope),
           episodeFileSelectionHandled: explicit);
-      if (!played) return;
-      if (!mounted) return;
+      if (!mounted || !played) return;
       Navigator.of(context).maybePop();
       return;
     }
 
     final history = entry.history;
-    final episode = entry.episode;
-    if (history == null ||
-        history.filePath.isEmpty ||
-        (anime != null &&
-            episode != null &&
-            !await _sharedIndex.hasPlayableFile(
-                anime.id, episode.id, history, widget.mediaLibraryScope))) {
+    if (history == null || !entry.hasPlayableSource) {
       _showMessage('媒体库中找不到此剧集的视频文件');
       return;
     }
-    if (!mounted) return;
 
     final playableItem = PlayableItem(
       mediaLibraryScope: widget.mediaLibraryScope,
@@ -626,8 +587,12 @@ class _NipaplayLargeScreenAnimeDetailPageState
     );
 
     context.read<LargeScreenUiSfxService>().playLaunchPlayer();
-    await PlaybackService().play(playableItem);
+    final played = await PlaybackService().play(playableItem);
     if (!mounted) return;
+    if (!played) {
+      if (anime != null) await _loadEpisodeHistories(anime);
+      return;
+    }
     Navigator.of(context).maybePop();
   }
 
@@ -1147,7 +1112,9 @@ class _NipaplayLargeScreenAnimeDetailPageState
     String progressLabel = '';
     Color progressColor = mutedColor;
     final sharedProgress = sharedEpisode?.progress ?? 0.0;
-    if (history != null && history.watchProgress > 0.01) {
+    if (!entry.hasPlayableSource) {
+      progressLabel = '未找到';
+    } else if (history != null && history.watchProgress > 0.01) {
       progressLabel = '${(history.watchProgress * 100).toStringAsFixed(0)}%';
       progressColor =
           isDarkMode ? Colors.orangeAccent : const Color(0xFFB45309);
@@ -1198,9 +1165,11 @@ class _NipaplayLargeScreenAnimeDetailPageState
             Row(
               children: [
                 Icon(
-                  isWatched
-                      ? Icons.check_circle_rounded
-                      : Icons.play_circle_outline_rounded,
+                  !entry.hasPlayableSource
+                      ? Icons.error_outline
+                      : isWatched
+                          ? Icons.check_circle_rounded
+                          : Icons.play_circle_outline_rounded,
                   size: 16,
                   color: isWatched
                       ? (isDarkMode

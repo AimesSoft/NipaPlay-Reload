@@ -3,7 +3,6 @@ import 'package:nipaplay/models/shared_remote_library.dart';
 import 'package:nipaplay/models/watch_history_model.dart';
 import 'package:nipaplay/models/media_library_scope.dart';
 import 'package:nipaplay/services/intro_skip/episode_number_extractor.dart';
-import 'package:nipaplay/utils/local_media_file.dart';
 
 typedef _Number = ({int? season, int episode});
 
@@ -78,8 +77,6 @@ class SharedEpisodeIndex {
     BangumiAnime? anime,
     this.playbackPath,
     this.loadByPath = WatchHistoryManager.getHistoryItem,
-    this.loadMatches = WatchHistoryManager.getMatchedItemsForEpisode,
-    this.isFileMissing = isLocalMediaFileMissing,
   }) {
     _ids.addAll(rows.map((row) => row.id));
     final unique = <(String, int?, String), SharedRemoteEpisode>{};
@@ -176,14 +173,18 @@ class SharedEpisodeIndex {
   final List<EpisodeData> rows;
   final String? Function(SharedRemoteEpisode)? playbackPath;
   final Future<WatchHistoryItem?> Function(String) loadByPath;
-  final Future<List<WatchHistoryItem>> Function(int, int) loadMatches;
-  final Future<bool> Function(String) isFileMissing;
 
   String _path(SharedRemoteEpisode file) =>
       playbackPath == null ? file.streamPath : playbackPath!(file) ?? '';
   final _resolved = <int, SharedRemoteEpisode>{};
   SharedRemoteEpisode? operator [](int detailId) => _resolved[detailId];
   int historyId(int detailId) => _resolved[detailId]?.episodeId ?? detailId;
+
+  /// Rows whose remote file carries another number, or none. Their progress is
+  /// stored under the file's address or number instead of the row's.
+  Iterable<int> get renumbered => _resolved.entries
+      .where((entry) => entry.value.episodeId != entry.key)
+      .map((entry) => entry.key);
 
   bool matchesHistory(int detailId, WatchHistoryItem item) {
     final remote = _resolved[detailId];
@@ -239,29 +240,6 @@ class SharedEpisodeIndex {
       await Future.wait([for (var i = 0; i < 4; i++) read()]);
     }
     return latest;
-  }
-
-  /// Whether [history], or another version of the same episode, still has a
-  /// file to play. Records outlive their files on purpose, so progress survives
-  /// an unplugged drive; a record alone does not make an episode playable.
-  Future<bool> hasPlayableFile(int animeId, int detailId,
-      WatchHistoryItem? history, MediaLibraryScope? scope) async {
-    if (history == null || history.filePath.isEmpty) return false;
-    if (!await isFileMissing(history.filePath)) return true;
-    final List<WatchHistoryItem> matches;
-    try {
-      matches = await loadMatches(animeId, historyId(detailId));
-    } catch (_) {
-      return false;
-    }
-    for (final match in matches) {
-      if (match.filePath != history.filePath &&
-          (scope?.contains(match) ?? true) &&
-          !await isFileMissing(match.filePath)) {
-        return true;
-      }
-    }
-    return false;
   }
 
   Future<WatchHistoryItem?> historyFor(

@@ -756,13 +756,13 @@ class FilePickerService {
     if (io.Platform.isMacOS) {
       final resolvedPath =
           await SecurityBookmarkService.resolveBookmark(originalPath);
-      if (resolvedPath != null && io.File(resolvedPath).existsSync()) {
+      if (resolvedPath != null && await io.File(resolvedPath).exists()) {
         return resolvedPath;
       }
     }
 
     // 首先检查原始路径是否可访问
-    if (io.File(originalPath).existsSync()) {
+    if (await io.File(originalPath).exists()) {
       return originalPath;
     }
 
@@ -775,7 +775,7 @@ class FilePickerService {
         alternativePath = '/private$originalPath';
       }
 
-      if (io.File(alternativePath).existsSync()) {
+      if (await io.File(alternativePath).exists()) {
         return alternativePath;
       }
 
@@ -786,7 +786,7 @@ class FilePickerService {
         final fileName = p.basename(originalPath);
         final docPath = '${appDocDir.path}/Videos/$fileName';
 
-        if (io.File(docPath).existsSync()) {
+        if (await io.File(docPath).exists()) {
           return docPath;
         }
       } catch (e) {

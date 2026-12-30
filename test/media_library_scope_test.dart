@@ -116,6 +116,7 @@ void main() {
       history('smb://c/01.mkv')
     ];
     final service = EpisodeFileSelectionService(
+        isAvailable: (_) async => true,
         loadHistory: (_) async => rows.first,
         loadMatches: (_, __) async => rows);
     final request =
@@ -261,6 +262,7 @@ void main() {
       history('smb://a/01.mkv')
     ];
     final service = EpisodeFileSelectionService(
+        isAvailable: (_) async => true,
         loadHistory: (_) async => rows.first,
         loadMatches: (_, __) async => rows);
     for (final entry in {
