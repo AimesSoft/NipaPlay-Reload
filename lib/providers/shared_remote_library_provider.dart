@@ -897,7 +897,7 @@ class SharedRemoteLibraryProvider extends ChangeNotifier {
       title: watchItem.animeName,
       subtitle: episode.title,
       animeId: anime.animeId,
-      episodeId: episode.episodeId ?? episode.shareId.hashCode,
+      episodeId: episode.episodeId,
       historyItem: watchItem,
       actualPlayUrl: watchItem.filePath,
     );

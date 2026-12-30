@@ -487,12 +487,6 @@ class EpisodeNavigationService {
       return null;
     }
 
-    final resolvedEpisodeId = episode.episodeId ??
-        (episode.entryId.isNotEmpty
-            ? episode.entryId.hashCode
-            : (episode.hash.isNotEmpty
-                ? episode.hash.hashCode
-                : episode.name.hashCode));
 
     return WatchHistoryItem(
       filePath: streamUrl,
@@ -502,7 +496,7 @@ class EpisodeNavigationService {
       episodeTitle: episode.episodeTitle.isNotEmpty
           ? episode.episodeTitle
           : episode.name,
-      episodeId: resolvedEpisodeId,
+      episodeId: episode.episodeId,
       animeId: episode.animeId,
       watchProgress: 0,
       lastPosition: 0,

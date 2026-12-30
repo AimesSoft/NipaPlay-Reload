@@ -9,6 +9,7 @@ import 'package:provider/provider.dart';
 import 'package:nipaplay/models/bangumi_model.dart';
 import 'package:nipaplay/models/playable_item.dart';
 import 'package:nipaplay/models/shared_remote_library.dart';
+import 'package:nipaplay/services/shared_episode_index.dart';
 import 'package:nipaplay/models/watch_history_model.dart';
 import 'package:nipaplay/services/bangumi_service.dart';
 import 'package:nipaplay/services/episode_history.dart';
@@ -113,12 +114,23 @@ class _NipaplayLargeScreenAnimeDetailPageState
   EpisodeHistory _history = EpisodeHistory.empty;
   final Map<int, bool> _dandanplayWatchStatus = <int, bool>{};
 
-  final Map<int, SharedRemoteEpisode> _sharedEpisodeMap =
-      <int, SharedRemoteEpisode>{};
-  final Map<int, PlayableItem> _sharedPlayableMap = <int, PlayableItem>{};
+  SharedEpisodeIndex? _episodeIndex;
+  SharedEpisodeIndex get _sharedIndex {
+    final rows = _anime?.episodeList ?? const <EpisodeData>[];
+    if (!identical(_episodeIndex?.rows, rows)) {
+      _episodeIndex = SharedEpisodeIndex(rows, _sharedEpisodeList,
+          anime: _anime,
+          playbackPath: (file) => _playableForShared(file)?.videoPath);
+    }
+    return _episodeIndex!;
+  }
+
   // 共享媒体库返回的全部剧集（含未匹配到剧集编号的文件），
   // 由 _displayEntries 决定哪些条目需要单独展示。
   final List<SharedRemoteEpisode> _sharedEpisodeList = <SharedRemoteEpisode>[];
+  // 按集数回退匹配时复用的可播放项，避免每次重建都重新构造。
+  final Map<String, PlayableItem> _sharedPlayableByShareId =
+      <String, PlayableItem>{};
 
   bool _isLoadingSharedEpisodes = false;
   String? _sharedEpisodesError;
@@ -148,30 +160,44 @@ class _NipaplayLargeScreenAnimeDetailPageState
     super.dispose();
   }
 
+  PlayableItem? _playableForShared(SharedRemoteEpisode episode) {
+    final builder = widget.sharedEpisodeBuilder;
+    if (builder == null) return null;
+    try {
+      return _sharedPlayableByShareId.putIfAbsent(
+        episode.shareId,
+        () => builder(episode).withMediaLibraryScope(widget.mediaLibraryScope),
+      );
+    } on Exception {
+      return null;
+    }
+  }
+
   List<_EpisodeEntry> get _displayEntries {
     final episodes = _anime?.episodeList ?? const <EpisodeData>[];
-    final entries = <_EpisodeEntry>[
-      for (final episode in episodes)
-        _EpisodeEntry(
-          episode: episode,
-          sharedEpisode: _sharedEpisodeMap[episode.id],
-          sharedPlayable: _sharedPlayableMap[episode.id],
-          history: _history.byEpisode[episode.id],
-        ),
-    ];
+    final usedShareIds = <String>{};
+    final entries = <_EpisodeEntry>[];
+    for (final episode in episodes) {
+      final sharedEpisode = _sharedIndex[episode.id];
+      if (sharedEpisode != null) usedShareIds.add(sharedEpisode.shareId);
+      entries.add(_EpisodeEntry(
+        episode: episode,
+        sharedEpisode: sharedEpisode,
+        sharedPlayable:
+            sharedEpisode == null ? null : _playableForShared(sharedEpisode),
+        history: _history.byEpisode[episode.id],
+      ));
+    }
 
     final builder = widget.sharedEpisodeBuilder;
     if (builder != null) {
-      final matchedIds = <int>{for (final episode in episodes) episode.id};
-      for (final sharedEpisode in _sharedEpisodeList) {
-        final episodeId = sharedEpisode.episodeId;
-        // 已经能对上剧集列表的文件不再重复展示；没有剧集编号、或编号对
-        // 不上当前剧集列表的文件，追加为独立条目，保证始终可以播放。
-        if (episodeId != null && matchedIds.contains(episodeId)) {
+      for (final sharedEpisode in _sharedIndex.unassigned) {
+        if (sharedEpisode.shareId.trim().isEmpty ||
+            !usedShareIds.add(sharedEpisode.shareId)) {
           continue;
         }
-        final playable = builder(sharedEpisode)
-            .withMediaLibraryScope(widget.mediaLibraryScope);
+        final playable = _playableForShared(sharedEpisode);
+        if (playable == null) continue;
         entries.add(_EpisodeEntry(
           sharedEpisode: sharedEpisode,
           sharedPlayable: playable,
@@ -317,9 +343,12 @@ class _NipaplayLargeScreenAnimeDetailPageState
       _rebuildEpisodeFocusNodes(keepEntryKey: selectedEntryKey);
 
       await Future.wait<void>(<Future<void>>[
-        _loadEpisodeHistories(anime),
+        _loadSharedEpisodes().then((_) {
+          if (mounted && identical(_anime, anime)) {
+            return _loadEpisodeHistories(anime);
+          }
+        }),
         _loadDandanplayUserState(anime),
-        _loadSharedEpisodes(),
       ]);
 
       if (!mounted) return;
@@ -368,6 +397,7 @@ class _NipaplayLargeScreenAnimeDetailPageState
       final history = await EpisodeHistory.load(
         anime.id,
         scope: widget.mediaLibraryScope,
+        index: _sharedIndex,
       );
       if (!mounted || !identical(_anime, anime)) return;
       setState(() => _history = history);
@@ -424,9 +454,9 @@ class _NipaplayLargeScreenAnimeDetailPageState
     setState(() {
       _isLoadingSharedEpisodes = true;
       _sharedEpisodesError = null;
-      _sharedEpisodeMap.clear();
-      _sharedPlayableMap.clear();
+      _episodeIndex = null;
       _sharedEpisodeList.clear();
+      _sharedPlayableByShareId.clear();
     });
 
     try {
@@ -434,26 +464,16 @@ class _NipaplayLargeScreenAnimeDetailPageState
       if (!mounted) return;
       setState(() {
         _sharedEpisodeList.addAll(episodes);
-        for (final episode in episodes) {
-          final episodeId = episode.episodeId;
-          if (episodeId == null) {
-            // 未匹配到具体剧集编号的文件不进按编号索引的映射，
-            // 由 _displayEntries 追加为独立条目，保证可以播放。
-            continue;
-          }
-          _sharedEpisodeMap[episodeId] = episode;
-          _sharedPlayableMap[episodeId] = widget.sharedEpisodeBuilder!(episode)
-              .withMediaLibraryScope(widget.mediaLibraryScope);
-        }
+        _episodeIndex = null;
         _isLoadingSharedEpisodes = false;
       });
       _syncEpisodeFocusNodes();
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _sharedEpisodeMap.clear();
-        _sharedPlayableMap.clear();
+        _episodeIndex = null;
         _sharedEpisodeList.clear();
+        _sharedPlayableByShareId.clear();
         _sharedEpisodesError = e.toString();
         _isLoadingSharedEpisodes = false;
       });
@@ -535,8 +555,16 @@ class _NipaplayLargeScreenAnimeDetailPageState
         sharedPlayable != null &&
         sharedEpisode.fileExists) {
       context.read<LargeScreenUiSfxService>().playLaunchPlayer();
-      final played = await PlaybackService()
-          .play(sharedPlayable.withMediaLibraryScope(widget.mediaLibraryScope));
+      final explicit = entry.episode == null;
+      if (explicit &&
+          !(widget.mediaLibraryScope?.containsPath(sharedPlayable.videoPath) ??
+              true)) {
+        _showMessage('文件不属于当前媒体库');
+        return;
+      }
+      final played = await PlaybackService().play(
+          sharedPlayable.withMediaLibraryScope(widget.mediaLibraryScope),
+          episodeFileSelectionHandled: explicit);
       if (!mounted || !played) return;
       Navigator.of(context).maybePop();
       return;
@@ -1077,9 +1105,9 @@ class _NipaplayLargeScreenAnimeDetailPageState
     final isWatched = entry.episode != null &&
         _dandanplayWatchStatus[entry.episode!.id] == true;
     final title = entry.episode?.title ??
-        sharedEpisode?.title ??
-        sharedEpisode?.fileName ??
-        '';
+        ((sharedEpisode?.fileName.isNotEmpty ?? false)
+            ? sharedEpisode!.fileName
+            : sharedEpisode?.title ?? '');
 
     String progressLabel = '';
     Color progressColor = mutedColor;

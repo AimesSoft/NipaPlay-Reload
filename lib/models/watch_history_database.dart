@@ -13,6 +13,7 @@ import 'package:nipaplay/utils/media_identity_resolver.dart';
 import 'package:nipaplay/services/smb_service.dart';
 import 'package:nipaplay/services/webdav_service.dart';
 import 'package:nipaplay/services/anime_deletion_tombstones.dart';
+import 'package:nipaplay/services/database/sqlite_ffi_factory.dart';
 import 'dart:io' as io;
 
 class WatchHistoryBulkMergeResult {
@@ -104,7 +105,7 @@ class WatchHistoryDatabase {
       return;
     }
     sqfliteFfiInit();
-    databaseFactory = databaseFactoryFfi;
+    databaseFactory = appDatabaseFactoryFfi;
     _ffiInitialized = true;
   }
 

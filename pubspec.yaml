@@ -130,6 +130,7 @@ dependencies:
       ref: 79dc1ac13b94d593e2361bf10b5ed8bdd225d3db
       path: packages/sqflite_tvos
   sqflite_common_ffi: ^2.3.3  # 用于桌面平台
+  sqlite3: ^2.9.4  # Linux 上指定 libsqlite3 的加载名
   video_player: 2.9.5
   video_player_tvos:
     git:

@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:nipaplay/models/database/anime_episode_relation.dart';
 import 'package:nipaplay/models/database/asset_record.dart';
 import 'package:nipaplay/services/database/sql.dart';
+import 'package:nipaplay/services/database/sqlite_ffi_factory.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 part 'database_anime_episode_repository.dart';
@@ -24,7 +25,7 @@ class DatabaseService {
     sqfliteFfiInit();
     await DatabaseSql.load();
 
-    final database = await databaseFactoryFfi.openDatabase(
+    final database = await appDatabaseFactoryFfi.openDatabase(
       dbFilePath,
       options: OpenDatabaseOptions(
         version: 3,

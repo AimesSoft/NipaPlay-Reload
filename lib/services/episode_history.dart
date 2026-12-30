@@ -5,6 +5,7 @@ import 'package:flutter/services.dart' show PlatformException;
 import 'package:nipaplay/models/media_library_scope.dart';
 import 'package:nipaplay/models/watch_history_model.dart';
 import 'package:nipaplay/services/file_picker_service.dart';
+import 'package:nipaplay/services/shared_episode_index.dart';
 import 'package:nipaplay/utils/platform_identity.dart' as platform;
 
 typedef EpisodeFileCheck = Future<bool> Function(String path);
@@ -73,6 +74,7 @@ class EpisodeHistory {
   static Future<EpisodeHistory> load(
     int animeId, {
     MediaLibraryScope? scope,
+    SharedEpisodeIndex? index,
     Future<List<WatchHistoryItem>> Function(int) loadItems =
         WatchHistoryManager.getHistoryItemsByAnimeId,
     EpisodeFileCheck isAvailable = isEpisodeFileAvailable,
@@ -106,12 +108,25 @@ class EpisodeHistory {
       }
     }
     // Progress survives deletion. Never use this cursor as a playback path.
-    for (final item in rows) {
+    void consider(WatchHistoryItem item) {
       if (played(item) &&
           (lastWatched == null ||
-              item.lastWatchTime.isAfter(lastWatched.lastWatchTime))) {
+              item.lastWatchTime.isAfter(lastWatched!.lastWatchTime))) {
         lastWatched = item;
       }
+    }
+
+    rows.forEach(consider);
+    if (index != null) {
+      await Future.wait(index.renumbered.map((id) async {
+        final item = await index.historyFor(animeId, id, scope);
+        if (item == null) {
+          byEpisode.remove(id);
+        } else {
+          byEpisode[id] = item;
+          consider(item);
+        }
+      }));
     }
     return EpisodeHistory._(byEpisode, lastWatched);
   }
