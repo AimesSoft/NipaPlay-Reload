@@ -1675,10 +1675,8 @@ class ErikaPlayerAdapter
   /// startup. Empty where there is no choice.
   static List<ErikaGpu> get graphicsAdapters => ErikaGpus.available;
 
-  /// The erika_flutter plugin's channel. The GPU calls go through it rather
-  /// than ErikaPlayer's own GPU methods: tvOS pins erika_flutter 0.3.4 and
-  /// HarmonyOS builds its own fork, and this file is compiled for both, where
-  /// those 0.3.9 members do not exist. Only Windows answers them.
+  /// The erika_flutter plugin's channel for the GPU calls. Only the Windows
+  /// plugin answers them.
   static const _erikaChannel = MethodChannel('erika_flutter/player');
 
   static Future<void> loadGraphicsAdapters() async {
