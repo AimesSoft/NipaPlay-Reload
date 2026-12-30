@@ -157,10 +157,16 @@ class DesktopMultiWindow {
   static final _DesktopWindowRegistry _registry = _DesktopWindowRegistry();
   static int _nextWindowId = 1;
 
+  /// Whether same-engine secondary windows can be created.
+  ///
+  /// Windows is excluded. windows/runner/main.cpp runs Dart on its own thread
+  /// (UIThreadPolicy::RunOnSeparateThread). Flutter creates the window from that
+  /// thread and then waits for the same thread to add the view, so Dart never
+  /// resumes and the whole app freezes (#1236). Only re-enable Windows together
+  /// with merged platform and UI threads.
   static bool get isSupported {
     if (kIsWeb) return false;
     return defaultTargetPlatform == TargetPlatform.macOS ||
-        defaultTargetPlatform == TargetPlatform.windows ||
         defaultTargetPlatform == TargetPlatform.linux;
   }
 
@@ -190,8 +196,7 @@ class DesktopMultiWindow {
   }) async {
     if (!isSupported) {
       throw UnsupportedError(
-        'Same-engine desktop windows are only supported on macOS, Windows, '
-        'and Linux.',
+        'Same-engine desktop windows are only supported on macOS and Linux.',
       );
     }
 

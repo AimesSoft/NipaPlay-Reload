@@ -226,34 +226,35 @@ class _GeneralSettingsContentState extends State<GeneralSettingsContent> {
                 onTap: _resetStartupWindowSize,
               ),
             ],
-            AdaptiveSettingsTile<DesktopPictureInPicturePosition>.dropdown(
-              title: _text(
-                context,
-                '画中画停靠位置',
-                '畫中畫停靠位置',
-                'Picture-in-Picture Position',
+            if (DesktopPlayerWindowService.isFeatureEnabled)
+              AdaptiveSettingsTile<DesktopPictureInPicturePosition>.dropdown(
+                title: _text(
+                  context,
+                  '画中画停靠位置',
+                  '畫中畫停靠位置',
+                  'Picture-in-Picture Position',
+                ),
+                subtitle: _text(
+                  context,
+                  '进入画中画时停靠到当前屏幕的位置',
+                  '進入畫中畫時停靠到目前螢幕的位置',
+                  'Where the picture-in-picture window docks on its screen.',
+                ),
+                icon: Icons.picture_in_picture_alt_outlined,
+                phoneIcon: cupertino.CupertinoIcons.rectangle_on_rectangle,
+                items: _pictureInPicturePositionItems(context),
+                onChanged: (position) async {
+                  setState(() {
+                    _pictureInPicturePosition = position;
+                  });
+                  await DesktopPictureInPicturePreferences.savePosition(
+                    position,
+                  );
+                  await DesktopPlayerWindowService.instance
+                      .updatePictureInPicturePlacement(position);
+                },
+                dropdownKey: _pictureInPicturePositionDropdownKey,
               ),
-              subtitle: _text(
-                context,
-                '进入画中画时停靠到当前屏幕的位置',
-                '進入畫中畫時停靠到目前螢幕的位置',
-                'Where the picture-in-picture window docks on its screen.',
-              ),
-              icon: Icons.picture_in_picture_alt_outlined,
-              phoneIcon: cupertino.CupertinoIcons.rectangle_on_rectangle,
-              items: _pictureInPicturePositionItems(context),
-              onChanged: (position) async {
-                setState(() {
-                  _pictureInPicturePosition = position;
-                });
-                await DesktopPictureInPicturePreferences.savePosition(
-                  position,
-                );
-                await DesktopPlayerWindowService.instance
-                    .updatePictureInPicturePlacement(position);
-              },
-              dropdownKey: _pictureInPicturePositionDropdownKey,
-            ),
           ],
         ),
       );

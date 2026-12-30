@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:kmbal_ionicons/kmbal_ionicons.dart';
+import 'package:nipaplay/services/desktop_player_window_service.dart';
 import 'package:nipaplay/settings/adaptive_settings_widgets.dart';
 import 'package:nipaplay/utils/hotkey_service.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/blur_dialog.dart';
@@ -23,6 +24,15 @@ class _ShortcutsSettingsPageState extends State<ShortcutsSettingsPage> {
 
   // 记录当前正在录制的动作
   String? _recordingAction;
+
+  static const Set<String> _detachedPlayerActions = {
+    'toggle_picture_in_picture',
+    'toggle_detached_player',
+  };
+
+  bool _isActionAvailable(String action) =>
+      DesktopPlayerWindowService.isFeatureEnabled ||
+      !_detachedPlayerActions.contains(action);
 
   // 动作标签映射
   final Map<String, String> _actionLabels = {
@@ -368,7 +378,9 @@ class _ShortcutsSettingsPageState extends State<ShortcutsSettingsPage> {
     String? conflictAction;
 
     for (final entry in _shortcuts!.entries) {
-      if (entry.key != _recordingAction && entry.value == shortcut) {
+      if (entry.key != _recordingAction &&
+          _isActionAvailable(entry.key) &&
+          entry.value == shortcut) {
         hasConflict = true;
         conflictAction = _actionLabels[entry.key] ?? entry.key;
         break;
@@ -432,7 +444,8 @@ class _ShortcutsSettingsPageState extends State<ShortcutsSettingsPage> {
                       onTap: _resetToDefaults,
                     ),
                     const Divider(color: Colors.white12, height: 1),
-                    for (final action in _actionLabels.keys) ...[
+                    for (final action
+                        in _actionLabels.keys.where(_isActionAvailable)) ...[
                       AdaptiveSettingsTile<void>.hotkey(
                         title: _actionLabels[action]!,
                         subtitle: _actionDescriptions[action] ?? '',

@@ -1,3 +1,4 @@
+import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:nipaplay/constants/settings_keys.dart';
@@ -73,7 +74,10 @@ class SettingsProvider with ChangeNotifier {
   bool get externalPlayerAutoSwitchToDanmakuConsole =>
       _externalPlayerAutoSwitchToDanmakuConsole;
   bool get externalPlayerShrinkWindow => _externalPlayerShrinkWindow;
-  bool get externalPlayerConsoleWindowMode => _externalPlayerConsoleWindowMode;
+  /// Falls back to the console tab where secondary windows are unavailable, even
+  /// if an older version saved this as enabled. The saved value is kept.
+  bool get externalPlayerConsoleWindowMode =>
+      _externalPlayerConsoleWindowMode && DesktopMultiWindow.isSupported;
   String get githubProxyUrl => _githubProxyUrl;
   double get danmakuSupersample => _danmakuSupersample;
 

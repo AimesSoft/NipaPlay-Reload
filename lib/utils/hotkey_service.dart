@@ -410,18 +410,20 @@ class HotkeyService extends ChangeNotifier {
     _registerHotkeySync('step_backward', '逐帧后退', _handleStepBackward);
     // 注册窗口适配视频热键
     _registerHotkeySync('resize_to_video', '窗口适配视频', _handleResizeToVideo);
-    // 注册画中画热键
-    _registerHotkeySync(
-      'toggle_picture_in_picture',
-      '切换画中画',
-      _handleTogglePictureInPicture,
-    );
-    // 注册独立窗口热键
-    _registerHotkeySync(
-      'toggle_detached_player',
-      '切换独立窗口',
-      _handleToggleDetachedPlayer,
-    );
+    if (DesktopPlayerWindowService.isFeatureEnabled) {
+      // 注册画中画热键
+      _registerHotkeySync(
+        'toggle_picture_in_picture',
+        '切换画中画',
+        _handleTogglePictureInPicture,
+      );
+      // 注册独立窗口热键
+      _registerHotkeySync(
+        'toggle_detached_player',
+        '切换独立窗口',
+        _handleToggleDetachedPlayer,
+      );
+    }
     // 注册ESC键退出全屏
     _registerEscapeKeySync();
   }
