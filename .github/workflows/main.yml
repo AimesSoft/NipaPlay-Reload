@@ -12,6 +12,11 @@ on:
         required: true
         default: true
         type: boolean
+      submit_mac_and_tv_for_review:
+        description: 'Build the Mac and Apple TV App Store versions and submit them for App Review'
+        required: true
+        default: true
+        type: boolean
       publish_ios_from_run_id:
         description: 'Publish iOS from artifacts in an existing workflow run; skips all builds when set'
         required: false
@@ -633,6 +638,28 @@ jobs:
         if: always()
         shell: bash
         run: rm -f "$RUNNER_TEMP/app-store-connect-api-key.json"
+
+  Publish-Mac-and-TV-App-Store:
+    name: Publish Mac and Apple TV to App Store Connect
+    needs: [Publish, Build-macOS]
+    if: success() && inputs.submit_mac_and_tv_for_review
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/apple-store-submission.yml
+    with:
+      release-tag: v${{ needs.Build-macOS.outputs.version }}
+    secrets:
+      IOS_DISTRIBUTION_CERTIFICATE_BASE64: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_BASE64 }}
+      IOS_DISTRIBUTION_CERTIFICATE_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_PASSWORD }}
+      MAC_INSTALLER_CERTIFICATE_BASE64: ${{ secrets.MAC_INSTALLER_CERTIFICATE_BASE64 }}
+      MAC_INSTALLER_CERTIFICATE_PASSWORD: ${{ secrets.MAC_INSTALLER_CERTIFICATE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APP_STORE_CONNECT_API_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_API_PRIVATE_KEY }}
+      APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+      APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+      RELEASE_AI_TOKEN: ${{ secrets.RELEASE_AI_TOKEN }}
 
   Publish-iOS-Existing-Run:
     name: Publish existing iOS artifact to App Store Connect
