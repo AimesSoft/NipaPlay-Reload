@@ -826,12 +826,6 @@ extension DashboardHomePageSectionsBuild on _DashboardHomePageState {
       return null;
     }
 
-    final resolvedEpisodeId = episode.episodeId ??
-        (episode.entryId.isNotEmpty
-            ? episode.entryId.hashCode
-            : (episode.hash.isNotEmpty
-                ? episode.hash.hashCode
-                : episode.name.hashCode));
 
     final shareKey = episode.entryId.isNotEmpty
         ? episode.entryId
@@ -845,7 +839,7 @@ extension DashboardHomePageSectionsBuild on _DashboardHomePageState {
       streamPath: streamUrl,
       fileExists: true,
       animeId: episode.animeId,
-      episodeId: resolvedEpisodeId,
+      episodeId: episode.episodeId,
       duration: episode.duration,
       lastPosition: 0,
       progress: 0,

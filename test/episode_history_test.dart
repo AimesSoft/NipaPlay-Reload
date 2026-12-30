@@ -7,6 +7,9 @@ import 'package:nipaplay/models/playable_item.dart';
 import 'package:nipaplay/models/watch_history_database.dart';
 import 'package:nipaplay/models/watch_history_model.dart';
 import 'package:nipaplay/services/episode_file_selection_service.dart';
+import 'package:nipaplay/models/bangumi_model.dart';
+import 'package:nipaplay/models/shared_remote_library.dart';
+import 'package:nipaplay/services/shared_episode_index.dart';
 import 'package:nipaplay/services/episode_history.dart';
 import 'package:nipaplay/utils/storage_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -159,6 +162,64 @@ void main() {
         isAvailable: (path) async => path != '/2.mkv');
     expect(history.lastWatched, same(finished));
     expect(history.byEpisode.keys, [1, 3]);
+  });
+
+  test('a remote file with another number supplies progress to its row',
+      () async {
+    const url = 'http://server/api/v1/stream/first';
+    final stored = WatchHistoryItem(
+      filePath: url,
+      animeName: 'Show',
+      animeId: 7,
+      episodeId: 900,
+      watchProgress: .4,
+      lastPosition: 400,
+      duration: 1000,
+      lastWatchTime: DateTime(2026, 12, 2),
+    );
+    // A record saved under the row's own number belongs to some other file.
+    final unrelated = WatchHistoryItem(
+      filePath: 'http://server/api/v1/stream/other',
+      animeName: 'Show',
+      animeId: 7,
+      episodeId: 2,
+      watchProgress: .1,
+      lastPosition: 100,
+      duration: 1000,
+      lastWatchTime: DateTime(2026, 12, 1),
+    );
+    final index = SharedEpisodeIndex(
+      [EpisodeData(id: 1, title: '第1话'), EpisodeData(id: 2, title: '第2话')],
+      [
+        SharedRemoteEpisode(
+            shareId: 'first',
+            title: '第1话',
+            fileName: '',
+            streamPath: url,
+            fileExists: true,
+            episodeId: 900),
+        SharedRemoteEpisode(
+            shareId: 'second',
+            title: '第2话',
+            fileName: '',
+            streamPath: 'http://server/api/v1/stream/second',
+            fileExists: true),
+      ],
+      loadByPath: (path) async => path == url ? stored : null,
+    );
+    expect(index.renumbered, unorderedEquals([1, 2]));
+
+    final history = await EpisodeHistory.load(
+      7,
+      index: index,
+      loadItems: (_) async => [unrelated],
+      isAvailable: (_) async => true,
+    );
+
+    expect(history.byEpisode[1], same(stored));
+    expect(history.byEpisode.containsKey(2), isFalse);
+    expect(history.lastWatched, same(stored));
+    expect(index.matchesHistory(1, history.lastWatched!), isTrue);
   });
 
   test('a long series bounds concurrent checks and preserves preference order',

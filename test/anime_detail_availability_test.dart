@@ -10,6 +10,8 @@ import 'package:nipaplay/app/app_display_surface.dart';
 import 'package:nipaplay/app/app_display_surface_scope.dart';
 import 'package:nipaplay/models/bangumi_model.dart';
 import 'package:nipaplay/models/media_library_scope.dart';
+import 'package:nipaplay/models/playable_item.dart';
+import 'package:nipaplay/models/shared_remote_library.dart';
 import 'package:nipaplay/models/watch_history_database.dart';
 import 'package:nipaplay/models/watch_history_model.dart';
 import 'package:nipaplay/pages/anime_detail_page.dart';
@@ -54,12 +56,40 @@ void main() {
       );
   final completed = series(94102, 10);
   final partial = series(94103, 20);
+  // The remote library numbers its first file differently from the detail row.
+  const remoteUrl = 'http://server/api/v1/stream/first';
+  const remoteScope = MediaLibraryScope(MediaLibraryScopeKind.dandanplay);
+  final renumbered = BangumiAnime(
+    id: 94104,
+    name: 'Remote',
+    nameCn: 'Remote',
+    imageUrl: '',
+    language: 'zh',
+    tags: ['fixture'],
+    episodeList: [
+      EpisodeData(id: 41, title: '第1话'),
+      EpisodeData(id: 42, title: '第2话'),
+    ],
+  );
+  Future<List<SharedRemoteEpisode>> loadRemote() async => [
+        SharedRemoteEpisode(
+            shareId: 'first',
+            title: '第1话',
+            fileName: '',
+            streamPath: remoteUrl,
+            fileExists: true,
+            episodeId: 9901),
+      ];
+  PlayableItem buildRemote(SharedRemoteEpisode file) => PlayableItem(
+      videoPath: file.streamPath,
+      animeId: renumbered.id,
+      episodeId: file.episodeId);
   late Directory root;
   setUpAll(() async {
     SharedPreferences.setMockInitialValues({
       NetworkSettings.autoRegionKey: NetworkSettings.autoRegionOverseas,
       NetworkSettings.autoRegionAtKey: DateTime.now().millisecondsSinceEpoch,
-      for (final resume in [completed, partial])
+      for (final resume in [completed, partial, renumbered])
         'bangumi_detail_${resume.id}': jsonEncode({
           'timestamp': DateTime.now().millisecondsSinceEpoch,
           'animeDetail': resume.toJson(),
@@ -127,6 +157,18 @@ void main() {
         if (episode.id % 10 == 2) await file.delete();
       }
     }
+    await database.insertOrUpdateWatchHistory(WatchHistoryItem(
+      filePath: remoteUrl,
+      animeName: renumbered.name,
+      animeId: renumbered.id,
+      episodeId: 9901,
+      episodeTitle: '第1话',
+      lastWatchTime: DateTime(2026),
+      lastPosition: 4000,
+      duration: 10000,
+      watchProgress: 0.4,
+      isFromScan: false,
+    ));
     await WatchHistoryManager.initialize();
   });
   tearDownAll(() async {
@@ -209,6 +251,52 @@ void main() {
     });
   }
 
+  testWidgets('a renumbered remote file stays playable with its progress',
+      (tester) async {
+    await mount(
+        tester,
+        AnimeDetailPage(
+            animeId: renumbered.id,
+            mediaLibraryScope: remoteScope,
+            sharedEpisodeLoader: loadRemote,
+            sharedEpisodeBuilder: buildRemote),
+        find.text('继续观看'));
+    final cards = tester
+        .widgetList<ImmersiveEpisodeCard>(find.byType(ImmersiveEpisodeCard))
+        .toList();
+    expect(cards.map((card) => card.isUnavailable), [false, true]);
+    expect(cards.map((card) => card.isCurrent), [true, false]);
+    expect(cards.first.progress, 0.4);
+    expect(cards.first.onTap, isNotNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('television detail matches a renumbered remote file',
+      (tester) async {
+    const charging = MethodChannel('dev.fluttercommunity.plus/charging');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(charging, (_) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(charging, null));
+    await mount(
+        tester,
+        NipaplayLargeScreenModeScope(
+          isActive: true,
+          child: NipaplayLargeScreenAnimeDetailPage(
+              animeId: renumbered.id,
+              mediaLibraryScope: remoteScope,
+              animeLoader: (_) async => renumbered,
+              sharedEpisodeLoader: loadRemote,
+              sharedEpisodeBuilder: buildRemote),
+        ),
+        find.text('40%'));
+    // The file belongs to the first row instead of being listed a third time.
+    expect(find.text('剧集: 2'), findsOneWidget);
+    expect(find.text('可播放: 1'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('secondary click targets its episode without starting playback',
       (tester) async {
     String? copied;
@@ -256,6 +344,8 @@ void main() {
     await open(cards.last);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();
+    // Let the last copy notice expire.
+    await tester.pump(const Duration(seconds: 3));
     expect(menu, findsNothing);
     expect(tester.takeException(), isNull);
   });

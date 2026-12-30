@@ -108,6 +108,15 @@ class EpisodeFileSelectionService {
           : null;
     }
 
+    // A stale record can exist for the same stream URL while carrying a
+    // different anime/episode — e.g. a TMDB-matched history row written before
+    // the file was matched in 弹弹play. Such a record must not suppress the
+    // authoritative remote item, or the episode reports "no file" despite a
+    // valid stream URL.
+    final storedIsUsable = stored != null &&
+        stored.animeId == animeId &&
+        stored.episodeId == episodeId &&
+        stored.animeName.trim().isNotEmpty;
     // Remote hosts supply files which may never have been saved on this client.
     // Include that authoritative request alongside locally remembered versions.
     final suppliedRemote = scope != null &&
@@ -117,7 +126,7 @@ class EpisodeFileSelectionService {
               MediaLibraryScopeKind.jellyfin,
               MediaLibraryScopeKind.emby
             }.contains(scope.kind) &&
-            stored == null &&
+            !storedIsUsable &&
             history != null &&
             inScope(history) &&
             history.animeName.trim().isNotEmpty &&
@@ -129,9 +138,11 @@ class EpisodeFileSelectionService {
       final items = await _loadMatches(animeId, episodeId);
       if (suppliedRemote == null) return items;
       final current = await _loadHistory(suppliedRemote.filePath);
-      return current != null && current.animeName.trim().isEmpty
-          ? items
-          : [...items, current ?? suppliedRemote];
+      final currentIsUsable = current != null &&
+          current.animeId == animeId &&
+          current.episodeId == episodeId &&
+          current.animeName.trim().isNotEmpty;
+      return [...items, currentIsUsable ? current : suppliedRemote];
     }
 
     final matches = await loadMatches();
@@ -174,8 +185,14 @@ class EpisodeFileSelectionService {
       final aliases = scoped.where((match) =>
           EpisodeFileCandidate(match).identity == candidate.identity);
       for (final alias in aliases) {
+        // An unsaved host listing has no local record to clear. In
+        // particular, never clear an unrelated TMDB row for the same URL.
+        if (identical(alias, suppliedRemote)) continue;
         if (!await _clearMatch(alias)) return false;
       }
+      // A remote listing stays authoritative on the next visit, but an
+      // already open chooser must never play a candidate it just unlinked.
+      byIdentity.remove(candidate.identity);
       return true;
     });
     if (cancelled() ||
