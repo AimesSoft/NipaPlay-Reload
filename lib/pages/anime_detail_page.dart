@@ -243,6 +243,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
   final Map<int, Future<WatchHistoryItem?>> _episodeHistoryFutures = {};
   // 已完成解析的历史记录缓存，供同步判断剧集是否有可播放资源。
   final Map<int, WatchHistoryItem?> _resolvedEpisodeHistory = {};
+  final Set<int> _episodesWithMissingFile = {};
   bool _isLoadingSharedEpisodes = false;
   String? _sharedEpisodesError;
   bool _isLoadingPlaybackEpisodes = false;
@@ -1051,7 +1052,8 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
 
     if (historyState == ConnectionState.done &&
         historyItem != null &&
-        historyItem.filePath.isNotEmpty) {
+        await _sharedIndex.hasPlayableFile(
+            anime.id, episode.id, historyItem, _mediaLibraryScope)) {
       final filePath = historyItem.filePath;
       // Choose among all matches before checking any single file's availability.
       final playableItem = PlayableItem(
@@ -2296,6 +2298,8 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
                       }
                       isFromScan = historyItem.isFromScan;
                     }
+                    final fileMissing = historyItem != null &&
+                        !_episodeHasPlayableResource(episode);
 
                     if (progress > 0.95) {
                       leadingIcon = Icon(Ionicons.checkmark_circle,
@@ -2306,7 +2310,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
                       leadingIcon = Icon(Ionicons.play_circle_outline,
                           color: iconColor, size: 16);
                       progressText = '${(progress * 100).toStringAsFixed(0)}%';
-                    } else if (isFromScan) {
+                    } else if (isFromScan && !fileMissing) {
                       leadingIcon = Icon(Ionicons.play_circle_outline,
                           color: progressGreen.withOpacity(0.8), size: 16);
                       progressText = '未播放';
@@ -2316,7 +2320,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
                       progressText = sourceAvailabilityLabel;
                     } else if (historySnapshot.connectionState ==
                             ConnectionState.done &&
-                        historyItem == null) {
+                        (historyItem == null || fileMissing)) {
                       leadingIcon = Icon(Ionicons.play_circle_outline,
                           color: secondaryTextColor.withOpacity(0.4), size: 16);
                       progressText = '未找到';
@@ -2801,8 +2805,16 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
       final sourceHistory = _playbackEpisodeMap[episode.id]?.historyItem;
       final result = sourceHistory ??
           await index.historyFor(anime.id, episode.id, _mediaLibraryScope);
+      final fileMissing = result != null &&
+          !await index.hasPlayableFile(
+              anime.id, episode.id, result, _mediaLibraryScope);
       if (identical(index, _episodeIndex)) {
         _resolvedEpisodeHistory[episode.id] = result;
+        if (fileMissing) {
+          _episodesWithMissingFile.add(episode.id);
+        } else {
+          _episodesWithMissingFile.remove(episode.id);
+        }
       }
       return result;
     });
@@ -2812,7 +2824,9 @@ class _AnimeDetailPageState extends State<AnimeDetailPage>
   bool _episodeHasPlayableResource(EpisodeData episode) {
     if (_sourcePlayableAvailableForEpisode(episode)) return true;
     final history = _resolvedEpisodeHistory[episode.id];
-    return history != null && history.filePath.isNotEmpty;
+    return history != null &&
+        history.filePath.isNotEmpty &&
+        !_episodesWithMissingFile.contains(episode.id);
   }
 
   Future<void> _playImmersiveEpisode(
