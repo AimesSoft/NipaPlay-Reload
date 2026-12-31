@@ -28,6 +28,10 @@ inputs:
     description: 'Apple App-specific Password for notarization'
     required: false
     default: ''
+  app-store-build-number:
+    description: 'Build the Mac App Store variant with this build number instead of installers'
+    required: false
+    default: ''
 outputs:
   dmg-path:
     description: '生成的 DMG 文件路径'
@@ -172,6 +176,8 @@ runs:
 
     - name: Build macOS App
       shell: bash
+      env:
+        APP_STORE_BUILD_NUMBER: ${{ inputs.app-store-build-number }}
       run: |
         set -euo pipefail
 
@@ -202,6 +208,13 @@ runs:
             flutter_args+=(--dart-define=APPLE_TEAM_ID=$APPLE_TEAM_ID)
           fi
 
+          if [ -n "$APP_STORE_BUILD_NUMBER" ]; then
+            flutter_args+=(
+              --dart-define=NIPAPLAY_APP_STORE=true
+              "--build-number=$APP_STORE_BUILD_NUMBER"
+            )
+          fi
+
           "${flutter_args[@]}"
 
           rm -rf "$derived_data_path"
@@ -225,6 +238,12 @@ runs:
             echo "❌ 构建产物不存在: $app_path"
             ls -la "${derived_data_path}/Build/Products/Release" || true
             exit 1
+          fi
+
+          if [ -n "$APP_STORE_BUILD_NUMBER" ]; then
+            # The product as Xcode left it: no debug symbols, not signed yet.
+            mkdir -p build/app-store-macos
+            ditto -c -k --keepParent "$app_path" build/app-store-macos/NipaPlay-unsigned.zip
           fi
 
           rm -rf "$(dirname "$staged_app_path")"
@@ -253,6 +272,7 @@ runs:
         done < "$MACOS_VARIANTS_FILE"
 
     - name: Copy mdk.framework.dSYM to App Bundle
+      if: inputs.app-store-build-number == ''
       shell: bash
       run: |
         set -euo pipefail
@@ -295,6 +315,7 @@ runs:
         fi
 
     - name: Sign macOS App
+      if: inputs.app-store-build-number == ''
       shell: bash
       run: |
         set -euo pipefail
@@ -407,6 +428,7 @@ runs:
         fi
 
     - name: Notarize macOS App
+      if: inputs.app-store-build-number == ''
       shell: bash
       run: |
         set -euo pipefail
@@ -516,6 +538,7 @@ runs:
         fi
 
     - name: Package macOS installers
+      if: inputs.app-store-build-number == ''
       id: package
       shell: bash
       run: |

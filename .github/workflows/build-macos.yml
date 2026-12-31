@@ -11,6 +11,14 @@ on:
         description: 'Explicitly allow diagnostic builds without signing credentials'
         type: boolean
         default: false
+      ref:
+        description: 'Commit, branch or tag to build; empty builds the commit of the run'
+        type: string
+        default: ''
+      app-store-build-number:
+        description: 'Build the unsigned Mac App Store variant with this build number instead of installers'
+        type: string
+        default: ''
     secrets:
       MACOS_CERTIFICATE_BASE64:
         description: 'macOS Distribution Certificate (Base64)'
@@ -72,6 +80,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref }}
           token: ${{ github.token }}
           fetch-depth: 0
           submodules: recursive
@@ -312,6 +321,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref }}
           token: ${{ github.token }}
           fetch-depth: 0
           submodules: recursive
@@ -382,13 +392,24 @@ jobs:
         with:
           app-version: ${{ needs.prepare.outputs.version }}
           build-architectures: ${{ matrix.architecture }}
+          app-store-build-number: ${{ inputs.app-store-build-number }}
           macos-certificate-base64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
           macos-certificate-password: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           apple-team-id: ${{ secrets.APPLE_TEAM_ID }}
           apple-id: ${{ secrets.APPLE_ID }}
           apple-app-password: ${{ secrets.APPLE_APP_PASSWORD }}
 
+      - name: Upload unsigned Mac App Store application
+        if: inputs.app-store-build-number != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-store-macOS-unsigned
+          path: build/app-store-macos/NipaPlay-unsigned.zip
+          if-no-files-found: error
+          compression-level: 0
+
       - name: Upload macOS Artifacts
+        if: inputs.app-store-build-number == ''
         uses: actions/upload-artifact@v4
         with:
           name: release-macOS-${{ matrix.architecture }}
@@ -403,12 +424,13 @@ jobs:
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dart-symbols-macOS-${{ matrix.architecture }}
+          name: dart-symbols-macOS-${{ matrix.architecture }}${{ inputs.app-store-build-number != '' && '-app-store' || '' }}
           path: build/symbols-macos/${{ matrix.architecture }}/
           if-no-files-found: warn
 
   compatibility:
     name: Run packaged app on macOS 15
+    if: inputs.app-store-build-number == ''
     needs: build
     uses: ./.github/workflows/smoke-macos.yml
     with:

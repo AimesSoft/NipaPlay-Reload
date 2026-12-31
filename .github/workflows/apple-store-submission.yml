@@ -1,0 +1,547 @@
+name: Apple Store Submission
+
+# Submits a published release to the Mac and Apple TV App Stores. The release
+# workflow calls this after publishing; run it by hand to retry one platform.
+# iPhone and iPad are submitted by the release workflow itself.
+#
+# The applications are rebuilt from the release tag with NIPAPLAY_APP_STORE=true,
+# which hides sponsorship entry points. Signing only uses identities stored in
+# the repository secrets; nothing here creates or revokes a certificate.
+on:
+  workflow_dispatch:
+    inputs:
+      release-tag:
+        description: 'Published release to submit, for example v1.11.14'
+        required: true
+        type: string
+      mac:
+        description: 'Submit the Mac version'
+        required: false
+        default: true
+        type: boolean
+      tvos:
+        description: 'Submit the Apple TV version'
+        required: false
+        default: true
+        type: boolean
+      mac-build-run-id:
+        description: 'Reuse the unsigned Mac application built by this earlier run'
+        required: false
+        default: ''
+        type: string
+  workflow_call:
+    inputs:
+      release-tag:
+        description: 'Published release to submit, for example v1.11.14'
+        required: true
+        type: string
+      mac:
+        description: 'Submit the Mac version'
+        required: false
+        default: true
+        type: boolean
+      tvos:
+        description: 'Submit the Apple TV version'
+        required: false
+        default: true
+        type: boolean
+      mac-build-run-id:
+        description: 'Reuse the unsigned Mac application built by this earlier run'
+        required: false
+        default: ''
+        type: string
+    secrets:
+      IOS_DISTRIBUTION_CERTIFICATE_BASE64:
+        required: true
+      IOS_DISTRIBUTION_CERTIFICATE_PASSWORD:
+        required: true
+      MAC_INSTALLER_CERTIFICATE_BASE64:
+        required: true
+      MAC_INSTALLER_CERTIFICATE_PASSWORD:
+        required: true
+      APPLE_TEAM_ID:
+        required: true
+      APP_STORE_CONNECT_API_PRIVATE_KEY:
+        required: true
+      APP_STORE_CONNECT_API_KEY_ID:
+        required: true
+      APP_STORE_CONNECT_ISSUER_ID:
+        required: true
+      RELEASE_AI_TOKEN:
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+  id-token: write
+
+concurrency:
+  group: apple-store-submission
+  cancel-in-progress: false
+
+env:
+  SOURCE_TAG: ${{ inputs.release-tag }}
+  APP_BUNDLE_ID: com.aimessoft.nipaplay
+  FASTLANE_SKIP_UPDATE_CHECK: "1"
+  FASTLANE_HIDE_CHANGELOG: "1"
+  FASTLANE_DISABLE_COLORS: "1"
+
+jobs:
+  source:
+    name: Check the release
+    runs-on: ubuntu-24.04
+    outputs:
+      build-number: ${{ steps.release.outputs.build-number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release-tag }}
+      - name: Read the version and choose a build number
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(awk '/^version:/ {print $2; exit}' pubspec.yaml)"
+          test "v$version" = "$SOURCE_TAG"
+          notes="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$SOURCE_TAG" --jq .body)"
+          if ! grep -qE '^ *[-*] ' <<< "$notes"; then
+            echo "::error::The release page of $SOURCE_TAG lists no changes. Fill it in, then run this workflow again."
+            exit 1
+          fi
+          # Mac build numbers must keep rising across versions: 1.12.3 -> 11203.
+          # Minutes since the epoch tell repeated builds of one version apart.
+          IFS=. read -r major minor patch <<< "$version"
+          echo "build-number=$((major * 10000 + minor * 100 + patch)).$(($(date +%s) / 60))" >> "$GITHUB_OUTPUT"
+
+  macos-build:
+    name: Build the Mac App Store variant
+    if: inputs.mac && inputs.mac-build-run-id == ''
+    needs: source
+    uses: ./.github/workflows/build-macos.yml
+    with:
+      ref: ${{ inputs.release-tag }}
+      architectures: '["universal"]'
+      unsigned: true
+      app-store-build-number: ${{ needs.source.outputs.build-number }}
+
+  macos:
+    name: Submit Mac version for review
+    if: ${{ !cancelled() && inputs.mac && needs.source.result == 'success' && (needs.macos-build.result == 'success' || inputs.mac-build-run-id != '') }}
+    needs: [source, macos-build]
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - name: Checkout the published release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release-tag }}
+
+      - name: Checkout store tools
+        uses: actions/checkout@v4
+        with:
+          path: .store-tools
+          sparse-checkout: .github
+
+      - name: Download the unsigned application
+        uses: actions/download-artifact@v4
+        with:
+          name: app-store-macOS-unsigned
+          path: ${{ runner.temp }}/unsigned
+          run-id: ${{ inputs.mac-build-run-id || github.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Import signing identities
+        shell: bash
+        env:
+          DIST: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_BASE64 }}
+          DIST_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_PASSWORD }}
+          INSTALLER: ${{ secrets.MAC_INSTALLER_CERTIFICATE_BASE64 }}
+          INSTALLER_PASSWORD: ${{ secrets.MAC_INSTALLER_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keychain="$RUNNER_TEMP/store.keychain-db" password=$(uuidgen)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          for name in DIST INSTALLER; do
+            secret="${name}_PASSWORD"
+            printf '%s' "${!name}" | base64 -D > "$RUNNER_TEMP/$name.p12"
+            security import "$RUNNER_TEMP/$name.p12" -P "${!secret}" -k "$keychain" \
+              -T /usr/bin/codesign -T /usr/bin/productbuild -T /usr/bin/productsign -T /usr/bin/security >/dev/null
+            rm -f "$RUNNER_TEMP/$name.p12"
+          done
+          security set-key-partition-list -S apple-tool:,apple:,codesign:,productbuild: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v "$keychain" | sed -E 's/"([^:"]*)[^"]*"/"\1"/'
+
+      - name: Setup Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+
+      - name: Install fastlane
+        run: gem install fastlane --version 2.237.0 --no-document
+
+      - name: Ensure Mac App Store profile for the existing certificate
+        id: provisioning
+        env:
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_API_PRIVATE_KEY }}
+        run: ruby .store-tools/.github/workflows/scripts/ensure-ios-distribution-profile.rb macos
+
+      - name: Sign and package the application
+        id: package
+        shell: bash
+        env:
+          PROFILE: ${{ steps.provisioning.outputs.profile-path }}
+        run: |
+          set -euo pipefail
+          ditto -x -k "$RUNNER_TEMP/unsigned/NipaPlay-unsigned.zip" "$RUNNER_TEMP/app"
+          app="$RUNNER_TEMP/app/NipaPlay.app"
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
+          build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")
+          test "v$version" = "$SOURCE_TAG"
+          bash .store-tools/.github/workflows/scripts/package-mac-app-store.sh "$app" "$PROFILE" "$RUNNER_TEMP/NipaPlay.pkg"
+          echo "Mac App Store package: $version ($build)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Generate localized release notes from the published release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AI_API_URL: ${{ vars.RELEASE_AI_API_URL }}
+          AI_MODEL: ${{ vars.RELEASE_AI_MODEL || 'gemini-3-flash-preview' }}
+          AI_API_TOKEN: ${{ secrets.RELEASE_AI_TOKEN }}
+          ZH: ${{ vars.APP_STORE_ZH_LOCALE || 'zh-Hans' }}
+          EN: ${{ vars.APP_STORE_EN_LOCALE || 'en-US' }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$SOURCE_TAG" --jq '.body' > "$RUNNER_TEMP/release_notes.md"
+          test -s "$RUNNER_TEMP/release_notes.md"
+          python3 .github/workflows/scripts/generate-app-store-release-notes.py \
+            --source "$RUNNER_TEMP/release_notes.md" \
+            --output-dir "$RUNNER_TEMP/metadata" \
+            --zh-locale "$ZH" --en-locale "$EN" --max-characters 4000 --max-attempts 5
+
+      - name: Upload the Mac build and submit it for review
+        shell: bash
+        env:
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_API_PRIVATE_KEY }}
+          APP_VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/app-store-connect-api-key.json"
+          trap 'rm -f "$key"' EXIT
+          jq -n --arg key_id "$KEY_ID" --arg issuer_id "$ISSUER_ID" --arg key "$PRIVATE_KEY" \
+            '{key_id: $key_id, issuer_id: $issuer_id, key: $key, in_house: false}' > "$key"
+          fastlane deliver \
+            --api_key_path "$key" \
+            --pkg "$RUNNER_TEMP/NipaPlay.pkg" \
+            --app_identifier "$APP_BUNDLE_ID" \
+            --app_version "$APP_VERSION" \
+            --platform osx \
+            --metadata_path "$RUNNER_TEMP/metadata" \
+            --skip_screenshots true \
+            --submit_for_review true \
+            --automatic_release true \
+            --submission_information '{"export_compliance_uses_encryption":false}' \
+            --run_precheck_before_submit false \
+            --version_check_wait_retry_limit 10 \
+            --force true
+
+      - name: Remove signing identities
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/store.keychain-db" || true
+
+  tvos:
+    name: Submit Apple TV version for review
+    if: inputs.tvos
+    needs: source
+    # Same toolchain as build-tvos.yml: tvOS 27 refuses to launch an app built
+    # with its SDK that has not adopted the UIScene life cycle.
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      BUILD_NUMBER: ${{ needs.source.outputs.build-number }}
+    steps:
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+      - name: Checkout the published release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release-tag }}
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Checkout store tools
+        uses: actions/checkout@v4
+        with:
+          path: .store-tools
+          sparse-checkout: .github
+          submodules: false
+
+      - name: Read project versions
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(awk '/^version:/ {print $2; exit}' pubspec.yaml)"
+          test "v$version" = "$SOURCE_TAG"
+          echo "flutter-tvos=$(tr -d '[:space:]' < .flutter-version-tvos)" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "FLUTTER_TVOS_ROOT=$RUNNER_TEMP/flutter-tvos" >> "$GITHUB_ENV"
+
+      - name: Cache flutter-tvos artifacts and Pub packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/flutter-tvos/engine_artifacts
+            ${{ runner.temp }}/flutter-tvos/flutter/bin/cache
+            ~/.pub-cache
+          key: tvos-${{ runner.os }}-${{ steps.project.outputs.flutter-tvos }}-${{ hashFiles('pubspec.lock', 'pubspec_overrides.tvos.yaml') }}-v1
+          restore-keys: |
+            tvos-${{ runner.os }}-${{ steps.project.outputs.flutter-tvos }}-
+
+      - name: Install pinned flutter-tvos SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$FLUTTER_TVOS_ROOT"
+          if [[ ! -d "$FLUTTER_TVOS_ROOT/.git" ]]; then
+            git -C "$FLUTTER_TVOS_ROOT" init
+            git -C "$FLUTTER_TVOS_ROOT" remote add origin \
+              https://github.com/fluttertv/flutter-tvos.git
+          else
+            git -C "$FLUTTER_TVOS_ROOT" remote set-url origin \
+              https://github.com/fluttertv/flutter-tvos.git
+          fi
+          git -C "$FLUTTER_TVOS_ROOT" fetch \
+            --depth 1 \
+            origin \
+            'refs/tags/${{ steps.project.outputs.flutter-tvos }}'
+          git -C "$FLUTTER_TVOS_ROOT" checkout --detach --force FETCH_HEAD
+
+          # The cache restores flutter/bin/cache without the Flutter checkout.
+          # Recreate the pinned checkout in place so flutter-tvos can reuse the
+          # cached artifacts instead of rejecting flutter/ as a non-Git folder.
+          flutter_revision="$(tr -d '[:space:]' < \
+            "$FLUTTER_TVOS_ROOT/bin/internal/flutter.version")"
+          flutter_sdk_root="$FLUTTER_TVOS_ROOT/flutter"
+          mkdir -p "$flutter_sdk_root"
+          if [[ ! -d "$flutter_sdk_root/.git" ]]; then
+            git -C "$flutter_sdk_root" init
+            git -C "$flutter_sdk_root" remote add origin \
+              https://github.com/flutter/flutter.git
+          else
+            git -C "$flutter_sdk_root" remote set-url origin \
+              https://github.com/flutter/flutter.git
+          fi
+          # Flutter derives its SDK version from Git tags. Match the upstream
+          # flutter-tvos bootstrap so pub does not see 0.0.0-unknown.
+          git -C "$flutter_sdk_root" fetch \
+            --depth 1 --quiet --tags origin "$flutter_revision"
+          git -C "$flutter_sdk_root" checkout --detach --force FETCH_HEAD
+          test "$(git -C "$flutter_sdk_root" rev-parse HEAD)" = \
+            "$flutter_revision"
+
+          "$FLUTTER_TVOS_ROOT/bin/flutter-tvos" precache
+          "$FLUTTER_TVOS_ROOT/bin/flutter-tvos" --version
+
+      # The sideload package has its own bundle ID. The store listing shares one
+      # with iPhone, iPad and Mac.
+      - name: Use the store bundle ID
+        shell: bash
+        run: |
+          set -euo pipefail
+          project=tvos/Runner.xcodeproj/project.pbxproj
+          test "$(grep -c 'PRODUCT_BUNDLE_IDENTIFIER = com.aimessoft.nipaplay.tvos;' "$project")" -ge 1
+          sed -i '' 's/PRODUCT_BUNDLE_IDENTIFIER = com\.aimessoft\.nipaplay\.tvos;/PRODUCT_BUNDLE_IDENTIFIER = com.aimessoft.nipaplay;/' "$project"
+          ! grep -q 'com.aimessoft.nipaplay.tvos' "$project"
+
+      - name: Resolve dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$FLUTTER_TVOS_ROOT/flutter/bin/dart" \
+            run tool/configure_flutter_dependencies.dart tvos
+          "$FLUTTER_TVOS_ROOT/bin/flutter-tvos" pub get
+
+      - name: Build unsigned tvOS device application
+        shell: bash
+        run: |
+          set -euo pipefail
+          unsigned_config="$RUNNER_TEMP/NipaPlay-tvOS-unsigned.xcconfig"
+          printf '%s\n' \
+            'CODE_SIGNING_ALLOWED = NO' \
+            'CODE_SIGNING_REQUIRED = NO' \
+            'CODE_SIGN_IDENTITY =' \
+            'DEVELOPMENT_TEAM =' \
+            'PROVISIONING_PROFILE_SPECIFIER =' \
+            > "$unsigned_config"
+
+          XCODE_XCCONFIG_FILE="$unsigned_config" \
+            "$FLUTTER_TVOS_ROOT/bin/flutter-tvos" \
+            build tvos --release --no-pub \
+            --dart-define=NIPAPLAY_APP_STORE=true \
+            --build-number="$BUILD_NUMBER"
+
+      - name: Import Apple distribution certificate
+        uses: apple-actions/import-codesign-certs@v3
+        with:
+          p12-file-base64: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_BASE64 }}
+          p12-password: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_PASSWORD }}
+
+      - name: Setup Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+
+      - name: Install fastlane
+        run: gem install fastlane --version 2.237.0 --no-document
+
+      - name: Ensure App Store profile for the existing certificate
+        id: provisioning
+        env:
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_API_PRIVATE_KEY }}
+        run: ruby .store-tools/.github/workflows/scripts/ensure-ios-distribution-profile.rb tvos
+
+      - name: Build App Store signed IPA
+        id: app_store_build
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.project.outputs.version }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TVOS_DISTRIBUTION_PROFILE: ${{ steps.provisioning.outputs.profile-path }}
+        run: |
+          set -euo pipefail
+
+          archive_path="$RUNNER_TEMP/NipaPlay-tvOS.xcarchive"
+          export_path="$RUNNER_TEMP/NipaPlay-tvOS-AppStore"
+          export_options="$RUNNER_TEMP/ExportOptions-AppStore.plist"
+          # Apple accepts numeric marketing versions, not SemVer prerelease labels.
+          marketing_version="${APP_VERSION%%[-+]*}"
+          if [[ ! "$marketing_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid Apple marketing version: $marketing_version" >&2
+            exit 1
+          fi
+          build_number="$BUILD_NUMBER"
+
+          rm -rf "$archive_path" "$export_path" "$export_options"
+          mkdir -p "$export_path"
+
+          # flutter-tvos 已在未签名步骤生成 AOT；归档直接复用它。
+          # 内嵌框架同样必须使用 Apple 数字版本，不能残留 alpha 等标签。
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $marketing_version" \
+            tvos/Flutter/App.framework/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build_number" \
+            tvos/Flutter/App.framework/Info.plist
+          rm -f tvos/Flutter/flutter_assets/kernel_blob.bin \
+            tvos/Flutter/flutter_assets/vm_snapshot_data \
+            tvos/Flutter/flutter_assets/isolate_snapshot_data
+
+          # Archive with the imported distribution identity. Automatic archive
+          # signing creates a new development certificate on each fresh runner.
+          python3 .store-tools/.github/workflows/scripts/configure-ios-distribution.py tvos
+
+          echo "构建 App Store 归档：版本 ${marketing_version}，构建号 ${build_number}"
+          xcodebuild \
+            -workspace tvos/Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Release \
+            -destination 'generic/platform=tvOS' \
+            -archivePath "$archive_path" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            FLUTTER_BUILD_NAME="$marketing_version" \
+            FLUTTER_BUILD_NUMBER="$build_number" \
+            CURRENT_PROJECT_VERSION="$build_number" \
+            archive \
+            -quiet
+
+          app_path="$archive_path/Products/Applications/Runner.app"
+          test -s "$app_path/Frameworks/App.framework/App"
+          test ! -f "$app_path/flutter_assets/kernel_blob.bin"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app_path/Info.plist")" = com.aimessoft.nipaplay
+
+          xcodebuild \
+            -exportArchive \
+            -archivePath "$archive_path" \
+            -exportPath "$export_path" \
+            -exportOptionsPlist "$export_options" \
+            -quiet
+
+          signed_ipa="$(find "$export_path" -maxdepth 1 -type f -name '*.ipa' -print -quit)"
+          if [ -z "$signed_ipa" ]; then
+            echo "Xcode 导出完成，但未找到签名 IPA。" >&2
+            find "$export_path" -maxdepth 2 -print >&2 || true
+            exit 1
+          fi
+
+          codesign --verify --deep --strict "$app_path"
+          actual_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app_path/Info.plist")"
+          actual_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app_path/Info.plist")"
+          if [[ "$actual_version" != "$marketing_version" || "$actual_build" != "$build_number" ]]; then
+            echo "Archived Apple version/build does not match the requested values." >&2
+            exit 1
+          fi
+          echo "ipa-path=$signed_ipa" >> "$GITHUB_OUTPUT"
+          echo "build-number=$build_number" >> "$GITHUB_OUTPUT"
+          echo "version=$marketing_version" >> "$GITHUB_OUTPUT"
+
+      - name: Generate localized release notes from the published release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AI_API_URL: ${{ vars.RELEASE_AI_API_URL }}
+          AI_MODEL: ${{ vars.RELEASE_AI_MODEL || 'gemini-3-flash-preview' }}
+          AI_API_TOKEN: ${{ secrets.RELEASE_AI_TOKEN }}
+          ZH: ${{ vars.APP_STORE_ZH_LOCALE || 'zh-Hans' }}
+          EN: ${{ vars.APP_STORE_EN_LOCALE || 'en-US' }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$SOURCE_TAG" --jq '.body' > "$RUNNER_TEMP/release_notes.md"
+          test -s "$RUNNER_TEMP/release_notes.md"
+          python3 .github/workflows/scripts/generate-app-store-release-notes.py \
+            --source "$RUNNER_TEMP/release_notes.md" \
+            --output-dir "$RUNNER_TEMP/metadata" \
+            --zh-locale "$ZH" --en-locale "$EN" --max-characters 4000 --max-attempts 5
+          cp .github/app-store-metadata/apple-tv-privacy-policy.zh-Hans.txt "$RUNNER_TEMP/metadata/$ZH/apple_tv_privacy_policy.txt"
+          cp .github/app-store-metadata/apple-tv-privacy-policy.en-US.txt "$RUNNER_TEMP/metadata/$EN/apple_tv_privacy_policy.txt"
+
+      - name: Upload the Apple TV build and submit it for review
+        shell: bash
+        env:
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_API_PRIVATE_KEY }}
+          SIGNED_IPA: ${{ steps.app_store_build.outputs.ipa-path }}
+          APP_VERSION: ${{ steps.project.outputs.version }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/app-store-connect-api-key.json"
+          trap 'rm -f "$key"' EXIT
+          jq -n --arg key_id "$KEY_ID" --arg issuer_id "$ISSUER_ID" --arg key "$PRIVATE_KEY" \
+            '{key_id: $key_id, issuer_id: $issuer_id, key: $key, in_house: false}' > "$key"
+          fastlane deliver \
+            --api_key_path "$key" \
+            --ipa "$SIGNED_IPA" \
+            --app_identifier "$APP_BUNDLE_ID" \
+            --app_version "$APP_VERSION" \
+            --platform appletvos \
+            --metadata_path "$RUNNER_TEMP/metadata" \
+            --skip_screenshots true \
+            --submit_for_review true \
+            --automatic_release true \
+            --submission_information '{"export_compliance_uses_encryption":false}' \
+            --run_precheck_before_submit false \
+            --version_check_wait_retry_limit 10 \
+            --force true
