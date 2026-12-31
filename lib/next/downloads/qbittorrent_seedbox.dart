@@ -1,7 +1,5 @@
 part of 'qbittorrent_download_backend.dart';
 
-/// Deliberately closed set. No job adoption, file-system access, arbitrary
-/// WebUI endpoint, torrent removal, or tracker mutation is exposed here.
 enum SeedboxCommand {
   pause,
   resume,
@@ -23,20 +21,29 @@ String _oneHash(String value) {
   return value.toLowerCase();
 }
 
-// No arbitrary tracker response, server error, IP, path to a save folder,
-// magnet, comment or raw URL crosses the action boundary. Relative file names
-// and torrent titles are the only free text returned by this client.
+// Labels are not tokens just because they contain &, =, a release hash or
+// percent escapes. Screen URLs and credential assignments, including encoded ones.
 final _unsafeLabel = RegExp(
-  r'://|//|www\.|magnet:|pass[ _-]?key|passw(?:or)?d|auth(?:orization)?[=:]|token|api[ _-]?key|[?&=]|[\x00-\x1f]|%[a-f0-9]{2}|[a-z0-9_-]{32,}',
+  r'://|^//|magnet:\?|(?:pass[ _-]?key|passw(?:or)?d|auth(?:orization)?|token|api[ _-]?key|cookie|sid)\s*[=:]|[\x00-\x1f]',
   caseSensitive: false,
 );
 
 String _label(Object? value) {
-  if (value is! String ||
-      value.length > 1024 ||
-      _unsafeLabel.hasMatch(value) ||
-      SecretRedactor.text(value) != value) {
-    return '[redacted]';
+  if (value is! String) return '[redacted]';
+  var candidate = value;
+  for (var pass = 0; pass < 3; pass++) {
+    if (_unsafeLabel.hasMatch(candidate) ||
+        SecretRedactor.text(candidate) != candidate) {
+      return '[redacted]';
+    }
+    if (!candidate.contains('%')) break;
+    try {
+      candidate = Uri.decodeComponent(candidate);
+    } on ArgumentError {
+      break;
+    } on FormatException {
+      break;
+    }
   }
   return value;
 }
@@ -95,6 +102,12 @@ JsonMap _health(Map t) {
     'ratio': _number(t['ratio']),
     'uploadedBytes': _number(t['uploaded']),
     'etaSeconds': _number(t['eta']),
+    'ratioLimit': _number(t['ratio_limit']),
+    'seedingTimeLimit': _number(t['seeding_time_limit']),
+    'inactiveSeedingTimeLimit': _number(t['inactive_seeding_time_limit']),
+    'seedingSeconds': _number(t['seeding_time']),
+    'trackerCount': _number(t['trackers_count']),
+    'private': t['private'] is bool ? t['private'] : null,
   };
 }
 
@@ -116,7 +129,8 @@ String? _trackerMessage(Object? raw) {
       text.contains('403')) {
     return 'access_denied';
   }
-  if (text.contains('resolve') ||
+  if (text.contains('name resolution') ||
+      text.contains('resolve') ||
       text.contains('host not found') ||
       text.contains('dns') ||
       text.contains('name or service')) {
@@ -128,7 +142,9 @@ String? _trackerMessage(Object? raw) {
     return 'tls_failure';
   }
   if (text.contains('refused')) return 'connection_refused';
-  if (text.contains('unreachable')) return 'unreachable';
+  if (text.contains('no route to host') || text.contains('unreachable')) {
+    return 'unreachable';
+  }
   if (text.contains('429') || text.contains('too many requests')) {
     return 'rate_limited';
   }
@@ -137,7 +153,43 @@ String? _trackerMessage(Object? raw) {
   return 'other';
 }
 
-JsonMap _tracker(Map row, int index) {
+// Report specific wire facts without ever treating arbitrary server text as
+// displayable. A tracker can echo userinfo, request paths or bare passkeys.
+String? _trackerDetail(Object? raw) {
+  if (raw is! String || raw.trim().isEmpty) return null;
+  final lower = raw.toLowerCase();
+  final status = RegExp(
+          r'\b(?:http(?:/[0-9.]+)?(?: status)?[ :]+|status(?: code)?[ :=]+)([1-5]\d\d)\b')
+      .firstMatch(lower);
+  final reason = const {
+    'no route to host': 'No route to host',
+    'network is unreachable': 'Network is unreachable',
+    'host is unreachable': 'Host is unreachable',
+    'host not found': 'DNS: host not found',
+    'temporary failure in name resolution': 'DNS: temporary lookup failure',
+    'name or service not known': 'DNS: name or service not known',
+    'connection refused': 'Connection refused',
+    'connection reset': 'Connection reset',
+    'connection timed out': 'Connection timed out',
+    'operation timed out': 'Operation timed out',
+    'certificate verify failed': 'TLS certificate verification failed',
+    'certificate has expired': 'TLS certificate expired',
+    'invalid passkey': 'Invalid tracker credential',
+    'unregistered torrent': 'Unregistered torrent',
+    'too many requests': 'Too many requests',
+    'invalid response': 'Malformed tracker response',
+    'forbidden': 'Forbidden',
+    'unauthorized': 'Unauthorized',
+    'not found': 'Not found',
+    'bad gateway': 'Bad gateway',
+  }.entries.where((e) => lower.contains(e.key)).firstOrNull?.value;
+  if (status != null) {
+    return 'HTTP ${status[1]}${reason == null ? '' : ': $reason'}';
+  }
+  return reason ?? _trackerMessage(raw)?.replaceAll('_', ' ');
+}
+
+JsonMap _tracker(Map row, int index, Hmac key, String hash) {
   final url = row['url'];
   final kind = switch (url) {
     '** [DHT] **' => 'dht',
@@ -145,7 +197,11 @@ JsonMap _tracker(Map row, int index) {
     '** [LSD] **' => 'lsd',
     _ => 'tracker',
   };
-  final protocol = url is String ? Uri.tryParse(url)?.scheme : null;
+  final uri = url is String ? Uri.tryParse(url) : null;
+  final protocol = uri?.scheme;
+  final hostname = uri?.host;
+  final target = kind == 'tracker' && hostname != null && hostname.isNotEmpty;
+  final host = target ? _trackerHost(hostname) : null;
   return {
     'index': index,
     'kind': kind,
@@ -161,6 +217,10 @@ JsonMap _tracker(Map row, int index) {
       4 => 'not_working',
       _ => 'unknown',
     },
+    'host': host,
+    'port': target && uri!.hasPort ? uri.port : null,
+    'trackerId': target ? _trackerId(key, hash, url as String) : null,
+    'detail': _trackerDetail(row['msg']),
     'messageCategory': _trackerMessage(row['msg']),
     'peers': _number(row['num_peers']),
     'seeds': _number(row['num_seeds']),
@@ -214,7 +274,8 @@ extension QbittorrentSeedbox on QbittorrentDownloadBackend {
     return {
       'hash': key,
       'trackers': [
-        for (var i = 0; i < rows.length; i++) _tracker(rows[i] as Map, i)
+        for (var i = 0; i < rows.length; i++)
+          _tracker(rows[i] as Map, i, _trackerKey, key)
       ]
     };
   }
@@ -309,7 +370,9 @@ extension QbittorrentSeedbox on QbittorrentDownloadBackend {
     return {
       'scope': 'torrent',
       'hash': key,
-      'applied': changed,
+      'applied': changed &&
+          (download == null || actual['dl_limit'] == download) &&
+          (upload == null || actual['up_limit'] == upload),
       'actual': {
         'downloadBytesPerSecond': _number(actual['dl_limit']),
         'uploadBytesPerSecond': _number(actual['up_limit']),

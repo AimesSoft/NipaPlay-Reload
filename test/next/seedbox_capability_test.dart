@@ -55,6 +55,8 @@ void main() {
       FakeFile('sub/episode.mkv', 500, progress: 0.25),
       FakeFile(_announce, 100),
       FakeFile(_secret, 22),
+      FakeFile('Token = $_hash', 1),
+      FakeFile('passkey=opaque-value', 1),
     ]);
     await hub.save(
         name: 'Box',
@@ -290,6 +292,9 @@ void main() {
         (await result('trackers', {'hash': _hash}))['trackers'] as List;
     expect(trackers.first['messageCategory'], 'timeout');
     expect(trackers.first['protocol'], 'https');
+    expect(trackers.first['host'], 'private.invalid');
+    expect(trackers.first['detail'], 'Connection timed out');
+    expect(trackers[2]['port'], 200);
     expect(trackers.first['status'], 'not_working');
     expect(trackers[1]['kind'], 'dht');
     expect(trackers[2]['messageCategory'], 'access_denied');
@@ -322,6 +327,14 @@ void main() {
           'setDownloadLimit',
           'setUploadLimit'
         ].map((s) => 'torrents/$s'));
+    final batch = await result('batch', {
+      'command': 'limits.set',
+      'uploadBytesPerSecond': 200,
+      'hashes': [_hash],
+      'userAuthorization': _auth
+    });
+    expect((batch['results'] as List).single['applied'], true);
+    expect(upload, 200);
     reject = true;
     final conflict = await call('queue', {..._target, 'position': 'bottom'});
     expect((conflict['error'] as Map)['code'], 'conflict');
@@ -330,7 +343,6 @@ void main() {
     final text = jsonEncode([session, info, trackers, failure, conflict]) +
         await journal.readAsString();
     for (final marker in [
-      'private.invalid',
       'opaque-value',
       '127.0.0.1',
       'passkey',
@@ -338,6 +350,262 @@ void main() {
       '://'
     ]) {
       expect(text, isNot(contains(marker)));
+    }
+  });
+
+  for (final v5 in [true, false]) {
+    test(
+        'qB ${v5 ? 5 : 4} batch normalizes, deduplicates, and reports partial failure',
+        () async {
+      final fake = await box(v5: v5);
+      final input = {
+        'command': 'pause',
+        'hashes': [_hash, _hash.toUpperCase(), 'a' * 40],
+        'userAuthorization': _auth
+      };
+      expect(
+          (await call('batch', {
+            ...input,
+            'hashes': [_hash, 'all']
+          }))['status'],
+          'failed');
+      expect((await call('batch', {...input, 'command': 'queue'}))['status'],
+          'failed');
+      expect(
+          (await call('batch', {...input, 'userAuthorization': ''}))['status'],
+          'failed');
+      expect(fake.requests, isEmpty);
+      final rows = (await result('batch', input))['results'] as List;
+      expect(rows.length, 2);
+      expect(rows.first['accepted'], true);
+      expect(rows.last['errorCode'], 'not_found');
+      expect(fake.torrents[_hash]!.paused, true);
+      await result('batch', {
+        ...input,
+        'command': 'resume',
+        'hashes': [_hash]
+      });
+      expect(fake.torrents[_hash]!.paused, false);
+    });
+  }
+
+  test(
+      'tracker references, settings projection, priorities, shares, peers and diagnostics',
+      () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    const name = '[Fansub] R&D + Token [CRC=$_hash] [100%25].mkv';
+    const newUrl = 'https://t.example.net/announce?p=private-value';
+    const url2 = 'udp://second.example.net:6969/announce';
+    final trackers = [_announce];
+    final settings = <String, Object>{
+      'dht': false,
+      'pex': true,
+      'listen_port': 5555,
+      'queueing_enabled': false,
+      'max_connec': 15,
+      'max_ratio_act': 0,
+      'web_ui_password': _secret,
+      'proxy_password': _secret
+    };
+    var force = false, priority = 1, ratio = -1.0, minutes = -1;
+    final writes = <String>[];
+    server.listen((req) async {
+      final ep = req.uri.path.substring('/api/v2/'.length);
+      final out = req.response;
+      if (req.method == 'POST') {
+        writes.add(ep);
+        final form = Uri.splitQueryString(await utf8.decoder.bind(req).join());
+        if (ep != 'app/setPreferences') {
+          expect(form['hash'] ?? form['hashes'], _hash);
+        }
+        switch (ep) {
+          case 'app/setPreferences':
+            final patch = jsonDecode(form['json']!) as JsonMap;
+            expect(patch.keys,
+                unorderedEquals(['dht', 'queueing_enabled', 'max_connec']));
+            if (patch['max_connec'] != 99) {
+              settings.addAll(patch.cast<String, Object>());
+            }
+          case 'torrents/setForceStart':
+            force = form['value'] == 'true';
+          case 'torrents/setShareLimits':
+            ratio = double.parse(form['ratioLimit']!);
+            minutes = int.parse(form['seedingTimeLimit']!);
+            expect(form['inactiveSeedingTimeLimit'], '6');
+          case 'torrents/filePrio':
+            expect(form['id'], '4|8');
+            priority = int.parse(form['priority']!);
+          case 'torrents/editTracker':
+            expect(form['origUrl'], _announce);
+            trackers.remove(form['origUrl']);
+            trackers.add(form['newUrl']!);
+          case 'torrents/addTrackers':
+            trackers.add(form['urls']!);
+          case 'torrents/removeTrackers':
+            trackers.remove(form['urls']);
+          default:
+            fail(ep);
+        }
+        out.statusCode = 204;
+      } else {
+        final Object response = switch (ep) {
+          'torrents/trackers' => [
+              for (final url in trackers)
+                {
+                  'url': url,
+                  'msg': 'HTTP/1.1 403 Forbidden $_announce',
+                  'status': 4
+                }
+            ],
+          'torrents/info' => [
+              {
+                'hash': _hash,
+                'name': name,
+                'state': 'pausedDL',
+                'force_start': force,
+                'ratio_limit': ratio,
+                'seeding_time_limit': minutes,
+                'inactive_seeding_time_limit': 6
+              }
+            ],
+          'app/preferences' => settings,
+          'torrents/properties' => {
+              'nb_connections': 14,
+              'save_path': _announce,
+              'reannounce': 60
+            },
+          'sync/torrentPeers' => {
+              'peers': {
+                'ignored': {
+                  'ip': '192.0.2.20',
+                  'client': 'peer-client',
+                  'flags': 'D',
+                  'port': 4567,
+                  'extra': _announce
+                }
+              }
+            },
+          'torrents/files' => [
+              for (final index in [4, 8])
+                {
+                  'name': name,
+                  'index': index,
+                  'size': 10,
+                  'priority': priority,
+                  'progress': 0.1
+                }
+            ],
+          _ => throw StateError(ep),
+        };
+        out.write(jsonEncode(response));
+      }
+      await out.close();
+    });
+    await hub.save(
+        name: 'Box', address: 'http://127.0.0.1:${server.port}', local: false);
+    final settingsRead = (await result('preferences.get'))['settings'] as Map;
+    expect(settingsRead['max_ratio_act'], 0);
+    expect(settingsRead['dht'], false);
+    expect(settingsRead.containsKey('proxy_password'), false);
+    expect(
+        (await call('preferences.set', {
+          'settings': {'web_ui_port': 8888},
+          'userAuthorization': _auth
+        }))['status'],
+        'failed');
+    expect(
+        (await call('preferences.set', {
+          'settings': {'dht': true}
+        }))['status'],
+        'failed');
+    expect(
+        (await call('files.priority', {
+          ..._target,
+          'indices': [4, 7],
+          'priority': 6
+        }))['status'],
+        'failed');
+    expect(
+        (await call('trackers.add', {
+          ..._target,
+          'url': 'https://bad.example\nhttp://other.example'
+        }))['status'],
+        'failed');
+    expect(
+        (await call('preferences.set', {
+          'settings': {'lsd': true},
+          'userAuthorization': _auth
+        }))['status'],
+        'failed');
+    expect(writes, isEmpty);
+    expect(
+        (await result('preferences.set', {
+          'settings': {'dht': true, 'queueing_enabled': true, 'max_connec': 35},
+          'userAuthorization': _auth
+        }))['applied'],
+        true);
+    expect(
+        (await result('preferences.set', {
+          'settings': {'dht': true, 'queueing_enabled': true, 'max_connec': 99},
+          'userAuthorization': _auth
+        }))['applied'],
+        false);
+    final info = await result('health', {'hash': _hash});
+    expect(info['name'], name);
+    expect(
+        ((await result('files', {'hash': _hash}))['files'] as List)
+            .first['name'],
+        name);
+    expect(
+        (await result('files.priority', {
+          ..._target,
+          'indices': [4, 8],
+          'priority': 6
+        }))['applied'],
+        true);
+    expect(
+        (await result('force_start', {..._target, 'enabled': true}))['applied'],
+        true);
+    expect(
+        (await result('share.set', {
+          ..._target,
+          'ratioLimit': 1.5,
+          'seedingTimeLimit': 123
+        }))['applied'],
+        true);
+    final props = await result('properties', {'hash': _hash});
+    expect((props['properties'] as Map)['nb_connections'], 14);
+    final peers = await result('peers', {'hash': _hash});
+    expect((peers['peers'] as List).single['ip'], '192.0.2.20');
+    Future<Map> firstTracker() async =>
+        ((await result('trackers', {'hash': _hash}))['trackers'] as List).first
+            as Map;
+    final tracker = await firstTracker();
+    expect(tracker['detail'], 'HTTP 403: Forbidden');
+    final edit = {..._target, 'trackerId': tracker['trackerId'], 'url': newUrl};
+    expect((await result('trackers.edit', edit))['applied'], true);
+    expect((await call('trackers.edit', edit))['status'], 'failed');
+    expect((await result('trackers.add', {..._target, 'url': url2}))['applied'],
+        true);
+    expect(
+        (await result('trackers.remove', {
+          ..._target,
+          'trackerId': (await firstTracker())['trackerId']
+        }))['applied'],
+        true);
+    expect(trackers, [url2]);
+    final text = jsonEncode([settingsRead, tracker, props, peers]) +
+        await journal.readAsString();
+    for (final secret in [
+      _secret,
+      'private-value',
+      'passkey',
+      'opaque-value',
+      'hidden',
+      '/announce'
+    ]) {
+      expect(text, isNot(contains(secret)));
     }
   });
 }
