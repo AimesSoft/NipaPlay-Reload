@@ -26,6 +26,9 @@ import 'danmaku/automatic.dart';
 import 'danmaku/source.dart';
 import 'downloads/download_backend.dart';
 import 'downloads/download_runtime.dart';
+import 'capabilities/seedbox_capability.dart';
+import 'capabilities/bt_session_capability.dart';
+import 'package:nipaplay/services/torrent_engine_control.dart';
 import 'media/classic_projection.dart';
 import 'media/library_arrivals.dart';
 import 'media/startup_index.dart';
@@ -124,6 +127,7 @@ final class NextCore {
     required DownloadBackend downloadBackend,
     required DownloadLibrary downloadLibrary,
     required Future<bool> Function() isDownloaderEnabled,
+    Future<bool> Function()? seedAfterCompletion,
     required Future<Set<String>> Function() loadImportedKeys,
     required ClassicMetadataPort classic,
     required Iterable<String> Function() authorizedRoots,
@@ -138,6 +142,7 @@ final class NextCore {
         _downloadBackend = downloadBackend,
         _downloadLibrary = downloadLibrary,
         _isDownloaderEnabled = isDownloaderEnabled,
+        _seedAfterCompletion = seedAfterCompletion,
         _loadImportedKeys = loadImportedKeys,
         _downloadRefreshInterval = downloadRefreshInterval {
     stateSources = StateSources();
@@ -169,6 +174,7 @@ final class NextCore {
   final DownloadBackend _downloadBackend;
   final DownloadLibrary _downloadLibrary;
   final Future<bool> Function() _isDownloaderEnabled;
+  final Future<bool> Function()? _seedAfterCompletion;
   final Future<Set<String>> Function() _loadImportedKeys;
   final Duration _downloadRefreshInterval;
   CredentialStore get credentials => CredentialStore.instance;
@@ -524,8 +530,10 @@ final class NextCore {
     events = BodyEvents(database);
     followups.eventCommitted = events.changed;
     settings.onChanged = (facts) async {
-      if (facts['key'] == 'download.enabled') {
-        await downloads.updateAdmission(setting: facts['value'] as bool);
+      if (facts['key'] == 'download.enabled' || facts['key'] == 'download.seedAfterCompletion') {
+        await downloads.updateAdmission(
+            setting: await _isDownloaderEnabled(),
+            seedAfterCompletion: await _seedAfterCompletion?.call() ?? false);
       }
       if (!settingChanges.isClosed) settingChanges.add(facts);
       activityChanged();
@@ -670,6 +678,16 @@ final class NextCore {
       MeshLibraryCapability(uiData.meshLibrary!),
       MeshFilesCapability(uiData.meshLibrary!.files),
       downloads.capability,
+      if (downloads.qbittorrent case final hub?) SeedboxCapability(qbittorrent: hub),
+      BtSessionCapability(
+          backend: _downloadBackend,
+          status: TorrentEngineControl.status,
+          allowed: _isDownloaderEnabled,
+          refresh: () => downloads.refresh(),
+          disable: (invocation) async {
+            await settings.set('download.enabled', false, invocation);
+            await downloads.updateAdmission(setting: false);
+          }),
       downloads.metadataCapability,
       media.capability,
       MediaSourcesCapability(mediaSources),
@@ -744,7 +762,9 @@ final class NextCore {
           ..downloadTorrents = downloads.qbittorrentTorrents);
     phase('system views');
     await Future<void>.delayed(Duration.zero);
-    await downloads.updateAdmission();
+    await downloads.updateAdmission(
+        setting: await _isDownloaderEnabled(),
+        seedAfterCompletion: await _seedAfterCompletion?.call() ?? false);
     await engine.start();
     phase('engine start');
     await Future<void>.delayed(Duration.zero);

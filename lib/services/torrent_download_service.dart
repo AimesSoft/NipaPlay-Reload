@@ -7,6 +7,7 @@ import 'package:nipaplay/constants/settings_keys.dart';
 import 'package:nipaplay/models/torrent_magnet_preview.dart';
 import 'package:nipaplay/models/torrent_add_result.dart';
 import 'package:nipaplay/services/torrent_session_storage.dart';
+import 'torrent_engine_control.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:nipaplay/models/torrent_task.dart';
 import 'package:nipaplay/models/watch_history_model.dart';
@@ -56,6 +57,41 @@ class TorrentDownloadService {
 
   bool _sessionInitialized = false;
   Future<void>? _sessionInitialization;
+
+  bool? _enabled;
+  bool _seedAfterCompletion = false;
+  int _generation = 0;
+  bool get sessionInitialized => _sessionInitialized && _enabled == true;
+  Future<void> _policy = Future.value();
+
+  // Permission does not start a session. Serialize transitions, invalidate
+  // outstanding requests synchronously, and never reuse a prior session's ids.
+  Future<void> configure(
+      {required bool enabled, required bool seedAfterCompletion}) {
+    if (_enabled == enabled && _seedAfterCompletion == seedAfterCompletion) {
+      return _policy;
+    }
+    final stop = !enabled || _enabled == true;
+    _enabled = enabled;
+    _seedAfterCompletion = seedAfterCompletion;
+    _generation++;
+    _sessionInitialized = false;
+    _sessionInitialization = null;
+    if (!stop || _initializeSessionOverride != null) return _policy;
+    return _policy = _policy.catchError((Object _) {}).then((_) =>
+        TorrentEngineControl.configure(
+            enabled: false, seedAfterCompletion: false));
+  }
+
+  void _check(int generation) {
+    if (_enabled != true || generation != _generation) {
+      throw StateError('本机 BT 已停用或会话已变更');
+    }
+  }
+
+  void _requireSession() {
+    if (!sessionInitialized) throw StateError('本机 BT 会话未启动');
+  }
 
   Future<String> getDownloadDirectory() async {
     final saved = await SettingsStorage.loadString(
@@ -199,21 +235,25 @@ class TorrentDownloadService {
   }
 
   Future<void> initialize() async {
-    await _initSession(await getDownloadDirectory());
+    final generation = _generation;
+    await _initSession(await getDownloadDirectory(), generation);
   }
 
   Future<String> resolveTaskOutputDirectory(TorrentTask task) =>
       _resolveDownloadDirectoryAccess(task.outputFolder);
 
   Future<List<TorrentTask>> listTasks() async {
+    if (!sessionInitialized) return const [];
+    final generation = _generation;
     final downloadDir = await getDownloadDirectory();
-    await _initSession(downloadDir);
+    _check(generation);
     final jsonText = await rust_torrent.torrentList(downloadDir: downloadDir);
+    _check(generation);
     return TorrentTask.listFromJson(jsonText);
   }
 
   Future<TorrentTask> getTaskDetails(TorrentTask task) async {
-    await ensureRustInitialized();
+    _requireSession();
     final jsonText = await rust_torrent.torrentDetails(id: task.id);
     final details = TorrentTask.detailsFromJson(jsonText);
     if (details == null) return task;
@@ -247,7 +287,7 @@ class TorrentDownloadService {
   }
 
   Future<String> getStreamUrl(TorrentTask task, TorrentTaskFile file) async {
-    await ensureRustInitialized();
+    _requireSession();
     return rust_torrent.torrentStreamUrl(
       id: task.id,
       fileId: file.index,
@@ -285,9 +325,13 @@ class TorrentDownloadService {
     String? downloadDirectory,
     required TorrentPreviewRequest request,
   }) async {
+    request.throwIfCancelled();
+    final generation = _generation;
     final downloadDir =
         await _resolveDownloadDirectoryForAction(downloadDirectory);
-    await _initSession(downloadDir);
+    request.throwIfCancelled();
+    await _initSession(downloadDir, generation);
+    _check(generation);
     request.throwIfCancelled();
     final id = rust_torrent.torrentBeginPreview();
     request.attach(id);
@@ -298,6 +342,7 @@ class TorrentDownloadService {
         requestId: id,
       );
       request.throwIfCancelled();
+      _check(generation);
       return TorrentMagnetPreview.fromJson(jsonText, requestId: id);
     } catch (_) {
       request.throwIfCancelled();
@@ -313,6 +358,7 @@ class TorrentDownloadService {
     bool? createFolderForTask,
     List<int>? onlyFiles,
   }) async {
+    final generation = _generation;
     final downloadDir = await _resolveDownloadDirectoryForAction(
       downloadDirectory,
     );
@@ -322,7 +368,8 @@ class TorrentDownloadService {
       'downloadDir="$downloadDir", createFolderForTask=$createFolder',
     );
     try {
-      await _initSession(downloadDir);
+      await _initSession(downloadDir, generation);
+      _check(generation);
       final json = await rust_torrent.torrentAddMagnet(
         magnetUri: magnetUri,
         previewId: previewId,
@@ -330,6 +377,7 @@ class TorrentDownloadService {
         downloadDir: downloadDir,
         createFolderForTask: createFolder,
       );
+      _check(generation);
       return TorrentAddResult.fromJson(json);
     } catch (error, stackTrace) {
       _log('addMagnet failed: $error');
@@ -338,16 +386,22 @@ class TorrentDownloadService {
     }
   }
 
-  Future<TorrentAddResult> addMagnetWithPreview(
-    String magnetUri, {String? downloadDirectory, bool? createFolderForTask, List<int>? onlyFiles, Future<void>? stopRequested}
-  ) async {
+  Future<TorrentAddResult> addMagnetWithPreview(String magnetUri,
+      {String? downloadDirectory,
+      bool? createFolderForTask,
+      List<int>? onlyFiles,
+      Future<void>? stopRequested}) async {
     final request = TorrentPreviewRequest();
     var finished = false;
-    stopRequested?.then((_) { if (!finished) request.cancel(); });
+    stopRequested?.then((_) {
+      if (!finished) request.cancel();
+    });
     try {
       final preview = await previewMagnet(magnetUri,
           downloadDirectory: downloadDirectory, request: request);
-      return await addMagnet(magnetUri, previewId: preview.requestId,
+      request.throwIfCancelled();
+      return await addMagnet(magnetUri,
+          previewId: preview.requestId,
           onlyFiles: onlyFiles,
           downloadDirectory: downloadDirectory,
           createFolderForTask: createFolderForTask);
@@ -363,6 +417,7 @@ class TorrentDownloadService {
     bool? createFolderForTask,
     List<int>? onlyFiles,
   }) async {
+    final generation = _generation;
     final downloadDir = await _resolveDownloadDirectoryForAction(
       downloadDirectory,
     );
@@ -372,13 +427,15 @@ class TorrentDownloadService {
       'downloadDir="$downloadDir", createFolderForTask=$createFolder',
     );
     try {
-      await _initSession(downloadDir);
+      await _initSession(downloadDir, generation);
+      _check(generation);
       final json = await rust_torrent.torrentAddFile(
         onlyFiles: onlyFiles == null ? null : Int32List.fromList(onlyFiles),
         torrentFilePath: torrentFilePath,
         downloadDir: downloadDir,
         createFolderForTask: createFolder,
       );
+      _check(generation);
       return TorrentAddResult.fromJson(json);
     } catch (error, stackTrace) {
       _log('addTorrentFile failed: $error');
@@ -388,30 +445,48 @@ class TorrentDownloadService {
   }
 
   Future<void> pause(int id) async {
-    await ensureRustInitialized();
+    _requireSession();
     await rust_torrent.torrentPause(id: id);
   }
 
   Future<void> resume(int id) async {
-    await ensureRustInitialized();
+    _requireSession();
     await rust_torrent.torrentResume(id: id);
   }
 
   Future<void> forget(int id) async {
-    await ensureRustInitialized();
+    _requireSession();
     await rust_torrent.torrentForget(id: id);
   }
 
   Future<void> delete(int id) async {
-    await ensureRustInitialized();
+    _requireSession();
     await rust_torrent.torrentDelete(id: id);
   }
 
-  Future<void> _initSession(String downloadDir) async {
+  Future<void> _initSession(String downloadDir, int generation) async {
+    if (_enabled == null) {
+      final enabled = await SettingsStorage.loadBool(
+          SettingsKeys.downloaderEnabled,
+          defaultValue: true);
+      final seed = await SettingsStorage.loadBool(
+          SettingsKeys.downloaderSeedAfterCompletion,
+          defaultValue: false);
+      if (_enabled == null) {
+        _enabled = enabled;
+        _seedAfterCompletion = seed;
+      }
+    }
+    _check(generation);
+    await _policy;
+    _check(generation);
     if (_sessionInitialized) return;
-    final pending = _sessionInitialization ??= _initializeSession(downloadDir);
+    final pending =
+        _sessionInitialization ??= _initializeSession(downloadDir, generation);
     try {
       await pending;
+      _check(generation);
+      _sessionInitialized = true;
     } finally {
       if (identical(_sessionInitialization, pending)) {
         _sessionInitialization = null;
@@ -419,15 +494,16 @@ class TorrentDownloadService {
     }
   }
 
-  Future<void> _initializeSession(String downloadDir) async {
+  Future<void> _initializeSession(String downloadDir, int generation) async {
     if (_initializeSessionOverride != null) {
       await _initializeSessionOverride(downloadDir);
-      _sessionInitialized = true;
       return;
     }
     await ensureRustInitialized();
     String? sessionDir;
-    if (LabProfile.active || io.Platform.isAndroid || io.Platform.operatingSystem == 'ohos') {
+    if (LabProfile.active ||
+        io.Platform.isAndroid ||
+        io.Platform.operatingSystem == 'ohos') {
       final support = await getApplicationSupportDirectory();
       sessionDir = await TorrentSessionStorage.prepare(
         io.Directory(p.join(support.path, 'torrent_session')),
@@ -438,9 +514,12 @@ class TorrentDownloadService {
         ],
       );
     }
+    _check(generation);
+    await TorrentEngineControl.configure(
+        enabled: true, seedAfterCompletion: _seedAfterCompletion);
+    _check(generation);
     await rust_torrent.torrentInitSession(
         downloadDir: downloadDir, sessionDir: sessionDir);
-    _sessionInitialized = true;
   }
 
   Future<List<String>> listCompletedVideoPaths(TorrentTask task) async {

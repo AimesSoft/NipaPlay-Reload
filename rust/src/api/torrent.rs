@@ -1,8 +1,14 @@
 use std::collections::HashMap;
 use std::io::{Read, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering as AtomicOrdering};
+#[path = "torrent_control.rs"]
+mod control;
+use control::{ENGINE, DISABLED};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "headless")]
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
@@ -18,6 +24,9 @@ use tokio::runtime::{Builder, Runtime};
 struct TorrentRuntime {
     runtime: Runtime,
     initialization: Mutex<()>,
+    init_abort: Mutex<Option<AbortHandle>>,
+    mutations: Arc<tokio::sync::Mutex<()>>,
+    seed: bool,
     previews: Mutex<PreviewRegistry>,
     api: Mutex<Option<Api>>,
     session: Mutex<Option<Arc<Session>>>,
@@ -26,11 +35,10 @@ struct TorrentRuntime {
 }
 
 // A preview owns both the cancellation handle and its resolved metadata until
-// the dialog is cancelled or the exact preview is consumed by an add request.
+// the user submits it or closes the dialog.
 #[flutter_rust_bridge::frb(ignore)]
 #[derive(Default)]
 struct PreviewRegistry {
-    next_id: i32,
     requests: HashMap<i32, PreviewRequest>,
 }
 
@@ -47,20 +55,21 @@ impl PreviewRegistry {
         if self.requests.len() >= 32 {
             return Err("too many pending torrent previews".to_string());
         }
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .ok_or_else(|| "preview request ID exhausted".to_string())?;
+        // Never recycle IDs across engine generations: old Dart callbacks
+        // must not cancel newly registered previews.
+        static NEXT_ID: AtomicI32 = AtomicI32::new(1);
+        let id = NEXT_ID.fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed,
+            |id| id.checked_add(1)).map_err(|_| "preview request ID exhausted")?;
         let (abort, registration) = AbortHandle::new_pair();
         self.requests.insert(
-            self.next_id,
+            id,
             PreviewRequest {
                 abort,
                 registration: Some(registration),
                 metadata: None,
             },
         );
-        Ok(self.next_id)
+        Ok(id)
     }
 
     fn cancel(&mut self, id: i32) {
@@ -72,6 +81,17 @@ impl PreviewRegistry {
 
 struct TorrentStreamServer {
     port: u16,
+    closing: Arc<AtomicBool>,
+    listener: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for TorrentStreamServer {
+    fn drop(&mut self) {
+        self.closing.store(true, AtomicOrdering::Release);
+        if let Some(listener) = self.listener.take() {
+            let _ = listener.join();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -80,9 +100,8 @@ struct HttpRange {
     end: Option<u64>,
 }
 
-static TORRENT_RUNTIME: OnceLock<TorrentRuntime> = OnceLock::new();
-fn torrent_runtime() -> &'static TorrentRuntime {
-    TORRENT_RUNTIME.get_or_init(|| TorrentRuntime {
+fn create_runtime() -> TorrentRuntime {
+    TorrentRuntime {
         runtime: Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
@@ -90,12 +109,15 @@ fn torrent_runtime() -> &'static TorrentRuntime {
             .build()
             .expect("failed to create torrent runtime"),
         initialization: Mutex::new(()),
+        init_abort: Mutex::new(None),
+        mutations: Arc::new(tokio::sync::Mutex::new(())),
+        seed: ENGINE.seed(),
         previews: Mutex::new(PreviewRegistry::default()),
         api: Mutex::new(None),
         session: Mutex::new(None),
         download_dir: Mutex::new(None),
         stream_server: Mutex::new(None),
-    })
+    }
 }
 
 #[flutter_rust_bridge::frb(ignore)]
@@ -123,7 +145,8 @@ pub(crate) fn bandwidth(download: i64, upload: i64) -> Result<Option<(u32, u32)>
     validate_bandwidth(upload)?;
     static SERIAL: Mutex<()> = Mutex::new(());
     let _guard = SERIAL.lock().map_err(|_| "bandwidth_lock_failed")?;
-    let Some(runtime) = TORRENT_RUNTIME.get() else { return Ok(None); };
+    let Ok(lease) = ENGINE.enter() else { return Ok(None) };
+    let Some(runtime) = lease.get() else { return Ok(None) };
     let session = runtime.session.lock().map_err(|_| "session_lock_failed")?.clone();
     let Some(session) = session else { return Ok(None); };
     apply_bandwidth(&session.ratelimits, download, upload).map(Some)
@@ -158,13 +181,18 @@ pub fn torrent_init_session(
     download_dir: String,
     session_dir: Option<String>,
 ) -> Result<(), String> {
+    let lease = ENGINE.enter()?;
+    initialize_session(lease.get_or_init(create_runtime), download_dir, session_dir)
+}
+
+fn initialize_session(state: &TorrentRuntime, download_dir: String, session_dir: Option<String>) -> Result<(), String> {
     let normalized_dir = normalize_download_dir(download_dir)?;
-    let state = torrent_runtime();
     // Hold this lock through creation and publication of both API and session.
     let _initialization = state
         .initialization
         .lock()
         .map_err(|_| "torrent initialization lock poisoned".to_string())?;
+    if !ENGINE.enabled() { return Err(DISABLED.into()); }
     std::fs::create_dir_all(&normalized_dir)
         .map_err(|error| format!("failed to create download directory: {error}"))?;
 
@@ -222,20 +250,28 @@ pub fn torrent_init_session(
     let disable_trackers = !headless.trackers;
     #[cfg(not(feature = "headless"))]
     let disable_trackers = false;
-    let session = state.runtime.block_on(async {
+    let (abort, registration) = AbortHandle::new_pair();
+    {
+        let mut slot = state.init_abort.lock().map_err(|_| "BT init lock poisoned")?;
+        if !ENGINE.enabled() { return Err(DISABLED.into()); }
+        *slot = Some(abort);
+    }
+    let result = state.runtime.block_on(Abortable::new(async {
         Session::new_with_opts(
             PathBuf::from(&normalized_dir),
             SessionOptions {
                 fastresume: true,
-                disable_local_service_discovery: lab_session || disable_lsd,
-                disable_trackers,
+                #[cfg(not(feature = "headless"))]
+                disable_upload: !state.seed,
+                disable_local_service_discovery: cfg!(test) || lab_session || disable_lsd,
+                disable_trackers: cfg!(test) || disable_trackers,
                 persistence: Some(SessionPersistenceConfig::Json {
                     folder: Some(session_dir),
                 }),
                 // HarmonyOS uses Rust's `aarch64-unknown-linux-ohos` target,
                 // whose HOME points outside the application sandbox. Keep
                 // rqbit from writing its global DHT cache there.
-                dht: if !dht_enabled { None } else { Some(DhtSessionConfig {
+                dht: if cfg!(test) || !dht_enabled { None } else { Some(DhtSessionConfig {
                     port: if lab_session { Some(0) } else { None },
                     persistence: if cfg!(any(target_os = "android", feature = "ohos")) {
                         None
@@ -249,7 +285,14 @@ pub fn torrent_init_session(
         )
         .await
         .map_err(|error| format!("failed to create torrent session: {error:#}"))
-    })?;
+    }, registration));
+    state.init_abort.lock().map_err(|_| "BT init lock poisoned")?.take();
+    let session = result.map_err(|_| DISABLED)??;
+    if !ENGINE.enabled() {
+        state.runtime.block_on(session.stop());
+        return Err(DISABLED.into());
+    }
+    control::watch_completion(state, &session);
 
     let mut api_slot = state
         .api
@@ -269,6 +312,7 @@ pub fn torrent_init_session(
         .map_err(|_| "torrent download directory lock poisoned".to_string())?;
     *current_dir = Some(normalized_dir);
 
+    ENGINE.initialized();
     Ok(())
 }
 
@@ -276,17 +320,18 @@ pub fn torrent_init_session(
 /// cancellation also works when the call has not started running yet.
 #[flutter_rust_bridge::frb(sync)]
 pub fn torrent_begin_preview() -> Result<i32, String> {
-    torrent_runtime()
-        .previews
-        .lock()
-        .map_err(|_| "torrent preview lock poisoned".to_string())?
-        .begin()
+    let lease = ENGINE.enter()?;
+    let mut previews = lease.get_or_init(create_runtime).previews.lock()
+        .map_err(|_| "torrent preview lock poisoned")?;
+    if !ENGINE.enabled() { return Err(DISABLED.into()); }
+    previews.begin()
 }
 
 #[flutter_rust_bridge::frb(sync)]
 pub fn torrent_cancel_preview(request_id: i32) -> Result<(), String> {
-    torrent_runtime()
-        .previews
+    let Ok(lease) = ENGINE.enter() else { return Ok(()) };
+    let Some(state) = lease.get() else { return Ok(()) };
+    state.previews
         .lock()
         .map_err(|_| "torrent preview lock poisoned".to_string())?
         .cancel(request_id);
@@ -302,7 +347,8 @@ pub fn torrent_add_magnet(
 ) -> Result<String, String> {
     let magnet = Magnet::parse(magnet_uri.trim())
         .map_err(|error| format!("invalid magnet URI: {error:#}"))?;
-    let state = torrent_runtime();
+    let lease = ENGINE.enter()?;
+    let state = lease.get().ok_or("torrent session is not initialized")?;
     let metadata = state
         .previews
         .lock()
@@ -315,7 +361,7 @@ pub fn torrent_add_magnet(
         return Err("磁力链接已改变，请重新预览".to_string());
     }
     let normalized_dir = normalize_download_dir(download_dir)?;
-    torrent_init_session(normalized_dir.clone(), None)?;
+    initialize_session(state, normalized_dir.clone(), None)?;
     let folder = if create_folder_for_task {
         torrent_metadata_folder_name(&metadata).or_else(|| Some(metadata.info_hash.as_string()))
     } else {
@@ -339,9 +385,11 @@ pub fn torrent_add_file(
     create_folder_for_task: bool,
     only_files: Option<Vec<i32>>,
 ) -> Result<String, String> {
+    let lease = ENGINE.enter()?;
+    let state = lease.get_or_init(create_runtime);
     let torrent_file_path = torrent_file_path.trim();
     let normalized_dir = normalize_download_dir(download_dir)?;
-    torrent_init_session(normalized_dir.clone(), None)?;
+    initialize_session(state, normalized_dir.clone(), None)?;
     let folder = create_folder_for_task.then(|| file_stem_folder_name(torrent_file_path));
     let add = AddTorrent::from_local_filename(torrent_file_path)
         .map_err(|error| format!("failed to read torrent file: {error:#}"))?;
@@ -350,7 +398,7 @@ pub fn torrent_add_file(
     { options.initial_peers = Some(headless_policy()?.peers.clone()); }
     options.only_files = only_files.map(|files| files.into_iter().map(normalize_torrent_id).collect::<Result<Vec<_>, _>>()).transpose()?;
     add_to_session(
-        torrent_runtime(),
+        state,
         add,
         options,
     )
@@ -387,7 +435,8 @@ pub fn torrent_preview_magnet(
     download_dir: String,
     request_id: i32,
 ) -> Result<String, String> {
-    let state = torrent_runtime();
+    let lease = ENGINE.enter()?;
+    let state = lease.get().ok_or("torrent session is not initialized")?;
     let result = (|| {
         let registration = state
             .previews
@@ -399,7 +448,7 @@ pub fn torrent_preview_magnet(
             .ok_or_else(|| "预览已取消".to_string())?;
         let magnet_uri = magnet_uri.trim();
         Magnet::parse(magnet_uri).map_err(|error| format!("invalid magnet URI: {error:#}"))?;
-        torrent_init_session(download_dir, None)?;
+        initialize_session(state, download_dir, None)?;
         let session = current_session(state)?;
         let metadata = state.runtime.block_on(async {
             resolve_preview(session, magnet_uri, registration, Duration::from_secs(60)).await
@@ -417,7 +466,7 @@ pub fn torrent_preview_magnet(
         Ok(json)
     })();
     if result.is_err() {
-        torrent_cancel_preview(request_id)?;
+        state.previews.lock().map_err(|_| "torrent preview lock poisoned")?.cancel(request_id);
     }
     result
 }
@@ -462,8 +511,13 @@ async fn bounded_preview<T>(
 }
 
 pub fn torrent_list(download_dir: String) -> Result<String, String> {
-    torrent_init_session(download_dir, None)?;
-    let state = torrent_runtime();
+    // Keep the FRB ABI, but reading the list must never restore a session.
+    let _ = download_dir;
+    let lease = ENGINE.enter()?;
+    let Some(state) = lease.get() else { return Ok(r#"{"torrents":[]}"#.into()) };
+    if state.session.lock().map_err(|_| "BT session lock poisoned")?.is_none() {
+        return Ok(r#"{"torrents":[]}"#.into());
+    }
     let api = current_api(state)?;
 
     let response = api.api_torrent_list_ext(librqbit::api::ApiTorrentListOpts { with_stats: true });
@@ -472,7 +526,8 @@ pub fn torrent_list(download_dir: String) -> Result<String, String> {
 
 pub fn torrent_details(id: i32) -> Result<String, String> {
     let id = normalize_torrent_id(id)?;
-    let state = torrent_runtime();
+    let lease = ENGINE.enter()?;
+    let state = lease.get().ok_or("torrent session is not initialized")?;
     let api = current_api(state)?;
     let response = api
         .api_torrent_details(id.into())
@@ -483,7 +538,9 @@ pub fn torrent_details(id: i32) -> Result<String, String> {
 /// Next observes checked piece bytes independently of Classic's list snapshot.
 pub fn torrent_download_facts(id: i32) -> Result<String, String> {
     let id = normalize_torrent_id(id)?;
-    let api = current_api(torrent_runtime())?;
+    let lease = ENGINE.enter()?;
+    let state = lease.get().ok_or("torrent session is not initialized")?;
+    let api = current_api(state)?;
     let details = api.api_torrent_details(id.into())
         .map_err(|error| format!("failed to get torrent details: {error:#}"))?;
     let stats = api.api_stats_v1(id.into())
@@ -507,7 +564,8 @@ pub fn torrent_download_facts(id: i32) -> Result<String, String> {
 
 pub fn torrent_select_files(id: i32, file_indices: Vec<i32>) -> Result<(), String> {
     let id = normalize_torrent_id(id)?;
-    let state = torrent_runtime();
+    let lease = ENGINE.enter()?;
+    let state = lease.get().ok_or("torrent session is not initialized")?;
     let api = current_api(state)?;
     let details = api.api_torrent_details(id.into())
         .map_err(|error| format!("failed to get torrent details: {error:#}"))?;
@@ -517,6 +575,7 @@ pub fn torrent_select_files(id: i32, file_indices: Vec<i32>) -> Result<(), Strin
     if files.iter().any(|index| *index >= manifest.len()) {
         return Err("file index is outside the torrent manifest".to_string());
     }
+    let _mutation = state.mutations.blocking_lock();
     state.runtime.block_on(api.api_torrent_action_update_only_files(id.into(), &files))
         .map(|_| ())
         .map_err(|error| format!("failed to select torrent files: {error:#}"))
@@ -564,7 +623,8 @@ fn available_disk_bytes(path: &str) -> Result<u64, String> {
 pub fn torrent_stream_url(id: i32, file_id: i32, filename: String) -> Result<String, String> {
     let id = normalize_torrent_id(id)?;
     let file_id = normalize_torrent_id(file_id)?;
-    let state = torrent_runtime();
+    let lease = ENGINE.enter()?;
+    let state = lease.get().ok_or("torrent session is not initialized")?;
     current_api(state)?;
     let port = ensure_stream_server(state)?;
     let filename = url_path_segment_encode(&file_stem_or_name(&filename));
@@ -575,7 +635,9 @@ pub fn torrent_stream_url(id: i32, file_id: i32, filename: String) -> Result<Str
 
 pub fn torrent_pause(id: i32) -> Result<(), String> {
     let id = normalize_torrent_id(id)?;
-    let state = torrent_runtime();
+    let lease = ENGINE.enter()?;
+    let state = lease.get().ok_or("torrent session is not initialized")?;
+    let _mutation = state.mutations.blocking_lock();
     let api = current_api(state)?;
     state
         .runtime
@@ -586,8 +648,13 @@ pub fn torrent_pause(id: i32) -> Result<(), String> {
 
 pub fn torrent_resume(id: i32) -> Result<(), String> {
     let id = normalize_torrent_id(id)?;
-    let state = torrent_runtime();
+    let lease = ENGINE.enter()?;
+    let state = lease.get().ok_or("torrent session is not initialized")?;
+    let _mutation = state.mutations.blocking_lock();
     let api = current_api(state)?;
+    if !state.seed && current_session(state)?.get(id.into()).is_some_and(|t| t.stats().finished) {
+        return Err("Enable seeding before resuming a completed torrent".into());
+    }
     state
         .runtime
         .block_on(async { api.api_torrent_action_start(id.into()).await })
@@ -597,7 +664,9 @@ pub fn torrent_resume(id: i32) -> Result<(), String> {
 
 pub fn torrent_forget(id: i32) -> Result<(), String> {
     let id = normalize_torrent_id(id)?;
-    let state = torrent_runtime();
+    let lease = ENGINE.enter()?;
+    let state = lease.get().ok_or("torrent session is not initialized")?;
+    let _mutation = state.mutations.blocking_lock();
     let api = current_api(state)?;
     state
         .runtime
@@ -608,7 +677,9 @@ pub fn torrent_forget(id: i32) -> Result<(), String> {
 
 pub fn torrent_delete(id: i32) -> Result<(), String> {
     let id = normalize_torrent_id(id)?;
-    let state = torrent_runtime();
+    let lease = ENGINE.enter()?;
+    let state = lease.get().ok_or("torrent session is not initialized")?;
+    let _mutation = state.mutations.blocking_lock();
     let api = current_api(state)?;
     state
         .runtime
@@ -644,7 +715,7 @@ fn torrent_log(args: std::fmt::Arguments<'_>) {
     eprintln!("[nipaplay_torrent] {args}");
 }
 
-fn ensure_stream_server(state: &'static TorrentRuntime) -> Result<u16, String> {
+fn ensure_stream_server(state: &TorrentRuntime) -> Result<u16, String> {
     let mut server_slot = state
         .stream_server
         .lock()
@@ -660,19 +731,26 @@ fn ensure_stream_server(state: &'static TorrentRuntime) -> Result<u16, String> {
         .map_err(|error| format!("failed to read torrent stream server address: {error}"))?
         .port();
 
-    thread::Builder::new()
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let closing = Arc::new(AtomicBool::new(false));
+    let stop = closing.clone();
+    let listener = thread::Builder::new()
         .name("nipaplay-torrent-stream".to_string())
         .spawn(move || {
-            for incoming in listener.incoming() {
-                match incoming {
-                    Ok(stream) => {
+            while !stop.load(AtomicOrdering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let stop = stop.clone();
                         let _ = thread::Builder::new()
                             .name("nipaplay-torrent-stream-client".to_string())
                             .spawn(move || {
-                                if let Err(error) = handle_stream_request(stream) {
+                                if let Err(error) = handle_stream_request(stream, stop) {
                                     eprintln!("[nipaplay_torrent_stream] request failed: {error}");
                                 }
                             });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(50));
                     }
                     Err(error) => {
                         eprintln!("[nipaplay_torrent_stream] accept failed: {error}");
@@ -683,11 +761,13 @@ fn ensure_stream_server(state: &'static TorrentRuntime) -> Result<u16, String> {
         })
         .map_err(|error| format!("failed to start torrent stream server: {error}"))?;
 
-    *server_slot = Some(TorrentStreamServer { port });
+    *server_slot = Some(TorrentStreamServer { port, closing, listener: Some(listener) });
     Ok(port)
 }
 
-fn handle_stream_request(mut socket: TcpStream) -> Result<(), String> {
+fn handle_stream_request(mut socket: TcpStream, closing: Arc<AtomicBool>) -> Result<(), String> {
+    socket.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
+    socket.set_write_timeout(Some(Duration::from_secs(3))).map_err(|e| e.to_string())?;
     let request = read_http_request(&mut socket)?;
     let (method, path, range) = parse_http_request(&request)?;
     if method != "GET" && method != "HEAD" {
@@ -702,7 +782,9 @@ fn handle_stream_request(mut socket: TcpStream) -> Result<(), String> {
 
     let (torrent_id, file_id) =
         parse_stream_path(&path).ok_or_else(|| format!("invalid torrent stream path: {path}"))?;
-    let state = torrent_runtime();
+    let lease = ENGINE.enter()?;
+    let state = lease.get().ok_or("torrent session is not initialized")?;
+    if closing.load(AtomicOrdering::Acquire) { return Err(DISABLED.into()); }
     let api = current_api(state)?;
     let mut stream = state
         .runtime
@@ -772,10 +854,18 @@ fn handle_stream_request(mut socket: TcpStream) -> Result<(), String> {
     let mut bytes_remaining = content_length;
     while bytes_remaining > 0 {
         let read_len = buffer.len().min(bytes_remaining as usize);
-        let bytes_read = state
-            .runtime
-            .block_on(stream.read(&mut buffer[..read_len]))
-            .map_err(|error| format!("failed to read torrent stream: {error}"))?;
+        // A client can wait indefinitely for a missing piece. Cancellation
+        // must release the read lease before the shutdown writer can run.
+        let bytes_read = state.runtime.block_on(async {
+            let read = stream.read(&mut buffer[..read_len]);
+            tokio::pin!(read);
+            loop {
+                if !ENGINE.enabled() { return Err(DISABLED.to_owned()); }
+                if let Ok(result) = tokio::time::timeout(Duration::from_millis(200), &mut read).await {
+                    return result.map_err(|error| format!("failed to read torrent stream: {error:#}"));
+                }
+            }
+        })?;
         if bytes_read == 0 {
             break;
         }
@@ -912,7 +1002,8 @@ pub fn configure_headless(root: String, configuration: String) -> Result<(), Str
     let peers: Vec<String> = serde_json::from_value(config.get("peers").cloned().unwrap_or(serde_json::json!([]))).map_err(|_| "invalid peers")?;
     let peers = peers.into_iter().map(|s| s.parse().map_err(|_| "invalid peer".to_owned())).collect::<Result<Vec<_>, _>>()?;
     HEADLESS_POLICY.set(HeadlessPolicy {root, dht: boolean("dht")?, local_discovery: boolean("localDiscovery")?,
-        trackers: boolean("trackers")?, peers}).map_err(|_| "headless download host already configured".into())
+        trackers: boolean("trackers")?, peers}).map_err(|_| "headless download host already configured")?;
+    control::enable_headless()
 }
 
 fn file_stem_folder_name(file_path: &str) -> String {
@@ -1230,6 +1321,9 @@ mod tests {
         let state = TorrentRuntime {
             runtime,
             initialization: Mutex::new(()),
+        init_abort: Mutex::new(None),
+        mutations: Arc::new(tokio::sync::Mutex::new(())),
+        seed: ENGINE.seed(),
             previews: Mutex::new(PreviewRegistry::default()),
             api: Mutex::new(Some(Api::new(session.clone(), None))),
             session: Mutex::new(Some(session.clone())),

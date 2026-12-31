@@ -164,7 +164,8 @@ void main() {
   test('download engines: counts, rate and limits per backend', () async {
     final root = await temp();
     final fake = FakeDownloadBackend(root)..present = true;
-    final next = await core(root, _RateBackend(fake));
+    final backend = _RateBackend(fake);
+    final next = await core(root, backend);
     addTearDown(next.close);
     await next.downloads.refresh();
     final engines = {
@@ -191,14 +192,18 @@ void main() {
     expect(http['downloadBytesPerSecond'], 0);
     expect(DateTime.parse(builtin['observedAt'] as String).isUtc, true);
 
-    // A paused or finished task adds no rate.
+    // A completed torrent can still upload until actually paused.
     fake.finished = true;
     final finished = (await rows(next, 'downloads.engine',
         {'filter': {'backend': {'eq': 'builtin'}}})).single;
-    expect(finished['downloadBytesPerSecond'], 0);
+    expect(finished['uploadBytesPerSecond'], 56);
+    backend.paused = true;
+    final paused = (await rows(next, 'downloads.engine',
+        {'filter': {'backend': {'eq': 'builtin'}}})).single;
+    expect(paused['uploadBytesPerSecond'], 0);
   });
 
-  test('with downloads off the backends are not asked and rates are unknown',
+  test('local BT off leaves HTTP enabled and does not contact the builtin backend',
       () async {
     final root = await temp();
     final fake = FakeDownloadBackend(root);
@@ -206,8 +211,9 @@ void main() {
     addTearDown(next.close);
     final before = fake.initializations;
     for (final row in await rows(next, 'downloads.engine')) {
-      expect(row['enabled'], false);
-      expect(row['downloadBytesPerSecond'], isNull);
+      final isHttp = row['backend'] == 'http';
+      expect(row['enabled'], isHttp);
+      expect(row['downloadBytesPerSecond'], isHttp ? 0 : isNull);
       expect(row['sessionInitialized'], isNull);
     }
     expect(fake.initializations, before);

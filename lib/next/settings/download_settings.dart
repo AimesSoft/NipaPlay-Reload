@@ -18,17 +18,20 @@ abstract final class DownloadSettings {
             String storageKey,
             String title,
             String description,
-            Future<void> Function(DownloaderSettingsProvider, bool) setter) =>
+            Future<void> Function(DownloaderSettingsProvider, bool) setter,
+            {bool initial = true}) =>
         SettingEntry(
           key: key,
           title: title,
           description: description,
           schema: const BooleanSchema(),
-          defaultValue: true,
+          defaultValue: initial,
           storageKey: storageKey,
           reader: 'SettingsStorage.loadBool',
           writer: switch (key) {
             'download.enabled' => 'DownloaderSettingsProvider.setEnabled',
+            'download.seedAfterCompletion' =>
+              'DownloaderSettingsProvider.setSeedAfterCompletion',
             'download.createFolderForTask' =>
               'DownloaderSettingsProvider.setCreateFolderForTask',
             _ => 'DownloaderSettingsProvider.setAutoScanCompletedTasks',
@@ -40,8 +43,9 @@ abstract final class DownloadSettings {
           appliesNow: () => globals.isDownloaderSupportedPlatform,
           appliesReason: () =>
               globals.isDownloaderSupportedPlatform ? null : '当前平台不支持下载器。',
-          decodeStorage: (value) => value ?? true,
-          read: () => SettingsStorage.loadBool(storageKey, defaultValue: true),
+          decodeStorage: (value) => value ?? initial,
+          read: () =>
+              SettingsStorage.loadBool(storageKey, defaultValue: initial),
           write: (value) async {
             final attached = provider;
             if (attached == null) {
@@ -53,8 +57,19 @@ abstract final class DownloadSettings {
           },
         );
     return [
-      toggle('download.enabled', SettingsKeys.downloaderEnabled, '启用下载器',
-          '沿用 Classic 开关：关闭隐藏下载器 Tab，不暂停或删除已有任务。', (p, v) => p.setEnabled(v)),
+      toggle(
+          'download.enabled',
+          SettingsKeys.downloaderEnabled,
+          '启用本机 BT',
+          '关闭后停止本机 BT 会话并阻止恢复，保留文件和进度。不影响 Seedbox 或 HTTP。',
+          (p, v) => p.setEnabled(v)),
+      toggle(
+          'download.seedAfterCompletion',
+          SettingsKeys.downloaderSeedAfterCompletion,
+          '允许本机 BT 上传和完成后做种',
+          '默认不上传，下载完成后自动暂停。更改会停止当前本机会话，不会自动恢复已暂停的种子。不影响远端。',
+          (p, v) => p.setSeedAfterCompletion(v),
+          initial: false),
       toggle(
           'download.createFolderForTask',
           SettingsKeys.downloaderCreateFolderForTask,

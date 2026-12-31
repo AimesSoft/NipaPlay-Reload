@@ -46,6 +46,8 @@ class ServiceProvider {
             globals.isDownloaderSupportedPlatform &&
             await SettingsStorage.loadBool(SettingsKeys.downloaderEnabled,
                 defaultValue: true),
+        seedAfterCompletion: () => SettingsStorage.loadBool(
+            SettingsKeys.downloaderSeedAfterCompletion, defaultValue: false),
         loadImportedKeys: native.loadAutoScannedCompletedTaskKeys,
         classic: WatchHistoryMetadataPort(
             changed: watchHistoryProvider.refresh,

@@ -307,8 +307,8 @@ final class _DownloadAction extends Action<_DownloadJson, _DownloadJson> {
             'connections is only supported by the http backend.');
       }
       final chosen = downloads.backends.resolve(ref);
-      if (!await downloads.executor.isEnabled()) {
-        throw const Failure(FailureCode.unavailable, 'Downloader is disabled.');
+      if (!await downloads.executor.enabledFor(ref)) {
+        throw const Failure(FailureCode.unavailable, 'Local BT is disabled. Use an explicit configured qbittorrent backend or HTTP.');
       }
       final directory = json['downloadDirectory'] as String?;
       if (directory != null) {

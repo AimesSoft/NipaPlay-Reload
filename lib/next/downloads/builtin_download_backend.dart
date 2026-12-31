@@ -17,14 +17,18 @@ import 'bandwidth_native.dart';
 final class BuiltinDownloadBackend
     implements
         DownloadBackend,
+        SessionDownloadBackend,
         SelectableDownloadBackend,
         FileDeletingDownloadBackend,
         BandwidthDownloadBackend {
   BuiltinDownloadBackend(this.service);
   final TorrentDownloadService service;
   @override
+  bool get sessionInitialized => service.sessionInitialized;
+  @override
   Future<JsonMap> bandwidth(JsonMap input) async => NativeBandwidth.call(input);
-  final _observations = ProgressObservations();
+  var _observations = ProgressObservations();
+  void clearObservations() => _observations = ProgressObservations();
   @override
   DownloadBackendRef get reference => const DownloadBackendRef.builtin();
   @override
@@ -109,6 +113,7 @@ final class BuiltinDownloadBackend
     await _nativeCall(() => service.forget(int.parse(handle)));
     _observations.forget(handle);
   }
+
   @override
   Future<void> delete(String handle) async {
     final task = await read(handle);
@@ -124,8 +129,8 @@ final class BuiltinDownloadBackend
     final targets = <File>[];
     for (final index in indices) {
       if (index < 0 || index >= task.files.length) {
-        throw const Failure(FailureCode.invalidInput,
-            'File indices must be manifest indices.');
+        throw const Failure(
+            FailureCode.invalidInput, 'File indices must be manifest indices.');
       }
       final file = task.files[index];
       if (!file.location.isLocal) {
@@ -195,6 +200,9 @@ final class BuiltinDownloadBackend
   Future<T> _nativeCall<T>(Future<T> Function() operation) async {
     try {
       return await operation();
+    } on UnsupportedError {
+      throw const Failure(
+          FailureCode.unavailable, 'Native BT engine control is unavailable.');
     } on AnyhowException catch (error) {
       throw Failure(FailureCode.unavailable, error.toString(), retryable: true);
     } on String catch (error) {

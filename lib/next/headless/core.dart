@@ -68,6 +68,7 @@ import '../ui_data/library_service.dart';
 import '../ui_data/library_capability.dart';
 import '../ui_data/capability.dart';
 import '../capabilities/download_capability.dart';
+import '../capabilities/seedbox_capability.dart';
 import '../downloads/download_backend.dart';
 import '../downloads/download_executor.dart';
 import '../downloads/download_service.dart';
@@ -435,6 +436,7 @@ final class HeadlessCore {
         MeshFilesCapability(uiData.meshLibrary!.files),
         state,
         HeadlessDownloadMetadata(backend, downloadSources),
+        SeedboxCapability(qbittorrent: qbittorrent),
         DownloadCapability(
             downloads: downloads,
             qbittorrent: qbittorrent,

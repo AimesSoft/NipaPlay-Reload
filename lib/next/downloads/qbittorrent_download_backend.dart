@@ -6,10 +6,13 @@ import 'dart:typed_data';
 
 import 'package:nipa_harness/nipa_harness.dart';
 import 'package:nipaplay/models/torrent_task.dart';
+import 'package:nipaplay/security/secret_redactor.dart';
 import 'package:path/path.dart' as p;
 
 import 'download_backend.dart';
 import 'download_paths.dart';
+
+part 'qbittorrent_seedbox.dart';
 
 /// The login of one qBittorrent. Resolved from the credential vault when
 /// needed; never part of a snapshot, a fact or an error message.
