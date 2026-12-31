@@ -1,4 +1,5 @@
 import 'package:nipa_harness/nipa_harness.dart';
+import 'package:nipaplay/services/bangumi_api_service.dart';
 import 'package:nipaplay/services/bangumi_sync_service.dart';
 import 'package:nipaplay/security/secret_redactor.dart';
 import 'service.dart';
@@ -167,6 +168,11 @@ final class _AccountAction extends Action<_Json, _Json> {
     final input = decoded.value;
     try {
       final provider = input['provider'] as String?;
+      if (provider == 'bangumi' ||
+          spec.id == 'accounts.status' ||
+          spec.id.startsWith('accounts.bangumi.')) {
+        await BangumiApiService.restoreSession();
+      }
       final JsonMap result;
       switch (spec.id) {
         case 'accounts.status':

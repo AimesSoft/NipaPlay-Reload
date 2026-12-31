@@ -16,6 +16,7 @@ import 'package:nipa_harness/nipa_harness.dart';
 import 'package:nipaplay/utils/storage_service.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:nipaplay/security/credential_store.dart';
+import 'package:nipaplay/services/bangumi_api_service.dart';
 import 'package:nipaplay/services/bangumi_sync_service.dart';
 import 'package:nipaplay/security/credential_capability.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -719,6 +720,7 @@ final class NextCore {
             return mediaSources.list(withFacts: true);
           }
           ..accounts = () async {
+            await BangumiApiService.restoreSession();
             return [
               for (final provider in ['dandanplay', 'bangumi'])
                 {
