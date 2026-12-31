@@ -4,6 +4,7 @@ import 'voice/model_store.dart';
 import 'followups/inbox_capability.dart';
 import 'capabilities/app_runtime_capability.dart';
 import 'platform/lab_profile.dart';
+import 'platform/report_error.dart';
 import 'system/app_restart.dart';
 import 'system/app_runtime.dart';
 import '../services/desktop_exit_handler.dart';
@@ -159,8 +160,9 @@ final class NextCore {
   late final HarnessLocation harnessLocation;
   late final DownloadRuntime downloads;
 
-  /// Waits for construction and download observation, so callers never touch
-  /// the late [downloads] field before the core has assigned it.
+  /// Waits for construction, so callers never touch the late [downloads]
+  /// field before the core has assigned it. What the download sessions hold
+  /// is known once [DownloadRuntime.ready] completes.
   Future<DownloadRuntime> get downloadsReady async {
     await ready;
     return downloads;
@@ -744,11 +746,15 @@ final class NextCore {
           ..downloadTorrents = downloads.qbittorrentTorrents);
     phase('system views');
     await Future<void>.delayed(Duration.zero);
+    await downloads.registerBackends();
     await downloads.updateAdmission();
     await engine.start();
     phase('engine start');
     await Future<void>.delayed(Duration.zero);
-    await downloads.start();
+    // Not awaited: the first frame waits for this method, and a torrent
+    // session opens as slowly as the disk or share its folders are on.
+    unawaited(downloads.start().catchError((Object error, StackTrace stack) =>
+        reportNextError(error, stack, 'downloads')));
     phase('downloads start');
     await Future<void>.delayed(Duration.zero);
     await media.start();

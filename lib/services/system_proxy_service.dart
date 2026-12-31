@@ -39,13 +39,16 @@ class SystemProxyService {
         return;
       }
 
-      if (Platform.isWindows) {
-        await _loadWindowsProxySettings();
-      } else if (Platform.isMacOS) {
-        await _loadMacOSProxySettings();
-      } else {
-        // 其他平台暂时依赖环境变量，后续可按需补充。
-      }
+      // 其他平台暂时依赖环境变量，后续可按需补充。
+      final loading = Platform.isWindows
+          ? _loadWindowsProxySettings()
+          : Platform.isMacOS
+              ? _loadMacOSProxySettings()
+              : Future<void>.value();
+      // reg 和 scutil 是外部进程，而应用首帧在等这里：卡住时先继续启动，
+      // 结果到达后仍会生效。
+      await loading.timeout(const Duration(seconds: 2),
+          onTimeout: () => _log('SystemProxyService: 读取系统代理超时，先继续启动'));
     } catch (e) {
       _log('SystemProxyService initialize error: $e');
     }

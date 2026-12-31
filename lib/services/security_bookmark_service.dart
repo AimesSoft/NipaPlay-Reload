@@ -125,6 +125,9 @@ class SecurityBookmarkService {
     }
     
     try {
+      // 未沙盒化时没有访问权限需要恢复；解析书签还可能去挂载离线的网络卷，
+      // 而应用首帧在等这里。用到某个书签时再单独解析。
+      if (!await MacOSProcessEnvironment.isSandboxed()) return;
       final prefs = await SharedPreferences.getInstance();
       final keys = prefs.getKeys();
       

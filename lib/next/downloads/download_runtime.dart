@@ -61,6 +61,9 @@ final class DownloadRuntime extends ChangeNotifier {
   /// given a credential vault. Only Next knows them; Classic never lists them.
   QbittorrentHub? qbittorrent;
   final _qbittorrentErrors = <String, Failure>{};
+
+  /// The qBittorrents being asked now, each at its own pace.
+  final _qbittorrentRefreshes = <QbittorrentDownloadBackend, Future<void>>{};
   final DownloadLibrary _library;
   late final DownloadBackends _backends;
   final Future<bool> Function() _enabled;
@@ -124,6 +127,21 @@ final class DownloadRuntime extends ChangeNotifier {
     _scheduleRefresh(immediate: allowed);
   }
 
+  /// Learns which qBittorrents are configured, from their local file; none is
+  /// asked. Before the engine starts, so that a download it recovers finds
+  /// its backend.
+  Future<void> registerBackends() async {
+    final hub = qbittorrent;
+    if (hub == null || !_supportsDownloads) return;
+    await hub.load();
+    for (final backend in hub.backends) {
+      _backends.register(backend);
+    }
+  }
+
+  /// Opens the local sessions and reads what they hold. That takes as long as
+  /// the disks they are on, so the application does not wait for it to start;
+  /// who needs the result waits for [ready].
   Future<void> start() {
     _ready.complete(_startObservation());
     return ready;
@@ -153,16 +171,12 @@ final class DownloadRuntime extends ChangeNotifier {
     for (final job in _startupChanges!.values) { _trackDownload(job); }
     _startupChanges = null;
     if (_closed) return;
-    final hub = qbittorrent;
-    if (hub != null) {
-      await hub.load();
-      for (final backend in hub.backends) {
-        _backends.register(backend);
-      }
+    try {
+      await _observeSession();
+    } finally {
+      _observationStarted = true;
+      _scheduleRefresh();
     }
-    await _observeSession();
-    _observationStarted = true;
-    _scheduleRefresh();
   }
 
   void _trackDownload(Job job) {
@@ -230,13 +244,7 @@ final class DownloadRuntime extends ChangeNotifier {
       final httpTasks = await http.list();
       await downloads.observeMissingSessions(http, httpTasks,
           candidateIds: await _missingSessionIds(http, httpTasks));
-      // A qBittorrent is asked independently: one that is off does not stop
-      // the others, and its torrents are never adopted (it holds what its
-      // owner put there, not only what Next added).
-      await Future.wait([
-        for (final backend in _backends.values)
-          if (backend is QbittorrentDownloadBackend) _refreshQbittorrent(backend)
-      ]);
+      _refreshQbittorrents();
     }
     autoScannedKeys = Set.unmodifiable(await _loadImportedKeys());
     _jobsByHash = Map.unmodifiable(jobsByHash);
@@ -244,11 +252,31 @@ final class DownloadRuntime extends ChangeNotifier {
     if (!_closed) notifyListeners();
   }
 
+  /// A qBittorrent is asked independently and never waited for: it may be on
+  /// another continent, or off, and each of its requests may take
+  /// [QbittorrentDownloadBackend.requestTimeout]. One that has not answered
+  /// yet is not asked again. Its torrents are never adopted (it holds what
+  /// its owner put there, not only what Next added).
+  void _refreshQbittorrents() {
+    for (final backend in _backends.values) {
+      if (backend is! QbittorrentDownloadBackend ||
+          _qbittorrentRefreshes.containsKey(backend)) {
+        continue;
+      }
+      _qbittorrentRefreshes[backend] =
+          _refreshQbittorrent(backend).whenComplete(() {
+        // Not returned: whenComplete would wait for the future it removes.
+        _qbittorrentRefreshes.remove(backend);
+      });
+    }
+  }
+
   Future<void> _refreshQbittorrent(QbittorrentDownloadBackend backend) async {
     final key = backend.reference.key;
     try {
       await backend.initialize();
       final tasks = await backend.list();
+      if (_closed) return;
       await downloads.observeMissingSessions(backend, tasks,
           candidateIds: await _missingSessionIds(backend, tasks));
       _qbittorrentErrors.remove(key);
@@ -483,7 +511,11 @@ final class DownloadRuntime extends ChangeNotifier {
     _closed = true;
     _timer?.cancel();
     await _jobs?.cancel();
-    await ready;
+    try {
+      await ready;
+    } catch (_) {
+      // Reported when it happened; there is still the rest to close.
+    }
     // startup 的订阅可能在 stop 开始后才完成登记。
     await _jobs?.cancel();
     await _refreshing;

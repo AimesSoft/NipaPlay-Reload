@@ -312,6 +312,13 @@ hash). Sessions are the user's: Next tracks only torrents named by
 what is already in a qBittorrent. A torrent that vanished from the list is
 noticed like any other backend.
 
+Waiting: nothing local waits for a qBittorrent. Which ones are configured is read
+from the local file before the engine starts (`registerBackends`); each is then
+asked on its own, not again until it has answered, so one that is slow or off
+holds back neither startup, nor the local sessions, nor `DownloadRuntime.ready`.
+`NextCore.ready`, which the first frame waits for, does not wait for the local
+sessions either; who needs what they hold waits for `DownloadRuntime.ready`.
+
 Login: cookie session; a 403 signs in again once; a rejected login is not
 retried for 30 s (qBittorrent bans an address after repeated failures). With no
 login saved the client works against a qBittorrent that lets it in. Origin and
