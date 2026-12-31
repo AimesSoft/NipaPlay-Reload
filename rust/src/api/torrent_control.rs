@@ -65,9 +65,14 @@ impl Engine {
         if current & (ENABLED | SEED | STOPPING) == desired {
             return Ok(current);
         }
-        // disable_upload is fixed at Session creation. Changing it requires a
-        // fresh session, but configure itself must NEVER start one.
-        self.flags.store(STOPPING | (current & INITIALIZED), SeqCst);
+        // Completion policy is live, not a Session option. Keep the session,
+        // in-flight previews and initialization intact. Atomic RMW preserves an
+        // INITIALIZED bit concurrently published by torrent_init_session.
+        if current & (ENABLED | STOPPING) == desired & ENABLED {
+            return Ok(self.flags.fetch_xor(SEED, SeqCst) ^ SEED);
+        }
+        // Preserve the outgoing generation's completion policy through drain.
+        self.flags.store(STOPPING | (current & (INITIALIZED | SEED)), SeqCst);
         if let Some(rt) = self
             .slot
             .read()
@@ -136,7 +141,7 @@ impl TorrentRuntime {
             // doesn't overwrite user pause flags for incomplete torrents.
             self.runtime.block_on(async {
                 let _guard = self.mutations.lock().await;
-                if !self.seed {
+                if !ENGINE.seed() {
                     pause_finished(&session).await;
                 }
                 session.stop().await;
@@ -148,10 +153,8 @@ impl TorrentRuntime {
     }
 }
 
-// The dependency's disable-upload feature blocks outbound finished peer dials
-// from the very first restore, *including* the interval before this worker runs.
-// It also disables uploads while downloading, intentionally. Persisting a pause
-// additionally stops tracker/peer work even with no Dart task or UI polling.
+// Keep normal peer exchange while downloading. Persist pauses for completed
+// items even without an active Dart task or UI polling.
 async fn pause_finished(session: &Arc<Session>) {
     let handles = session.with_torrents(|all| {
         all.filter(|(_, t)| !t.is_paused())
@@ -159,6 +162,9 @@ async fn pause_finished(session: &Arc<Session>) {
             .collect::<Vec<_>>()
     });
     for handle in handles {
+        if ENGINE.seed() {
+            break;
+        }
         if handle.stats().finished {
             if let Err(e) = session.pause(&handle).await {
                 torrent_log(format_args!("cannot pause completed torrent: {e:#}"));
@@ -168,9 +174,6 @@ async fn pause_finished(session: &Arc<Session>) {
 }
 
 pub(super) fn watch_completion(state: &TorrentRuntime, session: &Arc<Session>) {
-    if state.seed {
-        return;
-    }
     let weak = Arc::downgrade(session);
     let mutations = state.mutations.clone();
     state.runtime.spawn(async move {
@@ -181,7 +184,9 @@ pub(super) fn watch_completion(state: &TorrentRuntime, session: &Arc<Session>) {
                 if session.cancellation_token().is_cancelled() {
                     break;
                 }
-                pause_finished(&session).await;
+                if !ENGINE.seed() {
+                    pause_finished(&session).await;
+                }
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -231,7 +236,7 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(3));
             thread::yield_now();
         }
-        assert_eq!(configure(-1), STOPPING);
+        assert_eq!(configure(-1), STOPPING | SEED);
         assert!(init().is_err());
         drop(lease);
         assert_eq!(closing.join().unwrap(), 0);
@@ -272,7 +277,7 @@ mod tests {
             state.runtime.block_on(async {
                 tokio::time::timeout(Duration::from_secs(5), async {
                     handle.wait_until_initialized().await.unwrap();
-                    while !state.seed && finished && !handle.is_paused() {
+                    while !ENGINE.seed() && finished && !handle.is_paused() {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                 })
@@ -285,12 +290,25 @@ mod tests {
         check(done, true, false);
         check(active, false, false);
         check(paused, false, true);
-        assert_eq!(configure(ENABLED), ENABLED);
-        init().unwrap();
+        let original = {
+            let lease = ENGINE.enter().unwrap();
+            current_session(lease.get().unwrap()).unwrap()
+        };
+        assert_eq!(configure(ENABLED), ENABLED | INITIALIZED);
         check(done, true, true);
         check(active, false, false);
         check(paused, false, true);
         assert!(torrent_resume(done as i32).is_err());
+        assert_eq!(configure(ENABLED | SEED), ENABLED | SEED | INITIALIZED);
+        {
+            let lease = ENGINE.enter().unwrap();
+            let live = current_session(lease.get().unwrap()).unwrap();
+            assert!(Arc::ptr_eq(&original, &live));
+        }
+        drop(original);
+        check(active, false, false);
+        check(paused, false, true);
+        check(done, true, true);
         assert_eq!(configure(0), 0);
         assert_eq!(configure(ENABLED | SEED), ENABLED | SEED);
         init().unwrap();

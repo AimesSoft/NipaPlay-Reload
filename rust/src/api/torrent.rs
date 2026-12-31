@@ -26,7 +26,6 @@ struct TorrentRuntime {
     initialization: Mutex<()>,
     init_abort: Mutex<Option<AbortHandle>>,
     mutations: Arc<tokio::sync::Mutex<()>>,
-    seed: bool,
     previews: Mutex<PreviewRegistry>,
     api: Mutex<Option<Api>>,
     session: Mutex<Option<Arc<Session>>>,
@@ -111,7 +110,6 @@ fn create_runtime() -> TorrentRuntime {
         initialization: Mutex::new(()),
         init_abort: Mutex::new(None),
         mutations: Arc::new(tokio::sync::Mutex::new(())),
-        seed: ENGINE.seed(),
         previews: Mutex::new(PreviewRegistry::default()),
         api: Mutex::new(None),
         session: Mutex::new(None),
@@ -261,8 +259,6 @@ fn initialize_session(state: &TorrentRuntime, download_dir: String, session_dir:
             PathBuf::from(&normalized_dir),
             SessionOptions {
                 fastresume: true,
-                #[cfg(not(feature = "headless"))]
-                disable_upload: !state.seed,
                 disable_local_service_discovery: cfg!(test) || lab_session || disable_lsd,
                 disable_trackers: cfg!(test) || disable_trackers,
                 persistence: Some(SessionPersistenceConfig::Json {
@@ -652,7 +648,7 @@ pub fn torrent_resume(id: i32) -> Result<(), String> {
     let state = lease.get().ok_or("torrent session is not initialized")?;
     let _mutation = state.mutations.blocking_lock();
     let api = current_api(state)?;
-    if !state.seed && current_session(state)?.get(id.into()).is_some_and(|t| t.stats().finished) {
+    if !ENGINE.seed() && current_session(state)?.get(id.into()).is_some_and(|t| t.stats().finished) {
         return Err("Enable seeding before resuming a completed torrent".into());
     }
     state
@@ -1323,7 +1319,6 @@ mod tests {
             initialization: Mutex::new(()),
         init_abort: Mutex::new(None),
         mutations: Arc::new(tokio::sync::Mutex::new(())),
-        seed: ENGINE.seed(),
             previews: Mutex::new(PreviewRegistry::default()),
             api: Mutex::new(Some(Api::new(session.clone(), None))),
             session: Mutex::new(Some(session.clone())),

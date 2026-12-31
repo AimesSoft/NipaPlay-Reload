@@ -53,13 +53,13 @@ class DownloaderSettingsContent extends StatelessWidget {
                   },
                 ),
                 AdaptiveSettingsTile.toggle(
-                  title: _text(context, '允许本机 BT 上传和做种', '允許本機 BT 上傳和做種',
-                      'Allow local BT uploads and seeding'),
+                  title: _text(context, '本机 BT 下载完成后继续做种', '本機 BT 下載完成後繼續做種',
+                      'Keep seeding local BT downloads after completion'),
                   subtitle: _text(
                       context,
-                      '默认不上传，完成后自动暂停。切换会停止当前本机会话。',
-                      '預設不上傳，完成後自動暫停。切換會停止目前本機工作階段。',
-                      'Off by default. Stop after completion. Changing this stops the current local session.'),
+                      '下载期间正常上传，默认完成后自动暂停。切换不会打断下载。',
+                      '下載期間正常上傳，預設完成後自動暫停。切換不會中斷下載。',
+                      'Upload normally while downloading. By default, pause when complete. Changing this does not interrupt downloads.'),
                   icon: Ionicons.cloud_upload_outline,
                   phoneIcon: cupertino.CupertinoIcons.arrow_up_circle,
                   value: provider.seedAfterCompletion,

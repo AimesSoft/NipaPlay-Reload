@@ -74,7 +74,7 @@ void main() {
   });
 
   test(
-      'a late initialization cannot publish after disable or a seed policy change',
+      'disable invalidates initialization but seeding changes preserve a live session',
       () async {
     var calls = 0;
     final entered = Completer<void>(), release = Completer<void>();
@@ -95,9 +95,45 @@ void main() {
     await local.initialize();
     expect(local.sessionInitialized, true);
     await local.configure(enabled: true, seedAfterCompletion: true);
-    expect(local.sessionInitialized, false);
+    expect(local.sessionInitialized, true);
+    await local.configure(enabled: true, seedAfterCompletion: false);
     await local.initialize();
-    expect(calls, 3);
+    expect(calls, 2);
+  });
+
+  test('seeding changes do not restart a pending initialization', () async {
+    final entered = Completer<void>(), release = Completer<void>();
+    var calls = 0;
+    final local = service((_) async {
+      calls++;
+      entered.complete();
+      await release.future;
+    });
+    await local.configure(enabled: true, seedAfterCompletion: false);
+    final init = local.initialize();
+    await entered.future;
+    await local.configure(enabled: true, seedAfterCompletion: true);
+    release.complete();
+    await init;
+    await local.initialize();
+    expect(local.sessionInitialized, true);
+    expect(calls, 1);
+  });
+
+  test('both seeding transitions keep the same running download', () async {
+    final local = FakeDownloadBackend(root);
+    final runtime = await start(local);
+    final job = await runtime.downloads.add(testRequest);
+    await local.addEntered.future;
+    for (final seed in [true, false]) {
+      await runtime.updateAdmission(seedAfterCompletion: seed);
+      expect((await runtime.engine.get(job.jobId)).state, JobState.running);
+      expect(local.pauses, 0);
+      expect(local.resumes, 0);
+      expect(local.initializations, 1);
+      expect(local.additions, 1);
+    }
+    await runtime.downloads.pause(job.jobId);
   });
 
   test('disabling pauses only local work and leaves HTTP and Seedbox admitted',
@@ -155,7 +191,7 @@ void main() {
     expect(local.additions, 0);
   });
 
-  test('policy change stops an in-flight add, reopening does not repeat it',
+  test('disable stops an in-flight add, reopening does not repeat it',
       () async {
     final local = FakeDownloadBackend(root)..stopAddBeforeCommit = true;
     final runtime = await start(local);

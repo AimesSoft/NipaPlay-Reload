@@ -71,13 +71,23 @@ class TorrentDownloadService {
     if (_enabled == enabled && _seedAfterCompletion == seedAfterCompletion) {
       return _policy;
     }
-    final stop = !enabled || _enabled == true;
-    _enabled = enabled;
     _seedAfterCompletion = seedAfterCompletion;
+    if (enabled && _enabled == true) {
+      // A policy change belongs to the same session, even during init. A cold
+      // session will use the latest value at its first explicit initialization.
+      if (_initializeSessionOverride != null ||
+          (!_sessionInitialized && _sessionInitialization == null)) {
+        return _policy;
+      }
+      return _policy = _policy.catchError((Object _) {}).then((_) =>
+          TorrentEngineControl.configure(
+              enabled: true, seedAfterCompletion: seedAfterCompletion));
+    }
+    _enabled = enabled;
     _generation++;
     _sessionInitialized = false;
     _sessionInitialization = null;
-    if (!stop || _initializeSessionOverride != null) return _policy;
+    if (enabled || _initializeSessionOverride != null) return _policy;
     return _policy = _policy.catchError((Object _) {}).then((_) =>
         TorrentEngineControl.configure(
             enabled: false, seedAfterCompletion: false));

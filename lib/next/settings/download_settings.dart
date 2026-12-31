@@ -66,8 +66,8 @@ abstract final class DownloadSettings {
       toggle(
           'download.seedAfterCompletion',
           SettingsKeys.downloaderSeedAfterCompletion,
-          '允许本机 BT 上传和完成后做种',
-          '默认不上传，下载完成后自动暂停。更改会停止当前本机会话，不会自动恢复已暂停的种子。不影响远端。',
+          '本机 BT 下载完成后继续做种',
+          '下载期间正常上传，默认完成后自动暂停。切换不打断下载，也不自动恢复已暂停的种子。不影响远端。',
           (p, v) => p.setSeedAfterCompletion(v),
           initial: false),
       toggle(

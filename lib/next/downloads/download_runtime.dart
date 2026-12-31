@@ -155,10 +155,9 @@ final class DownloadRuntime extends ChangeNotifier {
     if (_closed) return;
     final allowed = _supportsDownloads && setting != false && await _enabled();
     final nextSeed = seed ?? _seedAfterCompletion;
-    final reset = !allowed || nextSeed != _seedAfterCompletion;
     if (_closed) return;
     _seedAfterCompletion = nextSeed;
-    if (reset) {
+    if (!allowed) {
       _admissionEnabled = false;
       _sessionRevision++;
       _jobsByHash = const {};
