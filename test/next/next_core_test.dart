@@ -188,6 +188,7 @@ void main() {
     backend.present = true;
     core = createCore();
     await core.ready;
+    await core.downloads.ready;
     final deviceId = core.deviceId;
     final download = (await core.engine.list(type: 'download')).single;
     await waitForJob(core.engine, download.jobId, JobState.running);

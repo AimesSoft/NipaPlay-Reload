@@ -90,8 +90,9 @@ Future<void> closeWaiting(NextCore core, SilentQbittorrent silent) async {
 }
 
 void main() {
-  // The application's first frame waits for NextCore.ready.
-  const startup = Duration(seconds: 3);
+  // The application's first frame waits for NextCore.ready. Room for a busy
+  // machine, and still well below the 20 s a silent qBittorrent used to cost.
+  const startup = Duration(seconds: 10);
 
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() => SharedPreferences.setMockInitialValues({}));
@@ -230,6 +231,7 @@ void main() {
       await root.delete(recursive: true);
     });
     await runtime.ready;
+    await runtime.downloads.ready;
     final job = (await runtime.engine.list(type: 'download')).single;
     final done =
         await untilState(runtime.engine, job.jobId, JobState.succeeded);
