@@ -38,7 +38,8 @@ class BangumiApiService {
     return _defaultNextBaseUrl;
   }
 
-  static bool _initialized = false;
+  static Future<void>? _restoration;
+  static Future<void>? _initialization;
   static String? _accessToken;
   static bool _isLoggedIn = false;
   static Map<String, dynamic>? _userInfo;
@@ -51,20 +52,19 @@ class BangumiApiService {
   /// Web端同步定时器
   static Timer? _syncTimer;
 
-  /// 初始化服务，加载保存的Token
-  static Future<void> initialize() async {
+  // Next may query accounts before the first frame. Share the vault read
+  // without making a local status query wait for (or trigger) /v0/me.
+  static Future<void> restoreSession() => _restoration ??= _restoreSession();
+
+  static Future<void> _restoreSession() async {
     try {
-      // 防止重复初始化
-      if (_initialized) {
-        return;
-      }
       final prefs = await SharedPreferences.getInstance();
-      _accessToken = (await CredentialStore.instance.read(prefs, _tokenKey));
-      _isLoggedIn = prefs.getBool(_isLoggedInKey) ?? false;
-      loginStatusNotifier.value = _isLoggedIn;
+      _accessToken = await CredentialStore.instance.read(prefs, _tokenKey);
+      _isLoggedIn = (prefs.getBool(_isLoggedInKey) ?? false) &&
+          (kIsWeb || (_accessToken?.isNotEmpty ?? false));
 
       final userInfoStr = prefs.getString(_userInfoKey);
-      if (userInfoStr != null) {
+      if (_isLoggedIn && userInfoStr != null) {
         try {
           _userInfo = json.decode(userInfoStr);
         } catch (e) {
@@ -73,17 +73,29 @@ class BangumiApiService {
         }
       }
 
+      if (!kIsWeb) {
+        BodyChanges.seed('account:bangumi', [
+          {'id': 'bangumi', 'loggedIn': _isLoggedIn, 'username': _userInfo?['username']}
+        ]);
+      }
+      loginStatusNotifier.value = _isLoggedIn;
+    } catch (_) {
+      _restoration = null;
+      rethrow;
+    }
+  }
+
+  static Future<void> initialize() => _initialization ??= _initialize();
+
+  static Future<void> _initialize() async {
+    try {
+      await restoreSession();
       if (kIsWeb) {
         WebRemoteAccessService.baseUrlNotifier.addListener(_onBaseUrlChanged);
         await _syncLoginStatusFromServer();
-        _initialized = true;
         _startSyncTimer();
-        debugPrint('[Bangumi API] 服务初始化完成，登录状态: $_isLoggedIn');
         return;
       }
-      BodyChanges.seed('account:bangumi', [
-        {'id': 'bangumi', 'loggedIn': _isLoggedIn, 'username': _userInfo?['username']}
-      ]);
 
       if (_accessToken != null && _isLoggedIn) {
         // 验证Token有效性
@@ -96,9 +108,9 @@ class BangumiApiService {
         }
       }
 
-      _initialized = true;
       debugPrint('[Bangumi API] 服务初始化完成，登录状态: $_isLoggedIn');
     } catch (e) {
+      _initialization = null;
       debugPrint('[Bangumi API] 初始化失败: $e');
     }
   }
@@ -190,19 +202,22 @@ class BangumiApiService {
 
   /// 验证Token有效性
   static Future<bool> _validateToken() async {
-    if (_accessToken == null) return false;
+    final token = _accessToken;
+    if (token == null) return false;
 
     try {
       final baseUrl = await getBaseUrl();
       final response = await http.get(
         WebRemoteAccessService.proxyUri(Uri.parse('$baseUrl/v0/me')),
         headers: {
-          'Authorization': 'Bearer $_accessToken',
+          'Authorization': 'Bearer $token',
           'User-Agent': _userAgent,
           'Accept': 'application/json',
         },
-      );
+      ).timeout(const Duration(seconds: 10));
 
+      // A delayed response must not revoke or overwrite a newer login.
+      if (_accessToken != token) return true;
       if (response.statusCode == 200) {
         final userData = json.decode(response.body);
         _userInfo = userData;

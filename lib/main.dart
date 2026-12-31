@@ -46,6 +46,7 @@ import 'pages/play_video_page.dart';
 import 'themes/cupertino/pages/cupertino_main_page.dart';
 import 'utils/settings_storage.dart';
 import 'package:nipaplay/utils/video_player_state.dart';
+import 'services/bangumi_api_service.dart';
 import 'services/bangumi_service.dart';
 import 'services/dandanplay_service.dart';
 import 'package:nipaplay/services/danmaku_cache_manager.dart';
@@ -574,6 +575,8 @@ Future<void> _main(List<String> args) async {
         await ServerConnectivityService.instance.checkConnectivity();
       }));
       if (!kIsWeb) {
+        unawaited(_runDeferredStartupTask(
+            'bangumi-session', BangumiApiService.initialize));
         unawaited(_runDeferredStartupTask(
             'media-library-reachability',
             MediaLibraryReachabilityService.instance.checkAll));
