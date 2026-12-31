@@ -45,6 +45,10 @@ final class FakeDownloadBackend
   List<DownloadFile>? overrideFiles;
   JsonMap? health;
   final addEntered = Completer<void>();
+
+  /// Holds [initialize] back, like a session whose folders are on a disk
+  /// that does not answer.
+  Future<void>? initializeGate;
   Future<void>? addGate;
   bool stopAddBeforeCommit = false;
   Future<void> Function(DownloadFile)? onReadSize;
@@ -84,6 +88,7 @@ final class FakeDownloadBackend
 
   @override
   Future<void> initialize() async {
+    await initializeGate;
     _online();
     initializations++;
   }

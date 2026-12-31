@@ -53,6 +53,12 @@ void main() {
     expect(calls, contains('resolveBookmark'));
   }, skip: !Platform.isMacOS);
 
+  test('startup resolves no bookmark when there is no scoped access to restore',
+      () async {
+    await SecurityBookmarkService.restoreAllBookmarks();
+    expect(calls, isNot(contains('resolveBookmark')));
+  }, skip: !Platform.isMacOS);
+
   test('stale bookmark is refreshed after ordinary resolution', () async {
     stale = true;
     expect(await SecurityBookmarkService.resolveBookmark(original),

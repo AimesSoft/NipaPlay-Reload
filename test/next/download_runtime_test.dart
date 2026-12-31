@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -33,7 +34,65 @@ NextCore createCore({
       mediaProviders: const [],
     );
 
+/// A qBittorrent whose machine accepts connections and never answers,
+/// configured in [root].
+final class SilentQbittorrent {
+  SilentQbittorrent._(this._server) {
+    _server.listen((socket) {
+      _sockets.add(socket);
+      socket.listen((_) {
+        if (!asked.isCompleted) asked.complete();
+      }, onError: (Object _) {});
+    });
+  }
+  final ServerSocket _server;
+  final _sockets = <Socket>[];
+
+  /// A request has arrived.
+  final asked = Completer<void>();
+
+  static Future<SilentQbittorrent> start(Directory root) async {
+    final fake = SilentQbittorrent._(
+        await ServerSocket.bind(InternetAddress.loopbackIPv4, 0));
+    addTearDown(() async {
+      fake.hangUp();
+      await fake._server.close();
+    });
+    await File('${root.path}/qbittorrent.json').writeAsString(jsonEncode({
+      'entries': [
+        {
+          'id': 'seedbox',
+          'name': 'Seedbox',
+          'address': 'http://127.0.0.1:${fake._server.port}',
+          'local': false,
+          'hasLogin': false,
+        }
+      ]
+    }));
+    return fake;
+  }
+
+  void hangUp() {
+    for (final socket in _sockets) {
+      socket.destroy();
+    }
+  }
+}
+
+/// Closes [core] while a download still waits for [silent]: closing lets the
+/// worker finish its request, which ends once the engine is closed.
+Future<void> closeWaiting(NextCore core, SilentQbittorrent silent) async {
+  final engineClosed = core.engine.changes.drain<void>();
+  final closing = core.close();
+  await engineClosed;
+  silent.hangUp();
+  await closing;
+}
+
 void main() {
+  // The application's first frame waits for NextCore.ready.
+  const startup = Duration(seconds: 3);
+
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() => SharedPreferences.setMockInitialValues({}));
   setUpAll(sqfliteFfiInit);
@@ -91,6 +150,7 @@ void main() {
       await root.delete(recursive: true);
     });
     await runtime.ready;
+    await runtime.downloads.ready;
     final job = (await runtime.engine.list()).single;
     final done =
         await untilState(runtime.engine, job.jobId, JobState.succeeded);
@@ -272,6 +332,7 @@ void main() {
       await root.delete(recursive: true);
     });
     await runtime.ready;
+    await runtime.downloads.ready;
     final first = (await runtime.engine.list()).single;
     final done =
         await untilState(runtime.engine, first.jobId, JobState.succeeded);
@@ -304,6 +365,7 @@ void main() {
       await root.delete(recursive: true);
     });
     await runtime.ready;
+    await runtime.downloads.ready;
     final first = (await runtime.engine.list()).single;
     await untilState(runtime.engine, first.jobId, JobState.paused);
     await runtime.downloads.refresh();
@@ -329,6 +391,7 @@ void main() {
       await root.delete(recursive: true);
     });
     await runtime.ready;
+    await runtime.downloads.ready;
     expect(runtime.downloads.lastSessionError!.code, FailureCode.unavailable);
     expect(await runtime.engine.list(), isEmpty);
     backend.online = true;
@@ -357,6 +420,7 @@ void main() {
       await root.delete(recursive: true);
     });
     await runtime.ready;
+    await runtime.downloads.ready;
     final job = (await runtime.engine.list()).single;
     final done =
         await untilState(runtime.engine, job.jobId, JobState.succeeded);
@@ -385,7 +449,99 @@ void main() {
     await runtime.close();
     runtime = createRuntime();
     await runtime.ready;
+    await runtime.downloads.ready;
     final restarted = await runtime.engine.get(again.jobId);
     expect(restarted.receipt!.details['sessionPresent'], false);
   });
+
+  test('a qBittorrent that never answers holds back neither startup, nor local downloads, nor closing',
+      () async {
+    await HttpOverrides.runZoned(() async {
+      final root = await Directory.systemTemp.createTemp('download-silent-');
+      final silent = await SilentQbittorrent.start(root);
+      final backend = FakeDownloadBackend(root)..present = true;
+      final runtime = createCore(
+          root: root,
+          backend: backend,
+          library: FakeDownloadLibrary(),
+          isEnabled: () async => true,
+          loadImportedKeys: () async => {});
+      addTearDown(() => root.delete(recursive: true));
+      await runtime.ready.timeout(startup);
+      await runtime.downloads.ready.timeout(startup);
+      expect(await runtime.engine.list(type: 'download'), hasLength(1));
+      // It really is being waited for, and not a second time.
+      await silent.asked.future.timeout(startup);
+      await runtime.downloads.refresh().timeout(startup);
+      await runtime.close().timeout(startup);
+    }, createHttpClient: (context) => _RealHttp().createHttpClient(context));
+  });
+
+  test('a torrent session that does not open does not hold back startup',
+      () async {
+    final root = await Directory.systemTemp.createTemp('download-slow-disk-');
+    final opened = Completer<void>();
+    final backend = FakeDownloadBackend(root)
+      ..present = true
+      ..initializeGate = opened.future;
+    final runtime = createCore(
+        root: root,
+        backend: backend,
+        library: FakeDownloadLibrary(),
+        isEnabled: () async => true,
+        loadImportedKeys: () async => {});
+    addTearDown(() async {
+      if (!opened.isCompleted) opened.complete();
+      await runtime.close();
+      await root.delete(recursive: true);
+    });
+    await runtime.ready.timeout(startup);
+    expect(await runtime.engine.list(type: 'download'), isEmpty);
+    opened.complete();
+    await runtime.downloads.ready.timeout(startup);
+    expect(await runtime.engine.list(type: 'download'), hasLength(1));
+  });
+
+  test('a recovered qBittorrent download finds its backend already configured',
+      () async {
+    await HttpOverrides.runZoned(() async {
+      final root = await Directory.systemTemp.createTemp('download-recover-');
+      final silent = await SilentQbittorrent.start(root);
+      NextCore createRuntime() => createCore(
+          root: root,
+          backend: FakeDownloadBackend(root),
+          library: FakeDownloadLibrary(),
+          isEnabled: () async => true,
+          loadImportedKeys: () async => {});
+      addTearDown(() => root.delete(recursive: true));
+      var runtime = createRuntime();
+      await runtime.ready.timeout(startup);
+      final job = await runtime.engine.submit(
+          type: 'download',
+          title: 'Episode',
+          input: testRequest.toJson(),
+          details: {
+            'backend': {'kind': 'qbittorrent', 'id': 'seedbox'}
+          },
+          phase: 'downloading');
+      await silent.asked.future.timeout(startup);
+      await closeWaiting(runtime, silent);
+      runtime = createRuntime();
+      await runtime.ready.timeout(startup);
+      await runtime.downloads.ready.timeout(startup);
+      final events = await runtime.media.service.store.database
+          .query('job_events', where: 'job_id=?', whereArgs: [job.jobId]);
+      final errors = [
+        for (final row in events)
+          ((jsonDecode(row['snapshot'] as String) as Map)['error']
+              as Map?)?['message']
+      ];
+      expect(events.map((row) => row['kind']), contains('interrupted'));
+      expect(errors.nonNulls, everyElement(isNot(contains('not configured'))));
+      await closeWaiting(runtime, silent);
+    }, createHttpClient: (context) => _RealHttp().createHttpClient(context));
+  });
 }
+
+/// The test binding answers every request with 400; these tests need sockets.
+final class _RealHttp extends HttpOverrides {}
