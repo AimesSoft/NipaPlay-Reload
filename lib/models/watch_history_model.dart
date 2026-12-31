@@ -155,6 +155,14 @@ class WatchHistoryManager {
   // 控制是否需要重绘的标志
   static bool _shouldnotifyListeners = true;
 
+  @visibleForTesting
+  static void resetForTesting() {
+    _initialized = false;
+    _initializing = null;
+    _migratedToDatabase = false;
+    _cachedItems.clear();
+  }
+
   // 设置是否需要重绘的方法
   static void setShouldnotifyListeners(bool value) {
     _shouldnotifyListeners = value;
