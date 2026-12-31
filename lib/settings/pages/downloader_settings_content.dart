@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:kmbal_ionicons/kmbal_ionicons.dart';
 import 'package:nipaplay/l10n/l10n.dart';
 import 'package:nipaplay/providers/downloader_settings_provider.dart';
+import 'package:nipaplay/providers/service_provider.dart';
 import 'package:nipaplay/settings/adaptive_settings_scope.dart';
 import 'package:nipaplay/settings/adaptive_settings_widgets.dart';
 import 'package:provider/provider.dart';
@@ -35,17 +36,37 @@ class DownloaderSettingsContent extends StatelessWidget {
               dividerIndent: 56,
               children: [
                 AdaptiveSettingsTile.toggle(
-                  title: _text(context, '启用下载器', '啟用下載器', 'Enable Downloader'),
+                  title:
+                      _text(context, '启用本机 BT', '啟用本機 BT', 'Enable local BT'),
                   subtitle: _text(
                     context,
-                    '关闭后隐藏主界面的下载器 Tab',
-                    '關閉後隱藏主界面的下載器 Tab',
-                    'Hide the downloader tab when disabled.',
+                    '关闭后停止本机 BT 并隐藏下载器，不影响 Seedbox 或 HTTP',
+                    '關閉後停止本機 BT 並隱藏下載器，不影響 Seedbox 或 HTTP',
+                    'Stop local BT and hide the downloader. Seedbox and HTTP are independent.',
                   ),
                   icon: Ionicons.cloud_download_outline,
                   phoneIcon: cupertino.CupertinoIcons.arrow_down_circle,
                   value: provider.enabled,
-                  onChanged: provider.setEnabled,
+                  onChanged: (value) async {
+                    await provider.setEnabled(value);
+                    await _apply(provider);
+                  },
+                ),
+                AdaptiveSettingsTile.toggle(
+                  title: _text(context, '本机 BT 下载完成后继续做种', '本機 BT 下載完成後繼續做種',
+                      'Keep seeding local BT downloads after completion'),
+                  subtitle: _text(
+                      context,
+                      '下载期间正常上传，默认完成后自动暂停。切换不会打断下载。',
+                      '下載期間正常上傳，預設完成後自動暫停。切換不會中斷下載。',
+                      'Upload normally while downloading. By default, pause when complete. Changing this does not interrupt downloads.'),
+                  icon: Ionicons.cloud_upload_outline,
+                  phoneIcon: cupertino.CupertinoIcons.arrow_up_circle,
+                  value: provider.seedAfterCompletion,
+                  onChanged: (value) async {
+                    await provider.setSeedAfterCompletion(value);
+                    await _apply(provider);
+                  },
                 ),
                 AdaptiveSettingsTile.toggle(
                   title: _text(
@@ -89,6 +110,13 @@ class DownloaderSettingsContent extends StatelessWidget {
         );
       },
     );
+  }
+
+  Future<void> _apply(DownloaderSettingsProvider provider) async {
+    final runtime = await ServiceProvider.nextCore.downloadsReady;
+    await runtime.updateAdmission(
+        setting: provider.enabled,
+        seedAfterCompletion: provider.seedAfterCompletion);
   }
 
   String _text(

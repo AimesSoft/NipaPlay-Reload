@@ -2,14 +2,20 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math' show Random;
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:nipa_harness/nipa_harness.dart';
 import 'package:nipaplay/models/torrent_task.dart';
+import 'package:nipaplay/security/secret_redactor.dart';
 import 'package:path/path.dart' as p;
 
 import 'download_backend.dart';
 import 'download_paths.dart';
+
+part 'qbittorrent_seedbox.dart';
+part 'qbittorrent_management.dart';
 
 /// The login of one qBittorrent. Resolved from the credential vault when
 /// needed; never part of a snapshot, a fact or an error message.
@@ -76,6 +82,8 @@ final class QbittorrentDownloadBackend
   final DateTime Function() _now;
 
   HttpClient? _http;
+  // Opaque references for editing saved trackers without revealing URLs.
+  late final _trackerKey = _newTrackerKey();
   String? _cookie;
   String? _basicAuthorization;
   Future<void>? _loggingIn;
@@ -360,7 +368,7 @@ final class QbittorrentDownloadBackend
     if (reply.status == 404) {
       throw const Failure(FailureCode.notFound, 'qBittorrent has no such torrent.');
     }
-    if (reply.status != 200) {
+    if (reply.status != 200 && reply.status != 204) {
       throw Failure(FailureCode.unavailable,
           'qBittorrent answered ${reply.status} to $endpoint.',
           retryable: true);
@@ -768,7 +776,7 @@ final class QbittorrentDownloadBackend
           ? (stopStyle ? 'torrents/stop' : 'torrents/pause')
           : (stopStyle ? 'torrents/start' : 'torrents/resume');
       final reply = await _call('POST', endpoint, form: {'hashes': handle});
-      if (reply.status == 200) {
+      if (reply.status == 200 || reply.status == 204) {
         _stopStyle = stopStyle;
         return;
       }

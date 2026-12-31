@@ -20,7 +20,7 @@ import 'download_paths.dart';
 /// the partial data lives next to the final path as `NAME.nipaplay-part` and is
 /// renamed only once complete and, if asked, checksum-verified, so the media
 /// scanner never sees half a file.
-final class HttpDownloadBackend implements DownloadBackend {
+final class HttpDownloadBackend implements DownloadBackend, RecoverableDownloadBackend {
   HttpDownloadBackend(
       {required this.defaultDirectory,
       this.stateDirectory,
@@ -53,6 +53,7 @@ final class HttpDownloadBackend implements DownloadBackend {
   final _sessions = <String, _Session>{};
   final _adding = <String, (_TransferStop, Future<DownloadSnapshot>)>{};
   Future<void>? _loaded;
+  bool get hasLoadedState => _loaded != null;
   bool _closed = false;
 
   @override
@@ -260,10 +261,13 @@ final class HttpDownloadBackend implements DownloadBackend {
         // An unreadable record is not a download; leave the file alone.
       }
     }
-    for (final session in _sessions.values) {
-      if (!session.paused && !session.finished && session.failure == null) {
-        _start(session, null);
-      }
+  }
+
+  @override
+  void recoverTransfer(String handle) {
+    final session = _session(handle);
+    if (!session.paused && !session.finished && session.failure == null) {
+      _start(session, null);
     }
   }
 

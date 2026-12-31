@@ -20,6 +20,11 @@ final class DownloadService {
   final DownloadLibrary library;
   Future<JsonMap?> Function(Invocation)? returnTarget;
   JsonMap? _lastBandwidthFacts;
+  int _bandwidthRevision = 0;
+  void clearBuiltinFacts() {
+    _bandwidthRevision++;
+    _lastBandwidthFacts = null;
+  }
 
   /// The latest facts returned by a bandwidth read or write. Resource probes
   /// reuse this small result instead of entering native code on every hook
@@ -29,6 +34,7 @@ final class DownloadService {
   Future<JsonMap> bandwidth(JsonMap input,
           {DownloadBackendRef ref = const DownloadBackendRef.builtin()}) =>
       _serial(() async {
+        final revision = _bandwidthRevision;
         final builtin = ref.key == const DownloadBackendRef.builtin().key;
         for (final value in input.values.cast<int>()) {
           if (builtin
@@ -61,7 +67,10 @@ final class DownloadService {
           'unit': 'bytes/second; 0 means unlimited',
           if (builtin) 'minimumPositive': 16384
         };
-        return builtin ? _lastBandwidthFacts = result : result;
+        if (builtin && revision == _bandwidthRevision) {
+          _lastBandwidthFacts = result;
+        }
+        return result;
       });
   Future<void> _tail = Future.value();
 
@@ -77,8 +86,7 @@ final class DownloadService {
     }
   }
 
-  DownloadBackendRef _ref(Job job) =>
-      DownloadBackendRef.fromJson(job.details['backend'] as JsonMap);
+  DownloadBackendRef _ref(Job job) => DownloadBackendRef.ofJob(job);
   bool _matches(Job job, DownloadBackendRef ref, String infoHash) =>
       _ref(job).key == ref.key && job.input['infoHash'] == infoHash;
 
@@ -86,6 +94,7 @@ final class DownloadService {
           {DownloadBackendRef backend = const DownloadBackendRef.builtin(),
           Invocation? invocation}) =>
       _serial(() async {
+        await executor.requireEnabled(backend);
         backends.resolve(backend);
         final jobs = await engine.list(type: 'download');
         final existing = jobs.where((job) =>
@@ -170,6 +179,7 @@ final class DownloadService {
   }
 
   Future<DownloadSnapshot?> _task(DownloadBackend backend, Job job) async {
+    if (!await executor.enabledFor(backend.reference)) return null;
     final tasks = (await backend.list())
         .where((task) => task.infoHash == job.input['infoHash']);
     return tasks.isEmpty ? null : await backend.read(tasks.single.handle);
@@ -411,15 +421,22 @@ final class DownloadService {
   Future<Job> resume(String jobId) => _serial(() async {
         final job = await _downloadJob(jobId);
         final backend = backends.resolve(_ref(job));
-        final task = await _task(backend, job);
-        if (task == null) {
-          throw const Failure(
-              FailureCode.notFound, 'Download is absent from its backend.');
-        }
         if (job.state == JobState.cancelling ||
             job.cancelRequestedAt != null && !job.state.isTerminal) {
           throw const Failure(FailureCode.conflict,
               'Download cancellation is still in progress.');
+        }
+        await executor.requireEnabled(backend.reference);
+        if (backend.reference.kind == 'builtin') await backend.initialize();
+        final task = await _task(backend, job);
+        if (task == null) {
+          if (job.state == JobState.paused &&
+              !job.sideEffectCommitted &&
+              job.input['adopted'] != true) {
+            return engine.resume(jobId);
+          }
+          throw const Failure(
+              FailureCode.notFound, 'Download is absent from its backend.');
         }
         if (task.paused || (task.error?.isNotEmpty ?? false)) {
           await backend.resume(task.handle);
@@ -514,6 +531,12 @@ final class DownloadService {
       _serial(() async {
         final job = await _downloadJob(jobId);
         final backend = backends.resolve(_ref(job));
+        await executor.requireEnabled(backend.reference);
+        if (backend is SessionDownloadBackend &&
+            !(backend as SessionDownloadBackend).sessionInitialized) {
+          throw const Failure(FailureCode.unavailable,
+              'Start the local BT session before removing a torrent.');
+        }
         var task = await _task(backend, job);
         if (deleteData && task != null) {
           for (final file in task.files) {
@@ -584,6 +607,10 @@ final class DownloadService {
     await _serial(() async {
       // The listing may be older than a removal or an add done meanwhile.
       final live = await backend.list();
+      if (backend is SessionDownloadBackend &&
+          !(backend as SessionDownloadBackend).sessionInitialized) {
+        return;
+      }
       for (final listed in jobs) {
         final job = await engine.get(listed.jobId);
         if (candidate(job) &&

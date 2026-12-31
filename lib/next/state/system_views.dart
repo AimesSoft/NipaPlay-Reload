@@ -434,7 +434,7 @@ List<StateView> systemStateViews(SystemStatusSources s) {
     if (s.downloadEngines != null)
       _view(
           'downloads.engine',
-          'The download backends: builtin (torrent engine), http, and one row per qBittorrent the person added in settings (backend qbittorrent; use its id in download.add backend {kind: "qbittorrent", id}). For a qBittorrent: name, address (no login), local (it runs on this computer, so its paths are paths here; false: they are paths on the machine it runs on, never opened here), online (asked just now), version and apiVersion (null while offline). A qBittorrent that is off is reported with online false and the error code; its logins are not part of the facts. enabled is the download.enabled setting; while it is off the backends are not asked and rates are null. The counts are tasks in each state; the rates are the sum reported by the backend over tasks that are neither finished nor paused. limits are the session limits read back from the native engine (0 = unlimited; null = not readable: no session, or the backend has no limit control).',
+          'The download backends: builtin (torrent engine), http, and one row per qBittorrent the person added in settings (backend qbittorrent; use its id in download.add backend {kind: "qbittorrent", id}). For a qBittorrent: name, address (no login), local (it runs on this computer, so its paths are paths here; false: they are paths on the machine it runs on, never opened here), online (asked just now), version and apiVersion (null while offline). A qBittorrent that is off is reported with online false and the error code; its logins are not part of the facts. enabled is per backend. download.enabled gates only builtin BT. A cold session is never created by this query. The counts are tasks in each state; the rates are the sum reported by the backend over unpaused tasks, including seeding. limits are the session limits read back from the native engine (0 = unlimited; null = not readable: no session, or the backend has no limit control).',
           {
             'backend': _text('builtin, http or qbittorrent.'),
             'id': _text('qbittorrent only: the id to name it in download.add.'),
@@ -443,10 +443,10 @@ List<StateView> systemStateViews(SystemStatusSources s) {
                 'qbittorrent only: where its WebUI is, without credentials.'),
             'local': _bool('qbittorrent only: it runs on this computer.'),
             'online': _bool(
-                'qbittorrent only: it answered just now; null while downloads are off (not asked).'),
+                'qbittorrent only: it answered just now; null when not probed.'),
             'version': _text('qbittorrent only: its version, as it said.'),
             'apiVersion': _text('qbittorrent only: its WebUI API version.'),
-            'enabled': _bool('Downloads are enabled.'),
+            'enabled': _bool('This backend is enabled.'),
             'running': _int('Tasks downloading.'),
             'queued': _int('Tasks waiting to start.'),
             'paused': _int('Paused tasks.'),
@@ -458,6 +458,7 @@ List<StateView> systemStateViews(SystemStatusSources s) {
             'uploadBytesPerSecond': _int('Total upload rate.'),
             'limitsSupported': _bool('The backend can limit its rate.'),
             'sessionInitialized': _bool('The native session is up.'),
+            'seedAfterCompletion': _bool('Builtin BT: allow uploading and seeding.'),
             'downloadLimitBytesPerSecond':
                 _int('Download limit; 0 is unlimited.'),
             'uploadLimitBytesPerSecond': _int('Upload limit; 0 is unlimited.'),
@@ -468,7 +469,7 @@ List<StateView> systemStateViews(SystemStatusSources s) {
     if (s.downloadTorrents != null)
       _view(
           'downloads.torrents',
-          'The torrents inside each qBittorrent the person added, asked from it just now (its own list, not only what Next follows). One row per torrent: id and name of the qBittorrent, local (its paths are paths on this computer; false: on its machine), infoHash (what download.add recognises; the same magnet or file is not added twice), title, state (qBittorrent\'s own word), paused, finished, completedBytes and totalBytes of the wanted files, rates, savePath, category, and jobId: the download task following it, null when none does. A qBittorrent that does not answer has no rows (see downloads.engine); downloads off: no rows. To follow one, download.add with backend {kind: "qbittorrent", id} and a magnet:?xt=urn:btih:INFOHASH for it.',
+          'The torrents inside each qBittorrent the person added, asked from it just now (its own list, not only what Next follows). One row per torrent: id and name of the qBittorrent, local (its paths are paths on this computer; false: on its machine), infoHash (what download.add recognises; the same magnet or file is not added twice), title, state (qBittorrent\'s own word), paused, finished, completedBytes and totalBytes of the wanted files, rates, savePath, category, and jobId: the download task following it, null when none does. A qBittorrent that does not answer has no rows (see downloads.engine); local BT may be disabled. To follow one, download.add with backend {kind: "qbittorrent", id} and a magnet:?xt=urn:btih:INFOHASH for it.',
           {
             'id': _text('The qBittorrent id (download.add backend id).'),
             'name': _text('Its name.'),

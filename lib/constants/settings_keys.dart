@@ -80,6 +80,7 @@ class SettingsKeys {
   static const String mediaLibrarySectionOrder = 'media_library_section_order';
 
   static const String downloaderEnabled = 'downloader_enabled';
+  static const String downloaderSeedAfterCompletion = 'downloader_seed_after_completion';
 
   static const String downloaderCreateFolderForTask =
       'downloader_create_folder_for_task';

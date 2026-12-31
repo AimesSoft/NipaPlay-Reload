@@ -14,6 +14,22 @@ void main() {
   });
   tearDown(() => engine.close());
 
+  test('a scoped admission gate leaves other backends running', () async {
+    await engine.setAdmission('test', allowed: false,
+        appliesTo: (job) => job.details['backend'] == 'local');
+    await engine.start();
+    final local = await engine.submit(type: 'test', title: 'local',
+        details: {'backend': 'local'});
+    final remote = await engine.submit(type: 'test', title: 'remote',
+        details: {'backend': 'remote'});
+    final context = await executor.entered.future;
+    expect(context.job.jobId, remote.jobId);
+    expect((await engine.get(local.jobId)).state, JobState.queued);
+    await engine.setAdmission('test', allowed: true);
+    expect((await engine.get(remote.jobId)).state, JobState.running);
+    await context.succeed(verified());
+  });
+
   test('commits share the immutable public snapshot without exposing inputs',
       () async {
     await engine.start();

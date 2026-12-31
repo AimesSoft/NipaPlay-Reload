@@ -11,12 +11,36 @@ final class DownloadExecutor implements JobExecutor {
       {required this.backends,
       required this.library,
       required this.isEnabled,
+      this.otherBackendsEnabled,
       this.pollInterval = const Duration(seconds: 5),
       this.importRetryDelay = const Duration(minutes: 1),
       this.stallAfter = const Duration(minutes: 5)});
   final DownloadBackends backends;
   final DownloadLibrary library;
   final Future<bool> Function() isEnabled;
+  final bool Function()? otherBackendsEnabled;
+  Future<bool> enabledFor(DownloadBackendRef? ref) async =>
+      (ref?.kind ?? 'builtin') == 'builtin'
+          ? await isEnabled()
+          : otherBackendsEnabled?.call() ?? true;
+
+  Future<void> requireEnabled(DownloadBackendRef ref) async {
+    if (!await enabledFor(ref)) {
+      throw const Failure(FailureCode.unavailable, 'Downloader is disabled.');
+    }
+  }
+
+  final _builtinWorkers = <String>{};
+  Future<void> pauseBuiltinWorkers() async {
+    for (final id in _builtinWorkers.toList()) {
+      try {
+        await engine.pause(id);
+      } on Failure catch (failure) {
+        if (failure.code != FailureCode.conflict) rethrow;
+      }
+    }
+  }
+
   final Duration pollInterval, importRetryDelay;
 
   /// How long a download goes without a new byte before that is a fact
@@ -47,14 +71,46 @@ final class DownloadExecutor implements JobExecutor {
     DownloadSnapshot? task;
     final files = <JsonMap>[];
     try {
-      final ref = DownloadBackendRef.fromJson(
-          context.job.details['backend'] as JsonMap);
+      final ref = DownloadBackendRef.ofJob(context.job);
+      if (ref.kind == 'builtin') _builtinWorkers.add(context.job.jobId);
+      if (!await enabledFor(ref)) {
+        if (context.job.cancelRequestedAt != null) {
+          await context.cancelled(JobReceipt(
+              verification: VerificationLevel.unverified,
+              details: {
+                'files': context.job.checkpoint['files'] ?? [],
+                'reason': 'backend_disabled'
+              }));
+        } else if (!stopped) {
+          await engine.pause(context.job.jobId);
+        }
+        return;
+      }
+      if (stopped && context.job.cancelRequestedAt == null) return;
       final backend = backends.resolve(ref);
-      await backend.initialize();
+      // Cancellation must not open a cold local session to inspect it.
+      if (ref.kind != 'builtin' || context.job.cancelRequestedAt == null) {
+        await backend.initialize();
+      }
+      if (stopped && context.job.cancelRequestedAt == null) return;
+      if (backend is SessionDownloadBackend &&
+          !(backend as SessionDownloadBackend).sessionInitialized &&
+          context.job.cancelRequestedAt != null) {
+        await context.cancelled(JobReceipt(
+            verification: VerificationLevel.unverified,
+            details: {
+              'files': context.job.checkpoint['files'] ?? [],
+              'reason': 'session_cold'
+            }));
+        return;
+      }
       final request = DownloadRequest.fromJson(context.job.input);
       final matches = (await backend.list())
           .where((task) => task.infoHash == request.infoHash);
       if (matches.isNotEmpty) task = await backend.read(matches.single.handle);
+      if (task != null && !stopped && backend is RecoverableDownloadBackend) {
+        (backend as RecoverableDownloadBackend).recoverTransfer(task.handle);
+      }
       if (task == null) {
         if (context.job.cancelRequestedAt != null) {
           if (context.job.sideEffectCommitted) {
@@ -118,8 +174,8 @@ final class DownloadExecutor implements JobExecutor {
         if (stopped) {
           if (context.job.cancelRequestedAt == null) {
             // Pause retires this context. Native operations must also stop.
-            if (context.job.state == JobState.paused) {
-              await backend.pause(task!.handle);
+            if (context.job.state == JobState.paused && !task!.paused) {
+              await backend.pause(task.handle);
             }
             return;
           }
@@ -347,6 +403,7 @@ final class DownloadExecutor implements JobExecutor {
                 details: {'files': files, 'reason': failure.message}));
       }
     } finally {
+      _builtinWorkers.remove(context.job.jobId);
       _workers.remove(context.job.jobId);
       done.complete();
     }
@@ -423,12 +480,14 @@ final class DownloadExecutor implements JobExecutor {
       for (final s in context.job.checkpoint['stalls'] as List? ?? [])
         Map<String, Object?>.from(s as Map)
     ];
-    final open = stalls.lastOrNull?['resumedAt'] == null ? stalls.lastOrNull : null;
+    final open =
+        stalls.lastOrNull?['resumedAt'] == null ? stalls.lastOrNull : null;
     final now = DateTime.now().toUtc();
     if (open != null) {
       final progressAt = health!['lastProgressAt'] as String?;
       if (progressAt == null ||
-          !DateTime.parse(progressAt).isAfter(DateTime.parse(open['at'] as String))) {
+          !DateTime.parse(progressAt)
+              .isAfter(DateTime.parse(open['at'] as String))) {
         return;
       }
       open['resumedAt'] = progressAt;
@@ -445,7 +504,8 @@ final class DownloadExecutor implements JobExecutor {
         'deadPeers': health['deadPeers'],
       });
     }
-    await context.report(checkpoint: {...context.job.checkpoint, 'stalls': stalls});
+    await context
+        .report(checkpoint: {...context.job.checkpoint, 'stalls': stalls});
   }
 
   /// Metadata that never arrives is the commonest stall of a dead torrent.
@@ -456,7 +516,8 @@ final class DownloadExecutor implements JobExecutor {
     final job = context.job;
     final now = DateTime.now().toUtc();
     final waited = now.difference(job.createdAt);
-    if (waited < stallAfter || (job.checkpoint['stalls'] as List?)?.isNotEmpty == true) {
+    if (waited < stallAfter ||
+        (job.checkpoint['stalls'] as List?)?.isNotEmpty == true) {
       return null;
     }
     return {
@@ -485,11 +546,14 @@ final class DownloadExecutor implements JobExecutor {
         Map<String, Object?>.from(s as Map)
     ];
     final open = stalls.lastOrNull;
-    if (open == null || open['resumedAt'] != null || open['metadata'] != false) {
+    if (open == null ||
+        open['resumedAt'] != null ||
+        open['metadata'] != false) {
       return;
     }
     open['resumedAt'] = DateTime.now().toUtc().toIso8601String();
-    await context.report(checkpoint: {...context.job.checkpoint, 'stalls': stalls});
+    await context
+        .report(checkpoint: {...context.job.checkpoint, 'stalls': stalls});
   }
 
   Future<void> _finishCancelled(JobContext context, DownloadBackend backend,
@@ -584,8 +648,7 @@ final class DownloadExecutor implements JobExecutor {
     return !requireComplete || valid;
   }
 
-  Future<List<JsonMap>> _readRemovedFiles(
-          DownloadBackend backend, Job job) =>
+  Future<List<JsonMap>> _readRemovedFiles(DownloadBackend backend, Job job) =>
       readRemovedFiles(backend, library, job);
 
   JobReceipt _receipt(DownloadSnapshot task, List<JsonMap> files,

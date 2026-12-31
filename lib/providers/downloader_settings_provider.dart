@@ -10,6 +10,8 @@ class DownloaderSettingsProvider extends ChangeNotifier {
   }
 
   bool _enabled = true;
+  bool _seedAfterCompletion = false;
+  bool get seedAfterCompletion => _seedAfterCompletion;
   bool _createFolderForTask = true;
   bool _autoScanCompletedTasks = true;
   bool _isLoaded = false;
@@ -33,6 +35,9 @@ class DownloaderSettingsProvider extends ChangeNotifier {
         SettingsKeys.downloaderEnabled,
         defaultValue: true,
       );
+      _seedAfterCompletion = await SettingsStorage.loadBool(
+          SettingsKeys.downloaderSeedAfterCompletion,
+          defaultValue: false);
       _createFolderForTask = await SettingsStorage.loadBool(
         SettingsKeys.downloaderCreateFolderForTask,
         defaultValue: true,
@@ -55,9 +60,17 @@ class DownloaderSettingsProvider extends ChangeNotifier {
 
   Future<void> setEnabled(bool enabled) async {
     if (_enabled == enabled) return;
+    await SettingsStorage.saveBool(SettingsKeys.downloaderEnabled, enabled);
     _enabled = enabled;
     notifyListeners();
-    await SettingsStorage.saveBool(SettingsKeys.downloaderEnabled, enabled);
+  }
+
+  Future<void> setSeedAfterCompletion(bool enabled) async {
+    if (_seedAfterCompletion == enabled) return;
+    await SettingsStorage.saveBool(
+        SettingsKeys.downloaderSeedAfterCompletion, enabled);
+    _seedAfterCompletion = enabled;
+    notifyListeners();
   }
 
   Future<void> setCreateFolderForTask(bool enabled) async {

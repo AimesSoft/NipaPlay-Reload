@@ -141,7 +141,7 @@ class _TorrentDownloadPageState extends State<TorrentDownloadPage>
       _downloads = downloads;
       downloads.addListener(_onDownloadStatusChanged);
       await downloads.ready;
-      await _service.initialize();
+      // Listing a page is not consent to restore a native BT session.
       await _taskController.refresh();
       if (!mounted) return;
       setState(() {

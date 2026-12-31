@@ -41,6 +41,13 @@ void main() {
     });
     await registry.set('download.enabled', false, Invocation(origin: 'agent'));
     expect(provider.enabled, false);
+    expect(provider.seedAfterCompletion, isFalse);
+    expect(
+        (await registry.get('download.seedAfterCompletion'))['value'], isFalse);
+    await registry.set(
+        'download.seedAfterCompletion', true, Invocation(origin: 'agent'));
+    expect(provider.seedAfterCompletion, isTrue);
+    expect(provider.enabled, isFalse);
     await registry.set(
         'download.createFolderForTask', false, Invocation(origin: 'agent'));
     expect(provider.createFolderForTask, false);
@@ -64,12 +71,12 @@ void main() {
     expect(prefs.getString(SettingsKeys.torrentDownloadDirectory),
         '${root.path}/chosen');
     final revisions = await database.query('settings_changes');
-    expect(revisions, hasLength(4));
+    expect(revisions, hasLength(5));
     expect(revisions.every((r) => r['origin'] == 'agent'), true);
     await prefs.remove(SettingsKeys.torrentDownloadDirectory);
     final unset = await registry.get('download.directory');
     expect(unset['value'], '${root.path}/downloads');
     expect(prefs.containsKey(SettingsKeys.torrentDownloadDirectory), false);
-    expect(await database.query('settings_changes'), hasLength(4));
+    expect(await database.query('settings_changes'), hasLength(5));
   });
 }

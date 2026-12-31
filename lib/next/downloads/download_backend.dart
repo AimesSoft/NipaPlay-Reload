@@ -11,6 +11,13 @@ final class DownloadBackendRef implements JsonEncodable {
   final String? id;
   factory DownloadBackendRef.fromJson(JsonMap json) => DownloadBackendRef(
       kind: json['kind'] as String, id: json['id'] as String?);
+  static DownloadBackendRef ofJob(Job job) {
+    final value = job.details['backend'];
+    return value == null
+        ? const DownloadBackendRef.builtin()
+        : DownloadBackendRef.fromJson(value as JsonMap);
+  }
+
   String get key => '$kind:${id ?? ''}';
   @override
   JsonMap toJson() => {'kind': kind, if (id != null) 'id': id};
@@ -192,6 +199,16 @@ abstract interface class DownloadBackend {
   Future<int?> readSize(DownloadFile file);
 }
 
+/// A cold local engine is not an empty session. Never infer removal from it.
+abstract interface class SessionDownloadBackend {
+  bool get sessionInitialized;
+}
+
+/// Reading persisted transfers must not start workers for unrelated jobs.
+abstract interface class RecoverableDownloadBackend {
+  void recoverTransfer(String handle);
+}
+
 abstract interface class SelectableDownloadBackend {
   Future<void> selectFiles(String handle, List<int> indices);
 }
@@ -239,6 +256,7 @@ abstract interface class DownloadLibrary {
   Future<bool> get enabled;
   bool get isBusy;
   Future<bool> wasImported(String key);
+
   /// Registers [path] in the media library (if needed) and reads its entry.
   /// Only for the import path.
   Future<JsonMap?> lookup(String path);

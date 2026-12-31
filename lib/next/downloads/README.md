@@ -1,6 +1,14 @@
 # Download completion and identification
 
-Next 的桌面/无界面下载运行时启动时核对一次已有会话，之后仅在任务引擎存在
+## Desktop BT lifecycle and Seedbox
+
+`download.enabled` 仅允许本机内建 BT，不再是所有后端的总开关。关闭时，拒绝新本机工作、停止现有工作和原生会话，保留数据；不会切到其他后端。打开只允许创建会话，不代表会话已经存在。已获准的任务、明确的本机操作（如磁力预览）或 `download.bt.start` 可创建会话、恢复持久记录。列表、状态、目录、HTTP 和普通种子文件预览不应创建会话。未提供 v1 原生控制接口的旧库不能用于启动本机 BT。独立 headless 宿主仍使用它自己的显式配置。
+
+`download.seedAfterCompletion` 默认 false：下载期间正常上传。原生监控器约每秒检查一次，关闭做种时将已完成项持久暂停（包括恢复时已完成的任务）；完成到暂停之间可能有短暂上传。切换此策略不重启会话、不打断未完成的下载，也不会自动恢复已暂停项。`download.bt.status` 区分设置允许、原生准入和实际会话。`download.bt.list` 只读已加载项；空结果不说明磁盘没有历史记录。`download.bt.inspect` 使用完整哈希。`download.bt.stop_seeding` 只暂停已完成项，缺省处理全部已完成项；逐项检查回执。`download.bt.stop` 持久关闭本机 BT，不删文件。
+
+Seedbox 用已有的 qBittorrent 后端 id 和独立凭据，`download.add` 指定 `{kind: "qbittorrent", id}`；本机 BT 关闭时仍可用。`download.seedbox.session/list/health/trackers/files` 可独立查询；`pause/resume/recheck/reannounce/queue` 以及 `limits.get/set` 只针对指定后端和作用域。写操作记录用户授权；HTTP 接受请求不代表已经完成，请检查状态。不把远端路径当成本机文件，不依据预分配大小推断下载完成。删除仍走原有确认流程。
+
+Next 的桌面下载运行时启动时只核对已加载的会话，之后仅在任务引擎存在
 queued / running / cancelling 的下载任务时维持后端观察。任务变化直接更新活动 ID，
 没有任务、全部暂停或结束时取消观察定时器，新任务出现时重新启动；其他任务不会唤醒下载观察。
 启动查询只读取所需活动下载的 ID，不解码历史或其他任务的大快照。手机和电视等不支持下载的设备

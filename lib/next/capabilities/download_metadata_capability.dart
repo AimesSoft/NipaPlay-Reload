@@ -47,7 +47,7 @@ final class _MetadataAction extends Action<_Json, _Json> {
         title: 'Download $verb',
         description: switch (verb) {
           'preview' =>
-            'Preview a magnet, local torrent path/file URI or HTTP(S) torrent address without adding a task. Torrent bytes reuse download.add preparation and cache; magnets use Classic native metadata resolution. Returns name, folder suggestion and indexed files. No media bytes are downloaded. A magnet\'s metadata comes from its peers; with none, the call waits until Classic gives up (about a minute). waitSeconds bounds that wait: when it passes, the preview stops and fails as unavailable, saying no metadata arrived. With backend {kind: "http"} the source is an http:// or https:// file address and the answer is what the server says, without downloading the content or creating a task: it sends HEAD (or, when HEAD is refused, a GET with Range: bytes=0-0 that is closed after the headers) and returns url, finalUrl (after redirects), redirects, statusCode (an error status is a fact, not a failure), method, contentLength (null if the server does not say), contentType, acceptRanges (HEAD: Accept-Ranges says bytes; GET: the server answered 206), fileName (Content-Disposition filename, else the last path segment of finalUrl), lastModified and etag. Unreachable servers fail as unavailable.',
+            'Preview a magnet, local torrent path/file URI or HTTP(S) torrent address without adding a task. Torrent bytes reuse download.add preparation and cache; magnets use Classic native metadata resolution and require local BT. HTTP and torrent file previews never start local BT. Returns name, folder suggestion and indexed files. No media bytes are downloaded. A magnet\'s metadata comes from its peers; with none, the call waits until Classic gives up (about a minute). waitSeconds bounds that wait: when it passes, the preview stops and fails as unavailable, saying no metadata arrived. With backend {kind: "http"} the source is an http:// or https:// file address and the answer is what the server says, without downloading the content or creating a task: it sends HEAD (or, when HEAD is refused, a GET with Range: bytes=0-0 that is closed after the headers) and returns url, finalUrl (after redirects), redirects, statusCode (an error status is a fact, not a failure), method, contentLength (null if the server does not say), contentType, acceptRanges (HEAD: Accept-Ranges says bytes; GET: the server answered 206), fileName (Content-Disposition filename, else the last path segment of finalUrl), lastModified and etag. Unreachable servers fail as unavailable.',
           'directories' =>
             'Read the Classic default download directory and recent directory choices.',
           _ =>
@@ -116,9 +116,6 @@ final class _MetadataAction extends Action<_Json, _Json> {
   Future<Outcome<_Json>> run(_Json input, Invocation invocation) async {
     final service = TorrentDownloadService.instance;
     if (verb == 'preview') {
-      if (!await isEnabled()) {
-        throw const Failure(FailureCode.unavailable, 'Downloader is disabled.');
-      }
       final source = input.json['source'] as String;
       final backend = input.json['backend'] == null
           ? const DownloadBackendRef.builtin()
@@ -135,6 +132,9 @@ final class _MetadataAction extends Action<_Json, _Json> {
       if (backend.kind != 'builtin') {
         throw Failure(FailureCode.invalidInput,
             'Unknown download backend: ${backend.key}');
+      }
+      if (Uri.tryParse(source)?.scheme == 'magnet' && !await isEnabled()) {
+        throw const Failure(FailureCode.unavailable, 'Local BT is disabled.');
       }
       final prepared = await sources.prepare(source);
       final directory = input.json['downloadDirectory'] as String?;

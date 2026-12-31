@@ -143,30 +143,48 @@ final class TaskEngine {
   final Map<String, Timer> _retries = {};
   final Map<String, int> _capacities = {};
   final Map<String, Job> _waiting = {};
-  final _admissionBlocked = <String>{};
+  final _admissionBlocked = <String, bool Function(Job)?>{};
   final _obsoleteRetries = <String, bool Function(Job)>{};
 
   /// Gates new workers without changing persisted jobs or stopping existing
   /// workers. Cancellation reconciliation is admitted even while blocked.
+  /// [appliesTo] restricts a closed gate to a subset (e.g. local BT).
+  /// Reopening it must not interrupt other backends of the same job type.
   /// A supplied [obsoleteRetry] policy ignores legacy retry deadlines for
   /// that type; all other retry deadlines are retained.
   Future<void> setAdmission(String type,
-          {required bool allowed, bool Function(Job)? obsoleteRetry}) =>
+          {required bool allowed,
+          bool Function(Job)? appliesTo,
+          bool Function(Job)? obsoleteRetry}) =>
       _serial(() async {
         if (_closed) return;
         if (obsoleteRetry != null) _obsoleteRetries[type] = obsoleteRetry;
         if (!allowed) {
-          _admissionBlocked.add(type);
+          _admissionBlocked[type] = appliesTo;
           return;
         }
-        if (!_admissionBlocked.contains(type)) return;
-        final jobs = _started ? await _recoverPending(type: type) : <Job>[];
+        if (!_admissionBlocked.containsKey(type)) return;
+        final jobs = _started
+            ? await _recoverPending(type: type, appliesTo: _admissionBlocked[type])
+            : <Job>[];
         _admissionBlocked.remove(type);
         _scheduleInOrder(jobs);
       }, allowClosed: true);
 
   bool _isBlocked(Job job) =>
-      job.cancelRequestedAt == null && _admissionBlocked.contains(job.type);
+      job.cancelRequestedAt == null &&
+      _admissionBlocked.containsKey(job.type) &&
+      (_admissionBlocked[job.type]?.call(job) ?? true);
+
+  /// Retire a domain before tearing down its native resources. As with close(),
+  /// retain running snapshots for startup recovery, not as user-paused jobs.
+  Future<void> retireForShutdown(String type) => _serial(() async {
+        if (_closed) return;
+        _admissionBlocked[type] = null;
+        for (final context in _active.values) {
+          if (context.job.type == type) context._signal(retire: true);
+        }
+      }, allowClosed: true);
 
   /// Limits newly admitted workers; changing a limit never interrupts work.
   void setCapacity(String type, int capacity) {
@@ -212,7 +230,7 @@ final class TaskEngine {
     _scheduleInOrder(jobs);
   }
 
-  Future<List<Job>> _recoverPending({String? type}) async {
+  Future<List<Job>> _recoverPending({String? type, bool Function(Job)? appliesTo}) async {
     final jobs = <Job>[];
     for (final state in JobState.values.where((state) =>
         !state.isTerminal &&
@@ -220,6 +238,7 @@ final class TaskEngine {
         state != JobState.needsDecision)) {
       for (final job in await store.list(state: state, type: type)) {
         if (job.ownerDeviceId != ownerDeviceId ||
+            (appliesTo != null && !appliesTo(job)) ||
             (type == null ? _isBlocked(job) : _active.containsKey(job.jobId))) {
           continue;
         }
