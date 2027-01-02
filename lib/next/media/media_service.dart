@@ -445,8 +445,7 @@ final class MediaService {
     try {
       await for (final entry
           in Directory(root).list(recursive: true, followLinks: false)) {
-        if (await FileSystemEntity.isFile(entry.path) &&
-            {
+        if (const {
               '.mkv',
               '.mp4',
               '.avi',
@@ -456,7 +455,8 @@ final class MediaService {
               '.webm',
               '.wmv',
               '.flv'
-            }.contains(p.extension(entry.path).toLowerCase())) {
+            }.contains(p.extension(entry.path).toLowerCase()) &&
+            await FileSystemEntity.isFile(entry.path)) {
           paths.add(entry.path);
         }
       }
