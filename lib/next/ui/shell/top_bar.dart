@@ -223,7 +223,7 @@ class _NavItem extends StatelessWidget {
   Widget build(BuildContext context) => Pressable(
         onTap: onTap,
         semanticLabel: label,
-        pressScale: 0.96,
+        pressScale: NextMotion.directTabs ? 1 : 0.96,
         focusRing: false,
         focusScale: 1.08,
         builder: (context, hovered) {
@@ -245,7 +245,7 @@ class _NavItem extends StatelessWidget {
                       bottom: -7,
                       child: AnimatedOpacity(
                         opacity: lit ? 1 : 0,
-                        duration: const Duration(milliseconds: 180),
+                        duration: NextMotion.tabDuration(180),
                         child: const DecoratedBox(
                           decoration: BoxDecoration(
                             color: NextColors.paper,
@@ -255,7 +255,7 @@ class _NavItem extends StatelessWidget {
                       ),
                     ),
                   AnimatedDefaultTextStyle(
-                    duration: const Duration(milliseconds: 180),
+                    duration: NextMotion.tabDuration(180),
                     style: NextText.sans(14,
                         weight: lit ? FontWeight.w600 : FontWeight.w500,
                         letterSpacing: 0.28,
@@ -271,7 +271,7 @@ class _NavItem extends StatelessWidget {
                     bottom: -7,
                     child: AnimatedOpacity(
                       opacity: active ? 1 : 0,
-                      duration: const Duration(milliseconds: 220),
+                      duration: NextMotion.tabDuration(220),
                       child: Container(
                         width: 4,
                         height: 4,

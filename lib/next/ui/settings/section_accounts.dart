@@ -32,6 +32,16 @@ class _ConfirmPillState extends State<ConfirmPill> {
   Timer? _armed;
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Hidden retained tabs must never preserve a destructive confirmation.
+    if (!TickerMode.of(context)) {
+      _armed?.cancel();
+      _armed = null;
+    }
+  }
+
+  @override
   void dispose() {
     _armed?.cancel();
     super.dispose();

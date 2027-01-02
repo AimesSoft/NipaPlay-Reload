@@ -1,4 +1,4 @@
-import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform, kIsWeb;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
@@ -120,6 +120,13 @@ abstract final class NextText {
 }
 
 abstract final class NextMotion {
+  // Avoid continuous redraws while cycling desktop tabs on Windows.
+  static bool get directTabs =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
+
+  static Duration tabDuration(int milliseconds) =>
+      directTabs ? Duration.zero : Duration(milliseconds: milliseconds);
+
   /// cubic-bezier(.22,1,.36,1)
   static const ease = Cubic(0.22, 1, 0.36, 1);
   static const page = Duration(milliseconds: 320);

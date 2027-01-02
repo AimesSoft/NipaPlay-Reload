@@ -305,7 +305,7 @@ class _NextShellState extends State<NextShell> with WidgetsBindingObserver {
                                   left: 0,
                                   right: 0,
                                   top: 0,
-                                  child: NextTopBar()),
+                                  child: RepaintBoundary(child: NextTopBar())),
                               // Not on a phone: on its dense screen the grain
                               // hardly shows, and over the system's glass it
                               // would be blended against nothing.
@@ -416,7 +416,8 @@ Map<ShortcutActivator, VoidCallback> nextShellShortcuts(
     };
 
 /// Home, discover, library and activity. Visited sections stay alive (scroll position
-/// kept); the entering one fades in from 0.98.
+/// kept). Windows switches directly so rapid navigation doesn't continuously
+/// rescale and blend the whole surface.
 class _Sections extends StatefulWidget {
   const _Sections();
 
@@ -450,7 +451,7 @@ class _SectionsState extends State<_Sections>
       _current = next;
       _visited.add(next);
     });
-    _enter.forward(from: 0);
+    if (!NextMotion.directTabs) _enter.forward(from: 0);
   }
 
   @override
@@ -478,10 +479,12 @@ class _SectionsState extends State<_Sections>
                   excluding: globals.isTvOS && s != _current,
                   child: TickerMode(
                     enabled: s == _current,
-                    child: nextPageTransition(
-                        context,
-                        s == _current ? _enter : kAlwaysCompleteAnimation,
-                        _page(s)),
+                    child: NextMotion.directTabs
+                        ? RepaintBoundary(child: _page(s))
+                        : nextPageTransition(
+                            context,
+                            s == _current ? _enter : kAlwaysCompleteAnimation,
+                            _page(s)),
                   )),
             ),
         // A phone's sections are at its foot, over the pages; a page pushed
