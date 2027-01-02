@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/widgets.dart';
 import 'package:nipaplay/services/classic_mode_policy.dart';
 import 'package:nipaplay/providers/labs_settings_provider.dart';
@@ -77,6 +78,14 @@ class _NextUiGateState extends State<NextUiGate> {
       future: _ready,
       builder: (context, ready) {
         if (ready.connectionState != ConnectionState.done) {
+          // Flutter 3.44.6 on Windows can transpose the render surface if
+          // a resize coincides with a frame containing no painted layers.
+          if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) {
+            return const ColoredBox(
+              color: Color(0xFF000000),
+              child: SizedBox.expand(),
+            );
+          }
           return const SizedBox.expand();
         }
         return _interface(context, labs, preference);

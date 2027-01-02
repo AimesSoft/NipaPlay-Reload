@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart' show TargetPlatform;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter/material.dart' show MaterialApp;
@@ -52,6 +53,20 @@ void main() {
       ),
     ));
   }
+
+  testWidgets('Windows paints the waiting frame before selecting an interface',
+      (tester) async {
+    await pumpGate(tester, {SettingsKeys.labsEnableAgentEndpoint: false});
+    final background = find.descendant(
+      of: find.byType(NextUiGate),
+      matching: find.byType(ColoredBox),
+    );
+    expect(tester.widget<ColoredBox>(background).color, const Color(0xFF000000));
+    expect(tester.getSize(background), tester.getSize(find.byType(NextUiGate)));
+    await tester.pump();
+    expect(find.text('classic'), findsOneWidget);
+    expect(background, findsNothing);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
   Future<void> expectClassicOnly(WidgetTester tester) async {
     await tester.pump();
