@@ -5,6 +5,7 @@ import 'dart:math' as math;
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:erika_flutter/erika_flutter.dart';
+import 'package:nipaplay/services/windows_tray_state.dart';
 import 'package:nipaplay/utils/font_library.dart' show findFontPath;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart' show RenderProxyBox;
@@ -277,6 +278,7 @@ class _NipaplayErikaWindowOverlayVideoViewState
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    windowsTrayHidden.addListener(_trayChanged);
     _surfaceGeneration = identityHashCode(this);
     widget.onPlatformViewIdChanged?.call(ErikaPlayer.windowOverlayViewId);
     if (widget.pollLayout) _startFrameTimer();
@@ -315,6 +317,17 @@ class _NipaplayErikaWindowOverlayVideoViewState
     }
   }
 
+  void _trayChanged() {
+    if (!mounted || _secondaryWindow || widget.retired()) return;
+    _lastFrameSignature = null;
+    if (windowsTrayHidden.value) {
+      if (widget.player.id != null) unawaited(_hideOverlayFrame(widget));
+    } else {
+      _scheduleFrameUpdate(force: true);
+      WidgetsBinding.instance.ensureVisualUpdate();
+    }
+  }
+
   @override
   void didChangeMetrics() {
     _scheduleFrameUpdate(force: true);
@@ -322,6 +335,7 @@ class _NipaplayErikaWindowOverlayVideoViewState
 
   @override
   void dispose() {
+    windowsTrayHidden.removeListener(_trayChanged);
     WidgetsBinding.instance.removeObserver(this);
     _retryTimer?.cancel();
     _frameTimer?.cancel();
@@ -426,6 +440,10 @@ class _NipaplayErikaWindowOverlayVideoViewState
       }
       _bindAttempts = 0;
       _isBound = true;
+      // A hidden host may stop scheduling frames before attach completes.
+      if (!secondaryWindow && windowsTrayHidden.value) {
+        await _hideOverlayFrame(widget);
+      }
       _traceErikaWindowOverlay(
         'attached generation=$_surfaceGeneration revision=$targetRevision '
         'flutterView=$flutterViewId secondary=$secondaryWindow',
@@ -484,6 +502,9 @@ class _NipaplayErikaWindowOverlayVideoViewState
       return;
     }
 
+    // Layout or attachment can finish after a close. Keep the native
+    // popup hidden even when a pending frame asks to show it again.
+    if (!_secondaryWindow && windowsTrayHidden.value) visible = false;
     final Rect nativeFrame;
     Rect? flutterCutout;
     if (visible) {
@@ -542,6 +563,11 @@ class _NipaplayErikaWindowOverlayVideoViewState
           _targetRevision != targetRevision ||
           _flutterViewId != flutterViewId ||
           _secondaryWindow != secondaryWindow) {
+        return;
+      }
+      // A native show may have been in flight when the host was hidden.
+      if (visible && !secondaryWindow && windowsTrayHidden.value) {
+        await _hideOverlayFrame(widget);
         return;
       }
       final onFrameRectChanged = widget.onFrameRectChanged;

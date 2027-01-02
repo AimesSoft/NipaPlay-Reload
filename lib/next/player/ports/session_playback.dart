@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:nipa_harness/nipa_harness.dart';
+import 'package:nipaplay/services/windows_tray_state.dart';
 import 'package:nipaplay/models/playable_item.dart';
 import 'package:nipaplay/danmaku_abstraction/danmaku_kernel_factory.dart';
 import 'package:nipaplay/services/file_picker_service.dart';
@@ -88,6 +89,7 @@ final class SessionPlayback
       _window = _FullscreenWatch(_fullscreen,
           onClose: () => _setAwake(false), onFocus: _keepAwake);
       windowManager.addListener(_window!);
+      windowsTrayHidden.addListener(_trayChanged);
     }
   }
 
@@ -131,6 +133,22 @@ final class SessionPlayback
   /// VideoPlayerState does the same for its own). An external player keeps
   /// the screen on itself.
   bool _awake = false;
+  Future<void> _trayChanged() async {
+    final session = _session;
+    if (!windowsTrayHidden.value ||
+        windows.detached ||
+        session == null ||
+        _transport.value.status == 'external' ||
+        !session.transport.value.playIntent) {
+      return;
+    }
+    try {
+      await session.setPaused(true, origin: 'gui');
+    } catch (error) {
+      debugPrint('[NextPlayer] Could not pause on tray close: $error');
+    }
+  }
+
   void _keepAwake() {
     final t = _transport.value;
     _setAwake(t.phase == PlaybackPhase.playing && t.status != 'external');
@@ -1371,6 +1389,7 @@ final class SessionPlayback
     _skipEdge?.cancel();
     _boostTimer?.cancel();
     _persistVolume?.cancel();
+    windowsTrayHidden.removeListener(_trayChanged);
     if (_window case final watch?) windowManager.removeListener(watch);
     _frame.stop();
     await preview.dispose();
