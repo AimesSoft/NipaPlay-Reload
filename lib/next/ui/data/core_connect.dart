@@ -107,9 +107,23 @@ VoidCallback attachCoreLogins(NextCore core, LoginRequests requests) {
   };
 }
 
-final class _WhenReady implements NextUiData, NextNowPlaying, NextWorkDetails, NextSubscriptionsData {
+final class _WhenReady implements NextUiData, NextNowPlaying, NextWorkDetails, NextSubscriptionsData, EpisodePreview {
   _WhenReady(this.core);
   final NextCore core;
+
+  @override
+  Future<List<UiEpisode>> previewEpisodes(String id) async {
+    await core.ready;
+    if (id.startsWith('source-work:') ||
+        core.uiData.meshLibrary?.preparingIndex != true) return const [];
+    return core.libraryData.indexedEpisodes(id);
+  }
+
+  @override
+  Future<UiHome?> previewHome() async {
+    await core.ready;
+    return core.libraryData.indexedHome();
+  }
 
   Future<NextUiData> get _data async {
     await core.ready;

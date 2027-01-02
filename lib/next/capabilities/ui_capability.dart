@@ -12,7 +12,7 @@ final class UiCapability implements Capability {
     Future<JsonMap?> Function(JsonMap)? openTarget,
     Future<JsonMap> Function()? close,
     Future<Outcome<JsonEncodable>> Function(JsonMap, Invocation)? play,
-    Future<JsonMap?> Function(String)? resolveEntity,
+    Future<JsonMap?> Function(String, Invocation)? resolveEntity,
   }) : actions = [
           UiOpenAction(
               media: media,

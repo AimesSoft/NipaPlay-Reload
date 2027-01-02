@@ -425,3 +425,9 @@ final class UiTaskCard extends UiCard {
   const UiTaskCard(this.task);
   final UiTask task;
 }
+
+/// Optional local rows while the merged library is being prepared.
+abstract interface class EpisodePreview {
+  Future<List<UiEpisode>> previewEpisodes(String id);
+  Future<UiHome?> previewHome();
+}

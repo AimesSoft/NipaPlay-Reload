@@ -174,10 +174,23 @@ class _WorkDetailPageState extends State<WorkDetailPage>
     if (status == AnimationStatus.dismissed) _origin?.hidden = false;
   }
 
+  Future<void> _preview(EpisodePreview source, String id) async {
+    try {
+      final rows = await source.previewEpisodes(id);
+      if (!mounted || id != _workId || _episodes != null || rows.isEmpty) return;
+      setState(() => _episodes = rows);
+    } on Exception {
+      // The merged result below remains authoritative.
+    }
+  }
+
   Future<void> _load() async {
     if (_found) return _loadFound();
     final data = _shell!.services.data;
     final id = _workId;
+    if (!_work.film && _episodes == null && data is EpisodePreview) {
+      unawaited(_preview(data as EpisodePreview, id));
+    }
     final work = await data.work(id);
     if (!mounted || id != _workId) return;
     if (work == null) {
@@ -193,7 +206,7 @@ class _WorkDetailPageState extends State<WorkDetailPage>
       return;
     }
     final episodes = await data.episodes(id);
-    if (!mounted) return;
+    if (!mounted || id != _workId) return;
     setState(() {
       _work = work;
       _episodes = episodes;

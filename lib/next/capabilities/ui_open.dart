@@ -21,7 +21,7 @@ final class UiOpenAction extends Action<UiOpenValue, UiOpenValue> {
       this.openTarget,
       this.play,
       this.resolveEntity});
-  final Future<JsonMap?> Function(String)? resolveEntity;
+  final Future<JsonMap?> Function(String, Invocation)? resolveEntity;
   final MediaService Function()? media;
   final Future<bool> Function(String page)? openPage;
   final Future<bool> Function(int animeId)? openDetail;
@@ -235,7 +235,7 @@ final class UiOpenAction extends Action<UiOpenValue, UiOpenValue> {
           invocation);
     }
     final id = (target['entityId'] ?? target['workId']) as String;
-    final merged = await resolveEntity?.call(id);
+    final merged = await resolveEntity?.call(id, invocation);
     if (merged != null) {
       if (merged['sourcePlayback'] case final Map result) {
         return _opened(

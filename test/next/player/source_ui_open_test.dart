@@ -18,7 +18,7 @@ void main() {
     final api = Harness([
       UiCapability(
         media: () => fixture.service,
-        resolveEntity: (_) async => {
+        resolveEntity: (_, invocation) async => {
           'episodeId': 'mesh-episode:one',
           'url': 'http://127.0.0.1/grant',
           'resumeMs': 120000,

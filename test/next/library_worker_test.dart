@@ -12,6 +12,7 @@ import 'package:nipaplay/next/danmaku/store.dart';
 import 'package:nipaplay/next/headless/ports.dart';
 import 'package:nipaplay/next/media/identity_store.dart';
 import 'package:nipaplay/next/media/media_service.dart';
+import 'package:nipaplay/next/mesh/library.dart' show indexedLocalOpen;
 import 'package:nipaplay/next/mesh/library_codec.dart';
 import 'package:nipaplay/next/mesh/library_projection.dart';
 import 'package:nipaplay/next/mesh/library_worker.dart';
@@ -302,15 +303,40 @@ void main() {
         'ordinal': 0,
       });
     }
-    Future<Object?> indexed() async => jsonDecode(
+    Future<Object?> indexed([String key = 'nextLocalEpisodeId']) async => jsonDecode(
         (await db.query('next_library_index')).single['facts']
-            as String)['nextLocalEpisodeId'];
+            as String)[key];
     await worker.buildCurrent('owner');
     final snapshot = await worker.compose({}, {}, null);
     final next = snapshot.works.values.single.next!;
     expect(next.playable, isTrue);
     expect(snapshot.localTargets[next.episodeId], 'e2');
     expect(await indexed(), 'e2');
+    expect(await indexed('nextLocalFileId'), 'f2');
+    Future<Object?> lookup({String owner = 'owner', bool denied = false}) =>
+        indexedLocalOpen(db, next.episodeId, owner,
+            (path) async => denied ? '' : path, () => false);
+    expect(await lookup(), isA<Map>().having((m) => m['fileId'], 'file', 'f2'));
+    expect(await lookup(owner: 'other'), isNull);
+    expect(await lookup(denied: true), isNull);
+    for (final change in [
+      "UPDATE media_locations SET available=0 WHERE id='l2'",
+      "UPDATE media_locations SET source='remote' WHERE id='l2'",
+      "UPDATE media_file_episodes SET start_ms=1 WHERE file_id='f2'",
+      "UPDATE media_file_episodes SET end_ms=500 WHERE file_id='f2'",
+      "DELETE FROM media_file_episodes WHERE file_id='f2'",
+      "UPDATE media_locations SET locator='missing' WHERE id='l2'",
+      "INSERT INTO media_locations(id,file_id,source,owner_device_id,locator,available) SELECT 'other',file_id,source,owner_device_id,locator||'x',1 FROM media_locations WHERE id='l2'",
+    ]) {
+      await db.execute('SAVEPOINT candidate');
+      try {
+        await db.execute(change);
+        expect(await lookup(), isNull, reason: change);
+      } finally {
+        await db.execute('ROLLBACK TO candidate');
+        await db.execute('RELEASE candidate');
+      }
+    }
 
     // Watching episode 2 to the end moves next to episode 3, and the index
     // says so without a rebuild.
@@ -318,6 +344,7 @@ void main() {
       {'episodeId': next.episodeId, 'progress': 1.0}
     ]);
     expect(await indexed(), 'e3');
+    expect(await indexed('nextLocalFileId'), 'f3');
   });
 
   test('an unreadable local file does not block the catalogue', () async {

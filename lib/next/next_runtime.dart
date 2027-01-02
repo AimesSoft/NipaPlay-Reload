@@ -312,7 +312,7 @@ final class NextRuntime extends ChangeNotifier {
       DiscoverCapability(),
       UiCapability(
           media: () => core.media.service,
-          resolveEntity: (id) async {
+          resolveEntity: (id, invocation) async {
             if (sourceEntityRef(id, 'work') != null) {
               return {'workId': (await core.uiData.work(id))!.workId};
             }
@@ -325,7 +325,7 @@ final class NextRuntime extends ChangeNotifier {
               };
             }
             final merged = id.startsWith('mesh-')
-                ? await core.uiData.meshLibrary!.open(id)
+                ? await core.uiData.meshLibrary!.open(id, allowIndexedLocal: invocation.origin == 'gui')
                 : null;
             final source = merged?['sourceInfo'] as Map?;
             if (source != null) {

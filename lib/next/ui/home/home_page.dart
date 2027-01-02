@@ -77,7 +77,22 @@ class _NextHomePageState extends State<NextHomePage> {
     _wasOpen = shell.homeChatOpen.value;
     shell.homeChatOpen.addListener(_openChanged);
     _changes = shell.services.data.changes.listen((_) => _load());
+    if (shell.services.data case EpisodePreview source) {
+      unawaited(_previewHome(source));
+    }
     _load();
+  }
+
+  Future<void> _previewHome(EpisodePreview source) async {
+    try {
+      final preview = await source.previewHome();
+      if (mounted && preview != null && _home == null &&
+          identical(source, _shell?.services.data) && _loadError == null) {
+        setState(() => _home = preview);
+      }
+    } on Exception {
+      // No usable saved index. The normal load is already in progress.
+    }
   }
 
   Future<void> _load() async {

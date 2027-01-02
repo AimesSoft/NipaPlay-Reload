@@ -581,6 +581,45 @@ final class LibraryDataService implements NextLibraryData, NextLibraryActions {
         devices: work.devices);
   }
 
+  // The previous complete index stays readable during an atomic refresh.
+  // Keep the merged IDs so opening an episode still resolves live sources.
+  Future<List<UiEpisode>> indexedEpisodes(String id) async {
+    final rows = await db.query('next_library_index',
+        columns: ['facts'], where: 'id=?', whereArgs: [id], limit: 1);
+    if (rows.isEmpty) return const [];
+    final entries = decodeMediaJson(rows.first['facts'])['searchEpisodes'];
+    if (entries is! List) return const [];
+    final result = <UiEpisode>[];
+    for (final item in entries.whereType<Map>()) {
+      final e = item['episode'];
+      if (e is! Map || e['workId'] != id) continue;
+      final device = e['device'];
+      result.add(episodeValue(e.cast<String, Object?>(),
+          device: device is Map
+              ? UiDevice(name: device['name'] as String, online: device['online'] == true)
+              : null));
+    }
+    return result;
+  }
+
+  Future<UiHome?> indexedHome() async {
+    // Leave explicit hero arrangements to the home planner.
+    final rows = await db.rawQuery(r'''
+      SELECT i.payload, json_extract(i.facts,'$.nextLocalEpisodeId') AS local
+      FROM next_library_index i
+      WHERE NOT EXISTS (SELECT 1 FROM ui_shelves
+                        WHERE json_extract(payload,'$.placement')='hero')
+        AND json_extract(i.facts,'$.nextLocalEpisodeId') IS NOT NULL
+        AND json_extract(i.payload,'$.next.playable')=1
+      ORDER BY i.added DESC, i.id LIMIT 1
+    ''');
+    if (rows.isEmpty) return null;
+    final row = rows.single;
+    final work = await _indexedWork(_decodeWork(decodeMediaJson(row['payload'])),
+        knows: true, localEpisodeId: row['local'] as String);
+    return work.next?.playable == true ? UiHome(hero: UiHero(work)) : null;
+  }
+
   UiWork _decodeWork(JsonMap row) => workValue(
           row,
           row['next'] == null
