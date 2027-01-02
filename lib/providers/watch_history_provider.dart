@@ -160,6 +160,22 @@ class WatchHistoryProvider extends ChangeNotifier with WidgetsBindingObserver {
   bool get isLoading => _isLoading && _history.isEmpty;
   bool get isLoaded => _isLoaded;
 
+  /// A preview, full read and path validation can all publish during startup.
+  /// Give the initial library build one snapshot, bounded for slow drives.
+  Future<void> initialHistoryReady() async {
+    if (_isLoaded && !_isLoading) return;
+    final ready = Completer<void>();
+    void check() {
+      if (!_isLoading && !ready.isCompleted) ready.complete();
+    }
+    addListener(check);
+    try {
+      await ready.future.timeout(const Duration(seconds: 1), onTimeout: () {});
+    } finally {
+      removeListener(check);
+    }
+  }
+
   // 设置ScanService监听器
   void setScanService(ScanService scanService) {
     //debugPrint('WatchHistoryProvider: setScanService 被调用');
