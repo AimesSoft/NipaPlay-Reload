@@ -533,7 +533,8 @@ class NextShellScope extends InheritedWidget {
 /// ease-out; fade only under reduced motion.
 Widget nextPageTransition(
     BuildContext context, Animation<double> animation, Widget child) {
-  final curved = CurvedAnimation(parent: animation, curve: Curves.easeOut);
+  // A CurveTween does not register a persistent parent status listener.
+  final curved = animation.drive(CurveTween(curve: Curves.easeOut));
   if (NextMotion.reduced(context)) {
     return FadeTransition(opacity: curved, child: child);
   }

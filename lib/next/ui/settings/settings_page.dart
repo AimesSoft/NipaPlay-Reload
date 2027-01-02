@@ -388,6 +388,64 @@ class _SettingsPageState extends State<SettingsPage> implements SettingsDebug {
     ]);
   }
 
+  // Only keep the large registry and the change-subscribed account view.
+  // Storage, device probes and other task-owning sections still unmount.
+  final _warm = <SettingsSection, Widget>{};
+
+  Widget _sectionContent(String query) {
+    Widget current() => _sectionColumn(_section, query);
+    if (!NextMotion.directTabs) {
+      return AnimatedSwitcher(
+        duration: const Duration(milliseconds: 200),
+        layoutBuilder: (current, previous) => Stack(
+            alignment: Alignment.topLeft,
+            children: [...previous, if (current != null) current]),
+        child: current(),
+      );
+    }
+    if (query.isNotEmpty || _highlight != null || _model!.all == null) {
+      _warm.clear();
+      return current();
+    }
+    final active = _section;
+    if (active == SettingsSection.playback || active == SettingsSection.accounts) {
+      _warm.putIfAbsent(active, () => ListenableBuilder(
+            listenable: active == SettingsSection.accounts
+                ? Listenable.merge([_model, _keys])
+                : _model!,
+            builder: (_, __) => _sectionColumn(active, ''),
+          ));
+    }
+    return Stack(alignment: Alignment.topLeft, children: [
+      for (final entry in _warm.entries)
+        Visibility(
+          key: ValueKey(entry.key),
+          visible: entry.key == active,
+          maintainState: true,
+          child: entry.value,
+        ),
+      if (!_warm.containsKey(active)) current(),
+    ]);
+  }
+
+  Widget _sectionColumn(SettingsSection section, String query) => Column(
+      key: ValueKey(query.isEmpty ? section : 'search'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(bottom: 26),
+          child: Text(query.isEmpty ? section.title : '“$query”',
+              style: NextText.sans(28, weight: FontWeight.w600)),
+        ),
+        if (_model!.all == null && _model!.failed == null)
+          const SizedBox(height: 200)
+        else if (query.isNotEmpty)
+          _results(query)
+        else
+          _body(section),
+      ],
+    );
+
   /// The section (or the search's results), scrolling, inside [padding].
   Widget _content(SettingsModel model, String query, EdgeInsets padding) =>
       ListenableBuilder(
@@ -399,29 +457,7 @@ class _SettingsPageState extends State<SettingsPage> implements SettingsDebug {
             alignment: Alignment.topLeft,
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 760),
-              child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 200),
-                layoutBuilder: (current, previous) => Stack(
-                    alignment: Alignment.topLeft,
-                    children: [...previous, if (current != null) current]),
-                child: Column(
-                  key: ValueKey(query.isEmpty ? _section : 'search'),
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 26),
-                      child: Text(query.isEmpty ? _section.title : '“$query”',
-                          style: NextText.sans(28, weight: FontWeight.w600)),
-                    ),
-                    if (model.all == null && model.failed == null)
-                      const SizedBox(height: 200)
-                    else if (query.isNotEmpty)
-                      _results(query)
-                    else
-                      _body(_section),
-                  ],
-                ),
-              ),
+              child: _sectionContent(query),
             ),
           ),
         ),
@@ -748,7 +784,7 @@ class _RailItem extends StatelessWidget {
   Widget build(BuildContext context) => Pressable(
         onTap: onTap,
         semanticLabel: label,
-        pressScale: 0.98,
+        pressScale: NextMotion.directTabs ? 1 : 0.98,
         builder: (context, hovered) => SizedBox(
           height: 34,
           child: Stack(clipBehavior: Clip.none, children: [
@@ -759,7 +795,7 @@ class _RailItem extends StatelessWidget {
               right: null,
               child: AnimatedOpacity(
                 opacity: active ? 1 : 0,
-                duration: const Duration(milliseconds: 220),
+                duration: NextMotion.tabDuration(220),
                 child: Container(
                   width: 4,
                   height: 4,
@@ -776,7 +812,7 @@ class _RailItem extends StatelessWidget {
             Align(
               alignment: Alignment.centerLeft,
               child: AnimatedDefaultTextStyle(
-                duration: const Duration(milliseconds: 180),
+                duration: NextMotion.tabDuration(180),
                 style: NextText.sans(14,
                     weight: active ? FontWeight.w600 : FontWeight.w400,
                     letterSpacing: 0.2,
