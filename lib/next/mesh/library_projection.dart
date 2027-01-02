@@ -389,6 +389,7 @@ final class LibraryProjection {
         // Progress can move `next` to another episode (#1127): its local
         // episode goes with it.
         facts['nextLocalEpisodeId'] = _localTargets[work.next?.episodeId];
+        facts['nextLocalFileId'] = _nextFile(_locations[work.next?.episodeId]);
         facts['watch'] = updated
                 .any((e) => (e.progress ?? 0) > 0 && (e.progress ?? 0) < 1)
             ? 'watching'
@@ -751,6 +752,11 @@ final class LibraryProjection {
     final local = <String, Object?>{'records': records};
     local['version'] = stamp;
     _local = local;
+  }
+
+  static String? _nextFile(List<JsonMap>? locations) {
+    final first = locations?.where((l) => l['online'] == true).firstOrNull;
+    return first?['local'] == true ? first!['fileId'] as String? : null;
   }
 
   Future<void> _composeNow() async {
@@ -1202,6 +1208,7 @@ final class LibraryProjection {
           // read of the index can tell whether it plays without asking the
           // worker, which may be busy with the indexers.
           'nextLocalEpisodeId': newLocalTargets[work.next?.episodeId],
+          'nextLocalFileId': _nextFile(newLocations[work.next?.episodeId]),
           'watch': episodes
                   .any((e) => (e.progress ?? 0) > 0 && (e.progress ?? 0) < 1)
               ? 'watching'

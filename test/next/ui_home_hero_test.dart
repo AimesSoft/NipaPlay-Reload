@@ -25,7 +25,34 @@ class _Data extends Fake implements NextUiData {
       [];
 }
 
+class _PreviewData extends _Data implements EpisodePreview {
+  @override
+  Future<UiHome?> previewHome() async =>
+      const UiHome(hero: UiHero(UiWork(workId: 'cached', title: 'Cached')));
+  @override
+  Future<List<UiEpisode>> previewEpisodes(String id) async => const [];
+}
+
 void main() {
+  testWidgets('live Home replaces the saved preview', (tester) async {
+    final live = Completer<UiHome>();
+    final data = _PreviewData()..load = () => live.future;
+    final shell = NextShellController(playerTestServices(data: data), onLeave: () {});
+    await tester.binding.setSurfaceSize(const Size(1440, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(MaterialApp(home: Material(child: NextShellScope(
+        controller: shell, child: const NextHomePage()))));
+    await tester.pump();
+    String? hero() => tester.widget<HeroBackdrop>(find.byType(HeroBackdrop)).workId;
+    expect(hero(), 'cached');
+    live.complete(const UiHome(hero: UiHero(UiWork(workId: 'live', title: 'Live'))));
+    await tester.pump();
+    expect(hero(), 'live');
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 1));
+    shell.dispose();
+    await data.changesController.close();
+  });
   setUp(() => SharedPreferences.setMockInitialValues({}));
   testWidgets('saved hero wins over old chat cards and late homepage loads',
       (tester) async {

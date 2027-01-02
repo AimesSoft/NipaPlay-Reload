@@ -32,6 +32,34 @@ import 'catalogue_updates.dart';
 String _hash(Object value) =>
     sha256.convert(utf8.encode(jsonEncode(value))).toString();
 
+// Use only the exact first local choice from the last complete projection.
+// Never trust a stored path, a partial segment or a remote source here.
+Future<JsonMap?> indexedLocalOpen(Database db, String id, String owner,
+    Future<String> Function(String) authorize, bool Function() closed) async {
+  final rows = await db.rawQuery(r'''
+    SELECT l.file_id, l.locator FROM next_library_index i
+    JOIN media_file_episodes e
+      ON e.episode_id=json_extract(i.facts,'$.nextLocalEpisodeId')
+     AND e.file_id=json_extract(i.facts,'$.nextLocalFileId')
+    JOIN media_locations l ON l.file_id=e.file_id
+    JOIN media_entities f ON f.id=e.file_id
+    JOIN media_entities ep ON ep.id=e.episode_id
+    WHERE json_extract(i.payload,'$.next.episodeId')=?
+      AND json_extract(i.payload,'$.next.playable')=1
+      AND e.relation='exact' AND coalesce(e.start_ms,0)=0 AND e.end_ms IS NULL
+      AND l.owner_device_id=? AND l.source='local' AND l.available=1
+      AND json_extract(f.attributes,'$.remoteSource') IS NULL
+      AND coalesce(json_extract(ep.attributes,'$.removed'),0)=0
+    LIMIT 2
+  ''', [id, owner]);
+  if (rows.length != 1 || closed()) return null;
+  final path = rows.single['locator'] as String;
+  if (!p.isAbsolute(path) || !await File(path).exists()) return null;
+  final verified = await authorize(path);
+  if (closed() || !p.equals(path, verified)) return null;
+  return {'episodeId': id, 'fileId': rows.single['file_id'], 'path': verified};
+}
+
 /// A projection of each owner's catalogue, never a copy of its database.
 final class MeshLibrary {
   MeshLibrary(
@@ -630,6 +658,8 @@ final class MeshLibrary {
       _preparedPeerRevision == _peersRevision &&
       _preparedOnlineRevision == _onlineRevision &&
       _preparedAccount == mesh.accountId;
+
+  bool get preparingIndex => _preparing != null;
 
   Future<void> prepareIndex() {
     final current = _preparing;
@@ -1360,7 +1390,18 @@ final class MeshLibrary {
     ui.notifyLibraryChanged();
   }
 
-  Future<JsonMap?> open(String id) async {
+  Future<JsonMap?> open(String id, {bool allowIndexedLocal = false}) async {
+    if (allowIndexedLocal && preparingIndex && id.startsWith('mesh-episode:')) {
+      try {
+        final local = await indexedLocalOpen(db, id, ui.media.store.ownerDeviceId,
+            ui.media.authorizedPath, () => _closed);
+        if (local != null) return local;
+      } on Failure {
+        // Fall through to the current catalogue and normal source selection.
+      } on FileSystemException {
+        // The location may have disappeared since indexing.
+      }
+    }
     await prepareIndex();
     final target = await _canonical(id);
     await _ensurePackedWorks();
