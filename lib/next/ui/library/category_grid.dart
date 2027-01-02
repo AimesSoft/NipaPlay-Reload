@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'modifier_stub.dart' if (dart.library.ffi) 'modifier_native.dart';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -224,7 +225,8 @@ class WorkTile extends StatelessWidget {
       if (selection != null &&
           (keys.isMetaPressed ||
               keys.isControlPressed ||
-              keys.isShiftPressed)) {
+              keys.isShiftPressed) &&
+          selectionModifierDown()) {
         return pick();
       }
       on.openWork(work);
