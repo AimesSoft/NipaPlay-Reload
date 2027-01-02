@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nipaplay/next/ui/player/stage.dart';
 import 'package:nipaplay/player_abstraction/erika_player_adapter.dart';
+import 'package:nipaplay/services/windows_tray_state.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -27,6 +30,51 @@ void main() {
     messenger.setMockMethodCallHandler(channel, null);
     messenger.setMockMethodCallHandler(events, null);
   });
+
+  testWidgets('a pending Erika frame cannot reshow video in the tray',
+      (tester) async {
+    final attach = Completer<int>();
+    final show = Completer<void>();
+    addTearDown(() {
+      windowsTrayHidden.value = false;
+      if (!attach.isCompleted) attach.complete(1);
+      if (!show.isCompleted) show.complete();
+    });
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'create') return 31;
+      if (call.method == 'attachOverlay') return attach.future;
+      if (call.method == 'setOverlayFrame') {
+        final frame = call.arguments as Map<Object?, Object?>;
+        frames.add(frame);
+        if (frame['visible'] == true) await show.future;
+      }
+      return null;
+    });
+    final player = ErikaPlayerAdapter(sessionOwned: true);
+    await tester.pumpWidget(Directionality(
+      textDirection: TextDirection.ltr,
+      child: player.buildPlatformVideoSurface(),
+    ));
+    for (var i = 0; i < 10 && frames.isEmpty; i++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump();
+    }
+    expect(frames.last['visible'], isTrue);
+    windowsTrayHidden.value = true;
+    await tester.idle();
+    expect(frames.last['visible'], isFalse);
+    final sent = frames.length;
+    show.complete();
+    attach.complete(1);
+    await tester.idle();
+    expect(frames.length, greaterThan(sent));
+    expect(frames.skip(sent).every((f) => f['visible'] == false), isTrue);
+    windowsTrayHidden.value = false;
+    await tester.pump();
+    expect(frames.last['visible'], isTrue);
+    await tester.pumpWidget(const SizedBox());
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
   // The conversation narrows the picture by layout alone; the window overlay
   // used to keep the narrow rect after it closed, and the rest of the

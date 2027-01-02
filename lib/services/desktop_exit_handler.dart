@@ -8,6 +8,7 @@ import 'package:image/image.dart' as img;
 import 'package:nipaplay/providers/service_provider.dart';
 import 'package:nipaplay/plugins/plugin_service.dart';
 import 'package:nipaplay/services/single_instance_service.dart';
+import 'package:nipaplay/services/windows_tray_state.dart';
 import 'package:nipaplay/services/smb2_native_service_ffi.dart';
 import 'package:nipaplay/services/smb_proxy_service.dart';
 import 'package:nipaplay/themes/nipaplay/widgets/blur_dialog.dart';
@@ -358,6 +359,7 @@ class DesktopExitHandler
 
     try {
       await windowManager.hide();
+      if (Platform.isWindows) windowsTrayHidden.value = true;
       return;
     } catch (_) {
       await windowManager.minimize();
@@ -532,12 +534,21 @@ class DesktopExitHandler
     return icoFile.path;
   }
 
+  @override
+  void onWindowEvent(String eventName) {
+    // WM_SHOWWINDOW also covers a restore without activation.
+    if (Platform.isWindows && eventName == 'show') {
+      windowsTrayHidden.value = false;
+    }
+  }
+
   Future<void> _showMainWindow() async {
     await windowManager.setSkipTaskbar(LabProfile.quiet);
     if (LabProfile.quiet) {
       await LabProfile.showBehind();
     } else {
       await windowManager.show();
+      if (Platform.isWindows) windowsTrayHidden.value = false;
       await windowManager.focus();
     }
   }

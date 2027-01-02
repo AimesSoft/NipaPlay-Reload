@@ -8,6 +8,7 @@ import 'package:flutter/services.dart' show SystemMouseCursors;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nipa_harness/nipa_harness.dart';
+import 'package:nipaplay/services/windows_tray_state.dart';
 import 'package:nipaplay/models/playable_item.dart';
 import 'package:nipaplay/next/capabilities/playback_controls_capability.dart';
 import 'package:nipaplay/next/player/kernel/driver.dart';
@@ -243,6 +244,33 @@ void main() {
     host.picture.value = null;
     await tester.pump();
     expect(find.byType(Texture), findsNothing);
+  });
+
+  test('hiding to the Windows tray pauses once and restore stays paused',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    addTearDown(() {
+      windowsTrayHidden.value = false;
+      debugDefaultTargetPlatformOverride = null;
+    });
+    final rig = FakeHost();
+    final playback = SessionPlayback(rig.host, setWakelock: (_) async {});
+    addTearDown(playback.dispose);
+    await playback.openItem(PlayableItem(videoPath: video));
+    await pumpEventQueue();
+    expect(playback.session!.transport.value.playIntent, isTrue);
+    final log = rig.drivers.single.log;
+    log.clear();
+    for (var i = 0; i < 2; i++) {
+      if (i == 1) await playback.port.setPaused(false);
+      windowsTrayHidden.value = true;
+      await pumpEventQueue();
+      expect(playback.session!.transport.value.playIntent, isFalse);
+      expect(log.where((e) => e == 'pause'), hasLength(i + 1));
+      windowsTrayHidden.value = false;
+      await pumpEventQueue();
+      expect(playback.session!.transport.value.playIntent, isFalse);
+    }
   });
 
   test('wakelock enables while playing and releases on pause, close and dispose (#1121)',
