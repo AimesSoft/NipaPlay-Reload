@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart' show SelectableText;
@@ -47,6 +49,7 @@ class StorageSection extends StatefulWidget {
 }
 
 class StorageSectionState extends State<StorageSection> {
+  Timer? _pendingLoad;
   UiSpace? _space;
   List<UiCacheKind>? _caches;
   String? _spaceFailed;
@@ -57,7 +60,14 @@ class StorageSectionState extends State<StorageSection> {
   @override
   void initState() {
     super.initState();
-    _load();
+    // Avoid walking the disk for tabs crossed during quick navigation.
+    _pendingLoad = Timer(const Duration(milliseconds: 550), _load);
+  }
+
+  @override
+  void dispose() {
+    _pendingLoad?.cancel();
+    super.dispose();
   }
 
   Future<void> _load() async {

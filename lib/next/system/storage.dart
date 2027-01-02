@@ -3,6 +3,7 @@ import 'windows_disk_space_stub.dart'
 import 'dart:convert';
 import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:nipa_harness/nipa_harness.dart';
@@ -14,6 +15,18 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import '../capabilities/classic_action.dart';
 import '../danmaku/files.dart';
 import '../harness_hooks.dart';
+
+// Keep recursive accounting off the UI isolate. Only a byte count needs
+// to cross the isolate boundary, even for large artwork directories.
+Future<int> _directoryBytes(String path) => Isolate.run(() async {
+  final dir = Directory(path);
+  if (!dir.existsSync()) return 0;
+  var total = 0;
+  await for (final file in dir.list(recursive: true, followLinks: false)) {
+    if (file is File) total += file.lengthSync();
+  }
+  return total;
+});
 
 final class SystemStorage implements Capability {
   SystemStorage(this.root, this.database, this.hooks);
@@ -196,9 +209,15 @@ final class SystemStorage implements Capability {
     }
   }
 
-  Future<JsonMap> status() async {
+  Future<JsonMap> status({bool appOnly = false}) async {
     final dirs = await directories();
-    final roots = libraryRoots().where((path) => p.isAbsolute(path)).toSet();
+    // Settings only displays app/download sizes and the app volume.
+    if (appOnly) {
+      dirs.removeWhere((role, _) => role != 'app' && role != 'downloads');
+    }
+    final roots = appOnly
+        ? <String>{}
+        : libraryRoots().where((path) => p.isAbsolute(path)).toSet();
     for (final path in roots) {
       dirs['library:$path'] = Directory(path);
     }
@@ -207,8 +226,7 @@ final class SystemStorage implements Capability {
       int? bytes;
       JsonMap? error;
       try {
-        bytes = (await files(entry.value))
-            .fold<int>(0, (n, r) => n + (r['bytes'] as int));
+        bytes = await _directoryBytes(entry.value.path);
       } on FileSystemException {
         error = {
           'code': 'directory_unreadable',
@@ -250,10 +268,10 @@ final class SystemStorage implements Capability {
         .map((kind) => kind == 'artwork' ? 'nextArtwork' : kind)
         .toSet();
     final entries = <JsonMap>[], retained = <JsonMap>[];
-    final chunks = await database.query('danmaku_cache_chunks');
-    final recoverableArtwork = await _recoverableArtwork();
     for (final kind in kinds) {
       if (kind == 'nextDanmaku') {
+        final chunks = await database.query('danmaku_cache_chunks',
+            columns: ['cache_key', 'file_path', 'byte_count']);
         for (final row in chunks) {
           final item = {
             'kind': kind,
@@ -264,6 +282,7 @@ final class SystemStorage implements Capability {
           retained.add({...item, 'reason': 'saved_danmaku'});
         }
       } else if (kind == 'nextArtwork' || kind == 'artwork') {
+        final recoverableArtwork = await _recoverableArtwork();
         for (final file in await files(dirs[kind]!)) {
           if (recoverableArtwork.contains(file['path'])) {
             entries.add({'kind': 'nextArtwork', ...file});
@@ -315,6 +334,14 @@ final class SystemStorage implements Capability {
 
   bool Function() playbackActive = () => false;
   Future<Set<String>> _recoverableArtwork() async {
+    final snapshots = await database.query('media_snapshots', columns: ['fields']);
+    final overrides = await database.query('media_overrides', columns: ['value']);
+    return _classifyArtwork(root.path, snapshots, overrides);
+  }
+
+  static Future<Set<String>> _classifyArtwork(String path,
+      List<Map<String, Object?>> snapshots, List<Map<String, Object?>> overrides) =>
+      Isolate.run(() {
     final urls = <String>{}, protected = <String>{};
     void visit(Object? value) {
       if (value is Map) {
@@ -338,19 +365,17 @@ final class SystemStorage implements Capability {
       }
     }
 
-    for (final row
-        in await database.query('media_snapshots', columns: ['fields'])) {
+    for (final row in snapshots) {
       visit(jsonDecode(row['fields'] as String));
     }
-    for (final row
-        in await database.query('media_overrides', columns: ['value'])) {
+    for (final row in overrides) {
       visit(jsonDecode(row['value'] as String));
     }
     return {
       for (final url in urls)
-        '${root.path}/artwork/${sha256.convert(utf8.encode(url))}${Uri.parse(url).path.endsWith('.png') ? '.png' : '.jpg'}'
+        '$path/artwork/${sha256.convert(utf8.encode(url))}${Uri.parse(url).path.endsWith('.png') ? '.png' : '.jpg'}'
     }.difference(protected);
-  }
+  });
 
   Future<JsonMap> prune(String id) {
     final run = _pending.then((_) => _prune(id));
@@ -487,9 +512,9 @@ final class SystemStorage implements Capability {
                 description:
                     '读取应用、Next、缓存、附件、下载目录实际字节与所在卷可用容量。父目录包含子目录，不能相加。符号链接不遍历。',
                 effect: Effect.read,
-                input: ObjectSchema({}),
+                input: ObjectSchema({'appOnly': BooleanSchema()}),
                 output: ObjectSchema({}, additionalProperties: true)),
-            (_, __) => status()),
+            (input, __) => status(appOnly: input['appOnly'] == true)),
         ClassicAction(
             const ActionSpec(
                 id: 'cache.plan',
