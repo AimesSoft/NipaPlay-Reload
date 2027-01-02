@@ -631,6 +631,8 @@ final class MeshLibrary {
       _preparedOnlineRevision == _onlineRevision &&
       _preparedAccount == mesh.accountId;
 
+  Future<void>? initialHistoryReady;
+
   Future<void> prepareIndex() {
     final current = _preparing;
     if (current != null) return current;
@@ -645,7 +647,15 @@ final class MeshLibrary {
   /// replacements only.
   Future<void> _prepareIndex(int epoch) async {
     await start(background: false);
+    final history = initialHistoryReady;
+    if (history != null) {
+      await history;
+      initialHistoryReady = null;
+      epoch = _indexEpoch;
+    }
     for (var attempt = 0; attempt < 3; attempt++) {
+      // A retry must compare against the inputs it is about to read.
+      if (attempt > 0) epoch = _indexEpoch;
       final peerRevision = _peersRevision;
       final onlineRevision = _onlineRevision;
       final account = mesh.accountId;

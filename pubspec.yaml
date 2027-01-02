@@ -97,6 +97,7 @@ dependencies:
   pub_semver: ^2.2.0
   webdav_client: ^1.2.2
   crypto: ^3.0.3
+  collection: ^1.19.1
   cached_network_image: ^3.4.1
   hugeicons: ^0.0.10
   url_launcher: ^6.3.1

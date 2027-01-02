@@ -64,6 +64,7 @@ const _migrations = [
   purgeUnshownActivityInvocations,
   migrateHandover,
   purgeFollowupRetryNoise,
+  migrateHeatCacheEpochs,
 ];
 
 /// Gives back the space a large deletion left as free pages (the rows

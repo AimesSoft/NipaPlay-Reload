@@ -118,6 +118,10 @@ void main() {
         {'id': 'mesh:progress', 'fingerprint': 'a', 'payload': '{}'});
     await db.update('ui_cache', {'payload': '[]'}, where: "id='mesh:progress'");
     await db.delete('ui_cache', where: "id='mesh:progress'");
+    await db.insert('ui_cache',
+        {'id': 'heat:e', 'fingerprint': 'a', 'payload': '[]'});
+    await db.update('ui_cache', {'payload': '[1]'}, where: "id='heat:e'");
+    await db.delete('ui_cache', where: "id='heat:e'");
     expect(await epoch(), before);
     await db.insert('ui_cache',
         {'id': 'artwork:w', 'fingerprint': 'a', 'payload': '{}'});

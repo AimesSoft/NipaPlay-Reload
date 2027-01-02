@@ -97,7 +97,11 @@ Future<void> migrateChangeEpochs(DatabaseExecutor db) async {
     if ((await db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", [table])).isEmpty) continue;
     // Rows of the library's own output are not a change of what it is made of.
     final own = table == 'ui_cache';
-    String when(String row) => own ? "WHEN $row.id NOT LIKE 'mesh:%' " : '';
+    // Heat is derived during projection. Its source tables (bindings,
+    // chunks, file metadata) already advance the catalogue epoch.
+    String when(String row) => own
+        ? "WHEN $row.id NOT LIKE 'mesh:%' AND $row.id NOT LIKE 'heat:%' "
+        : '';
     for (final (event, row) in [
       ('INSERT', 'NEW'),
       ('UPDATE', 'NEW'),
@@ -110,4 +114,11 @@ Future<void> migrateChangeEpochs(DatabaseExecutor db) async {
           "ON CONFLICT(name) DO UPDATE SET n = n + 1; END");
     }
   }
+}
+
+Future<void> migrateHeatCacheEpochs(DatabaseExecutor db) async {
+  for (final event in ['insert', 'update', 'delete']) {
+    await db.execute('DROP TRIGGER IF EXISTS ui_cache_epoch_$event');
+  }
+  await migrateChangeEpochs(db);
 }

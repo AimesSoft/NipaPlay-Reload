@@ -436,6 +436,10 @@ final class NextRuntime extends ChangeNotifier {
   Future<void> _initialize(List<Capability> capabilities) async {
     final core = ServiceProvider.nextCore;
     await core.ready;
+    if (Platform.isWindows) {
+      core.uiData.meshLibrary?.initialHistoryReady =
+          ServiceProvider.watchHistoryProvider.initialHistoryReady();
+    }
     _classicSettings = ClassicSettings.current;
     await _classicSettings!.ready;
     await _classicSettings!.plugins.ready;

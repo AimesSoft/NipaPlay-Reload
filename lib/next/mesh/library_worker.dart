@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:collection/collection.dart' show DeepCollectionEquality;
 import 'package:http/http.dart' as http;
 import 'package:nipa_harness/nipa_harness.dart';
 import 'package:nipaplay/security/secret_redactor.dart';
@@ -973,6 +974,14 @@ Future<void> _serve(
         case 'sources':
           final (history, continuing, authorized) =
               input as (List<JsonMap>?, List<JsonMap>?, List<String>);
+          // Notifications also cover calendar changes. Avoid advancing the
+          // worker revision (and rereading every file) for identical inputs.
+          const same = DeepCollectionEquality();
+          if (same.equals(roots, authorized) &&
+              same.equals(sources.history?.call(), history) &&
+              same.equals(sources.continueWatching?.call(), continuing)) {
+            return null;
+          }
           sources.history = history == null ? null : () => history;
           sources.continueWatching =
               continuing == null ? null : () => continuing;
