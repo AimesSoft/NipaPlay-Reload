@@ -144,6 +144,13 @@ bool Win32Window::Create(const std::wstring& title,
     return false;
   }
 
+  // Dart owns the caption. Strip it while the window is still hidden,
+  // keeping the standard resize, system menu and maximize styles.
+  const LONG_PTR style = GetWindowLongPtr(window, GWL_STYLE);
+  SetWindowLongPtr(window, GWL_STYLE, style & ~WS_CAPTION);
+  SetWindowPos(window, nullptr, 0, 0, 0, 0,
+               SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                   SWP_FRAMECHANGED);
   UpdateTheme(window);
 
   return OnCreate();
@@ -179,6 +186,14 @@ Win32Window::MessageHandler(HWND hwnd,
                             WPARAM const wparam,
                             LPARAM const lparam) noexcept {
   switch (message) {
+    case WM_STYLECHANGING:
+      // window_manager restores WS_OVERLAPPEDWINDOW on fullscreen exit.
+      if (wparam == static_cast<WPARAM>(GWL_STYLE) && lparam) {
+        auto* style = reinterpret_cast<STYLESTRUCT*>(lparam);
+        style->styleNew &= ~WS_CAPTION;
+      }
+      break;
+
     case WM_DESTROY:
       window_handle_ = nullptr;
       Destroy();
