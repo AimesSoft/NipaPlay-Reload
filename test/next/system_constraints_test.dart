@@ -145,16 +145,22 @@ void main() {
     expect(seen, ['saved']);
   });
 
-  test(
-      'cache plan retains unique files, ignores symlinks, and rejects changed preview targets',
-      () async {
+  Future<void> checkCachePlan({required bool withLink}) async {
     final images = await Directory('${root.path}/compressed_images').create();
     final file =
         await File('${images.path}/recoverable.jpg').writeAsBytes([1, 2]);
     final unique = await File('${root.path}/next/subtitles/unique.srt')
         .create(recursive: true);
     await unique.writeAsString('subtitle');
-    await Link('${images.path}/escape.jpg').create(unique.path);
+    if (withLink) {
+      try {
+        await Link('${images.path}/escape.jpg').create(unique.path);
+      } on FileSystemException catch (e) {
+        if (!Platform.isWindows || e.osError?.errorCode != 1314) rethrow;
+        markTestSkipped('Windows requires permission to create a symbolic link');
+        return;
+      }
+    }
     final hooks = HarnessHooks();
     final storage = SystemStorage(Directory('${root.path}/next'), db, hooks);
     final plan = await storage.plan({
@@ -172,7 +178,12 @@ void main() {
     });
     expect((await storage.prune(fresh['planId'] as String))['removedBytes'], 3);
     expect(await unique.exists(), true);
-  });
+  }
+
+  test('cache plan retains unique files and rejects changed preview targets',
+      () => checkCachePlan(withLink: false));
+  test('cache plan also ignores symlinks during preview and deletion',
+      () => checkCachePlan(withLink: true));
 
   test('read-only configured facts cannot create settings changes', () async {
     final registry = SettingsRegistry(db, [

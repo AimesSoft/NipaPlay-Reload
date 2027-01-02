@@ -10,8 +10,12 @@ final class NextUpkeep {
   final GuiCalls calls;
 
   /// What NipaPlay keeps on this computer, and the room left there.
-  Future<UiSpace> space() async {
-    final r = await calls.call('storage.status', {});
+  Future<UiSpace>? _readingSpace;
+  Future<UiSpace> space() => _readingSpace ??=
+      _readSpace().whenComplete(() => _readingSpace = null);
+
+  Future<UiSpace> _readSpace() async {
+    final r = await calls.call('storage.status', {'appOnly': true});
     Map? dir(String role) => (r['directories'] as List)
         .cast<Map>()
         .where((d) => d['role'] == role)
@@ -38,7 +42,11 @@ final class NextUpkeep {
   }
 
   /// Each kind of cache: what clearing it frees, and what it keeps.
-  Future<List<UiCacheKind>> caches() async {
+  Future<List<UiCacheKind>>? _readingCaches;
+  Future<List<UiCacheKind>> caches() => _readingCaches ??=
+      _readCaches().whenComplete(() => _readingCaches = null);
+
+  Future<List<UiCacheKind>> _readCaches() async {
     final kinds = <UiCacheKind>[];
     for (final (id, title, members) in UiCacheKind.all) {
       final plan = await calls.call('cache.plan', {'kinds': members});

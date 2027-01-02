@@ -319,6 +319,9 @@ void main() {
         ),
       ),
     ));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('195 KB'), findsNothing);
+    await tester.pump(const Duration(milliseconds: 300));
     await tester.pumpAndSettle();
     expect(find.text('195 KB'), findsOneWidget);
     expect(find.text('共 977 KB'), findsOneWidget);
